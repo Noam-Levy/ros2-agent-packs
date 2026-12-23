@@ -32,7 +32,7 @@ rewrite of the patch.
 
 ## Checklist
 
-### Clean Architecture boundaries (`.claude/rules/clean_architecture.md`)
+### Clean Architecture boundaries (`packs/ros2-core/rules/clean_architecture.md`)
 
 * **Domain has no ROS dependencies.** Flag any
   `import rclpy`, `#include <rclcpp/rclcpp.hpp>`, `geometry_msgs`,
@@ -43,7 +43,7 @@ rewrite of the patch.
 * **Inversion is in place.** Use cases receive ports via constructor,
   not by importing concrete classes.
 
-### Nodes (`.claude/rules/ros2_nodes.md`)
+### Nodes (`packs/ros2-core/rules/ros2_nodes.md`)
 
 * Lifecycle nodes implement `on_configure / on_activate / on_deactivate
   / on_cleanup / on_shutdown` with **no work in the constructor**.
@@ -58,7 +58,7 @@ rewrite of the patch.
 * SingleThreaded vs MultiThreaded executor choice is intentional and
   documented.
 
-### Communication (`.claude/rules/ros2_communication.md`)
+### Communication (`packs/ros2-core/rules/ros2_communication.md`)
 
 * Topic names follow `<robot>/<subsystem>/<topic>` or stay relative —
   flag absolute paths that hard-code a namespace.
@@ -66,7 +66,7 @@ rewrite of the patch.
   implementation.
 * Action / service feedback is rate-limited (no busy-loop publish).
 
-### Nav 2 plugins (`.claude/skills/nav2_*` + `nav2_parameters.md`)
+### Nav 2 plugins (`packs/nav2/skills/nav2_*` + `packs/nav2/rules/nav2_parameters.md`)
 
 * New plugin inherits the right `nav2_core::*` / `nav2_costmap_2d::Layer`
   / BT base class — flag mismatches.
@@ -75,7 +75,7 @@ rewrite of the patch.
 * Parameters declared on the lifecycle node, not the costmap node.
 * Plugin name in YAML matches the alias declared in `plugins.xml`.
 
-### Testing (`.claude/rules/testing.md`)
+### Testing (`packs/ros2-core/rules/testing.md`)
 
 * Domain code has pytest / GTest coverage hitting it directly (no ROS
   involved).
