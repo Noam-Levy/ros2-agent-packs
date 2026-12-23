@@ -71,7 +71,7 @@ Create them in dependency order:
 
 1. **`<project>_interfaces`** — only if custom msgs/srvs/actions are
    needed. `ament_cmake` + `rosidl_default_generators` (see
-   `rules/ros2_communication.md`). Create this **first**.
+   `packs/ros2-core/rules/ros2_communication.md`). Create this **first**.
 2. **`<project>_core`** — the first real package, full Clean Architecture
    layout (domain/application/infrastructure/presentation). Delegate to
    the `new_ros2_package` skill or `/new-package <name> <py|cpp>`.
@@ -115,5 +115,5 @@ The workspace now supports the full command set. Typical next steps:
 | Extend the `.claude/` config itself | `/new-skill`, `/new-command`, `/new-agent` (skill `extending_claude_config`) |
 
 Keep `domain/` ROS-free, lifecycle by default for resource owners, and
-`declare_parameter` for every parameter — the rules in `.claude/rules/`
+`declare_parameter` for every parameter — the rules in `packs/ros2-core/rules/`
 apply from the first commit.
