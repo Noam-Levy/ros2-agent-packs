@@ -1,0 +1,14 @@
+# Codex integration
+
+Codex reads the repository's root [`AGENTS.md`](../AGENTS.md) as project
+guidance. That file routes work to the portable domain packs in
+[`packs/README.md`](../packs/README.md); use only the packs relevant to the
+task.
+
+Repo-local Codex skills use the standard `.agents/skills/<skill>/SKILL.md`
+location. The [`ros2-pack-router`](../.agents/skills/ros2-pack-router/SKILL.md)
+skill helps select and load the appropriate pack guidance.
+
+This directory is reserved for optional Codex project configuration in
+`.codex/config.toml`. The template does not set model, approval, sandbox, or
+tool permissions for adopting projects.
