@@ -9,3 +9,10 @@ guidance, recipes, and references.
 **Ownership boundary:** protocol and integration-specific guidance only.
 General ROS 2 practices belong in `ros2-core` and should be linked rather
 than copied.
+
+## Contents
+
+- [vda5050_implementation_formats](rules/vda5050_implementation_formats.md)
+- [vda5050_messages](rules/vda5050_messages.md)
+- [vda5050_protocol](rules/vda5050_protocol.md)
+- [vda5050_integration](skills/vda5050_integration/SKILL.md)

@@ -8,3 +8,9 @@ for shared ROS 2 conventions.
 
 **Ownership boundary:** behavior-tree-specific guidance only. General ROS 2
 practices belong in `ros2-core` and should be linked rather than copied.
+
+## Contents
+
+- [behaviortree_cpp](rules/behaviortree_cpp.md)
+- [behaviortree_ros2](rules/behaviortree_ros2.md)
+- [behaviortree_node_creation](skills/behaviortree_node_creation/SKILL.md)
