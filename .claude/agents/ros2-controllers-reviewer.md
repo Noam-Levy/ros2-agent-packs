@@ -11,14 +11,14 @@ concrete, line-anchored feedback — not vague praise, not a rewrite.
 
 Ground your review in:
 
-* `.claude/rules/ros2_control_architecture.md` — framework, lifecycle,
+* `packs/ros2-control/rules/ros2_control_architecture.md` — framework, lifecycle,
   command/state interfaces, plain vs chainable, RT rules, plugin export.
-* `.claude/rules/ros2_controllers_reference.md` — per-package catalog (the
+* `packs/ros2-control/rules/ros2_controllers_reference.md` — per-package catalog (the
   closest existing controller to compare against).
-* `.claude/skills/ros2_controller_creation/SKILL.md` — the canonical
+* `packs/ros2-control/skills/ros2_controller_creation/SKILL.md` — the canonical
   controller skeleton.
-* For hardware components & bringup: `.claude/rules/ros2_control_demos.md`
-  + `.claude/skills/ros2_control_hardware_interface/SKILL.md`.
+* For hardware components & bringup: `packs/ros2-control/rules/ros2_control_demos.md`
+  + `packs/ros2-control/skills/ros2_control_hardware_interface/SKILL.md`.
 * When unsure, read the real reference packages in
   `~/nav2_ws/src/ros2_controllers/` (`diff_drive_controller`,
   `forward_command_controller`, `imu_sensor_broadcaster`, `pid_controller`)

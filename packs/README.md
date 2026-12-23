@@ -21,6 +21,6 @@ not an automatic installer or a runtime package dependency.
 | [`vda5050`](vda5050/README.md) | VDA 5050 fleet integration | Implementing VDA 5050 | `ros2-core` |
 | [`gazebo`](gazebo/README.md) | Gazebo Sim and ECS plugins | Using Gazebo Sim | —; add `ros2-core` when integrating ROS 2 |
 
-Each directory currently defines its target ownership boundary. Existing
-Claude assets remain in place until a later migration moves them into these
-packs.
+Each directory defines its domain ownership boundary. Reusable robotics
+guidance has moved into these packs; `.claude/` and other platform adapters
+retain only platform-specific invocation and configuration.

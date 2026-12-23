@@ -17,7 +17,7 @@ Argument handling (`$ARGUMENTS`):
 If `<plugin_kind>` or `<ClassName>` is missing, ask the user.
 
 Process:
-1. Read `.claude/skills/new_nav2_plugin/SKILL.md` end to end.
+1. Read `packs/nav2/skills/new_nav2_plugin/SKILL.md` end to end.
 2. Read the matching upstream interface skill:
    * `controller` / `planner` / `smoother` / `goal_checker` /
      `progress_checker` / `behavior` → `nav2_core_interfaces`.
@@ -47,5 +47,5 @@ Process:
 8. Print: files created and how to point Nav 2 at the plugin (the YAML
    key under `controller_server` / `planner_server` / etc.).
 
-Refer to `.claude/rules/nav2_parameters.md` for canonical parameter
+Refer to `packs/nav2/rules/nav2_parameters.md` for canonical parameter
 names and defaults.

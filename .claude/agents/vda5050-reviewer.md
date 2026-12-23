@@ -13,13 +13,13 @@ rewrite of the patch.
 
 Ground your review in:
 
-* `.claude/rules/vda5050_protocol.md` — transport, topics, QoS, header,
+* `packs/vda5050/rules/vda5050_protocol.md` — transport, topics, QoS, header,
   action state machine (conceptual).
-* `.claude/rules/vda5050_messages.md` — complete field-by-field message
+* `packs/vda5050/rules/vda5050_messages.md` — complete field-by-field message
   spec + communication processes (the authority for field-level checks).
-* `.claude/rules/clean_architecture.md` — layer boundaries for the bridge.
-* `.claude/skills/vda5050_integration/SKILL.md` — the reference layering.
-* `.claude/rules/vda5050_implementation_formats.md` — the three accepted
+* `packs/ros2-core/rules/clean_architecture.md` — layer boundaries for the bridge.
+* `packs/vda5050/skills/vda5050_integration/SKILL.md` — the reference layering.
+* `packs/vda5050/rules/vda5050_implementation_formats.md` — the three accepted
   code formats (pydantic / ROS `.msg`+bridge / C++ structs) and the
   v2→v3 enum/field differences. Check the diff's model representation
   against the matching idiom, and flag v2 spellings

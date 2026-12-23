@@ -39,4 +39,4 @@ Process:
    (`ros2 launch <package> <node_name>.launch.py`).
 
 Never just dump a Node subclass into `__main__` — it must follow the
-Clean Architecture layout enforced by `.claude/rules/clean_architecture.md`.
+Clean Architecture layout enforced by `packs/ros2-core/rules/clean_architecture.md`.

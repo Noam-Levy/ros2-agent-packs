@@ -11,11 +11,11 @@ line-anchored feedback — not vague praise, not a rewrite.
 
 Ground your review in:
 
-* `.claude/rules/behaviortree_cpp.md` — core node hierarchy, NodeStatus,
+* `packs/behaviortree/rules/behaviortree_cpp.md` — core node hierarchy, NodeStatus,
   factory, ports/blackboard, XML v4.
-* `.claude/rules/behaviortree_ros2.md` — the four ROS 2 wrappers + their
+* `packs/behaviortree/rules/behaviortree_ros2.md` — the four ROS 2 wrappers + their
   override contract + `TreeExecutionServer`.
-* `.claude/skills/behaviortree_node_creation/SKILL.md` — the canonical
+* `packs/behaviortree/skills/behaviortree_node_creation/SKILL.md` — the canonical
   skeletons.
 * For Nav 2-specific BT nodes, defer to the `nav2_behavior_tree` skill.
 * When unsure, read the real sources in `~/nav2_ws/src/BehaviorTree.CPP/`
