@@ -1,10 +1,8 @@
-# Claude Code adapter
+# Optional Claude Code adapter
 
-The repository root [README](../README.md) is the source of truth for installing this guidance and selecting domain packs. Start with `packs/ros2-core` for ROS 2 work, then add only the specialized packs your project uses.
+The repository root [README](../README.md) is the source of truth for installing the platform-neutral `AGENTS.md` guidance and selecting domain packs. Start with `packs/ros2-core` for ROS 2 work, then add only the specialized packs the project uses.
 
-This directory contains Claude Code-specific configuration: persistent context, rules, skills, slash commands, agents, and settings. Copy or reference `.claude/` in your project when you use Claude Code. Also include the root `AGENTS.md` and selected `packs/` directories so this adapter can route Claude to the shared domain guidance.
-
-Claude Code loads [CLAUDE.md](CLAUDE.md) as its project context. That file points to the shared guidance and explains how the Claude-specific assets are used. For the full asset catalog, inspect the directories in this folder; catalog entries are intentionally maintained only in their owning files and pack indexes.
+This directory contains optional Claude Code commands, agents, skills, hooks, and settings. Use it only when a project uses Claude Code; other agents can use their own adapters. Reusable robotics rules, workflows, references, and examples belong in `packs/`.
 
 ## Personal settings
 
@@ -12,4 +10,4 @@ Use `.claude/settings.local.json` for personal permissions and environment setti
 
 ## Extending the adapter
 
-Add Claude-specific commands, agents, hooks, and settings here. Put reusable robotics rules, workflows, references, and examples in the owning domain pack instead, then link to that guidance rather than duplicating it.
+Add Claude-specific commands, agents, hooks, and settings here. Put reusable robotics guidance in its owning domain pack and link to it instead of duplicating it.

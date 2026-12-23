@@ -1,5 +1,5 @@
 ---
-description: Author a new skill under .claude/skills/<name>/SKILL.md with valid frontmatter, following the template conventions, and index it in CLAUDE.md + README.md.
+description: Author a new skill under .claude/skills/<name>/SKILL.md with valid frontmatter, following the template conventions, and index it in `.claude/README.md`.
 argument-hint: "<skill_name> [one-line description]"
 allowed-tools: ["Bash", "Read", "Write", "Edit"]
 ---
@@ -26,8 +26,7 @@ Process:
    * tone/sections matching a sibling skill (e.g.
      `ros2_controller_creation`).
 4. **Index it**:
-   * add a row to the **Skills index** in `.claude/CLAUDE.md` (correct
-     subsection).
+   * add a row to the **Skills** list in `.claude/README.md`.
    * if it is a reference-type skill, also consider a "Where things live"
      row.
 5. If it is a *scaffolding* skill, offer to also create the matching
