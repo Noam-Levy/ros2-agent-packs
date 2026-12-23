@@ -1,6 +1,6 @@
 ---
 name: extending_claude_config
-description: Author a new asset for this .claude/ template — a rule, skill, slash command, or sub-agent — following the project's conventions and wiring it into the CLAUDE.md / README.md indexes. Trigger when the user wants to add or extend a command, skill, agent, or rule (make the template itself extensible).
+description: Author a new asset for this .claude/ template — a rule, skill, slash command, or sub-agent — following the project's conventions and wiring it into the `.claude/README.md` index. Trigger when the user wants to add or extend a command, skill, agent, or rule (make the template itself extensible).
 ---
 
 # Extending the `.claude/` config
@@ -18,7 +18,7 @@ same indexing — so the config stays coherent.
 
 | Asset | Lives in | Purpose | Discovered by |
 |-------|----------|---------|---------------|
-| **rule** | `rules/<name>.md` | reference / constraints Claude should always respect | read on demand; listed in CLAUDE.md |
+| **rule** | `rules/<name>.md` | reference / constraints Claude should always respect | read on demand; listed in `.claude/README.md` |
 | **skill** | `skills/<name>/SKILL.md` | a how-to / scaffolding recipe with YAML frontmatter | the skill loader (frontmatter `name`/`description`) |
 | **command** | `commands/<name>.md` | a `/slash-command` with frontmatter | the command loader |
 | **agent** | `agents/<name>.md` | a sub-agent (`subagent_type`) with frontmatter | the Agent tool |
@@ -106,12 +106,7 @@ Do not restate the diff. Do not rewrite the patch. Stay short.
 
 After creating the file, index it so it is discoverable:
 
-1. **`.claude/CLAUDE.md`**
-   - rule → add a row to the **Rules** table (and "Where things live").
-   - skill → add a row to the **Skills index** (right subsection).
-   - command → add a row to the **Slash commands** table.
-   - agent → add a row to the **Sub-agents** table.
-2. **`.claude/README.md`**
+1. **`.claude/README.md`**
    - add the file to the `rules/` or `agents/` tree, or the command list
      under "How to use".
 3. If the asset documents an external repo, note the clone path and
@@ -121,7 +116,7 @@ After creating the file, index it so it is discoverable:
 
 - [ ] Frontmatter present & valid (skills/commands/agents).
 - [ ] Cross-links use real existing file names.
-- [ ] Indexed in **both** CLAUDE.md and README.md.
+- [ ] Indexed in `.claude/README.md`.
 - [ ] Tone/sections match a sibling asset of the same type.
 - [ ] For scaffolding skills: a matching command exists (and a reviewer
       agent if it warrants review).
