@@ -7,7 +7,7 @@ description: Design ROS 2 nodes and packages using Clean Architecture, clear mod
 
 Use this skill to decide what a node and its surrounding modules own, where code belongs, and how to organize it as the system grows. A ROS 2 node is an infrastructure adapter: it connects ROS communication to application behavior. It should coordinate inputs and outputs, not become the home of domain policy.
 
-For C++ projects that use the shared `common` package, follow [Common BaseNode](../common_base_node/SKILL.md) for the concrete node framework API and lifecycle. This skill explains where that node belongs in the architecture; the linked skill explains how to implement it.
+For projects that use the shared `common` package, follow [Common BaseNode](../common_base_node/SKILL.md) for the concrete node framework API and lifecycle. This skill explains where that node belongs in the architecture; the linked skill explains how to implement it.
 
 ## Clean Architecture in ROS 2
 
