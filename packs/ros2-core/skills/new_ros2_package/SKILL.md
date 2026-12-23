@@ -16,10 +16,12 @@ not, ask the user to run `mkdir -p ~/<ws>/src && cd ~/<ws>` first.
    choose `ament_cmake`. If it's an application-level orchestrator
    (lifecycle launchers, mission scripts, glue code), `ament_python`
    is fine.
-2. **Domain vs Infra mix** — even a thin package gets all four Clean
-   Architecture layers. The cost of empty `domain/` and `application/`
-   folders is zero, and it forces correct placement when behaviour
-   grows.
+2. **Domain vs Infra mix** — organize around real responsibilities and
+   dependencies. Keep domain and application policy independent of ROS;
+   add layer directories when they represent code the package actually
+   owns. Do not create empty layers just to match a template. See
+   [ROS 2 Node Creation](../ros2_node_creation/SKILL.md) for the
+   architecture and package organization guidance.
 3. **Interfaces package** — if the package needs custom messages,
    services, or actions, create a separate `<name>_msgs` package
    *first* (ament_cmake with `rosidl_default_generators`). The
