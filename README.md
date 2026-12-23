@@ -103,12 +103,13 @@ gz-sim / Gazebo:
 ```bash
 cd ~/your_ws
 cp -r /path/to/ros2-claude-code-template/.claude .
+cp /path/to/ros2-claude-code-template/AGENTS.md .
 cp /path/to/ros2-claude-code-template/.gitignore .gitignore.template  # merge with yours
 ```
 
-Then open the workspace with Claude Code — it will pick up
-`.claude/CLAUDE.md`, the skills, rules, commands, and agents
-automatically.
+Then open the workspace with Claude Code. It reads the root `AGENTS.md`
+for shared instructions; Claude-specific commands, agents, skills, and settings
+remain under `.claude/`.
 
 ## License
 

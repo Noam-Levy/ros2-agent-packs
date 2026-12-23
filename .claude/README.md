@@ -1,10 +1,9 @@
 # .claude — ROS 2 / Nav 2 + Gazebo Sim Clean Architecture Template
 
-This folder is the persistent configuration that lets Claude Code work
-on ROS 2 (especially Nav 2) **and** Gazebo Sim (gz-sim, the ECS C++
-side) projects while staying faithful to Clean Architecture principles.
-When you start a new project you can copy this template as `.claude/`
-and use it directly.
+This folder contains Claude Code-specific commands, agents, skills, and settings.
+Shared project instructions live in the repository root `AGENTS.md`, which
+Claude Code reads when no `CLAUDE.md` is present. Copy or reference both
+`AGENTS.md` and `.claude/` when adopting this setup.
 
 > Two parallel sets run side by side:
 > * **ROS 2 / Nav 2** side → colcon, ament, pluginlib, Clean
@@ -21,8 +20,7 @@ and use it directly.
 
 ```
 .claude/
-├── README.md            # this file (English overview)
-├── CLAUDE.md            # persistent project context loaded into Claude
+├── README.md            # this file (Claude-specific setup and asset index)
 ├── settings.json        # permissions / hooks / env variables
 ├── commands/            # /slash commands (invoked from the terminal)
 │   │  ── ROS 2 / Nav 2 side ──
