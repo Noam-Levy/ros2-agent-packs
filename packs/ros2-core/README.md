@@ -27,6 +27,7 @@ adapters.
 - [ros2_lifecycle](skills/ros2_lifecycle/SKILL.md)
 - [ros2_messaging](skills/ros2_messaging/SKILL.md)
 - [ros2_node_creation](skills/ros2_node_creation/SKILL.md)
+- [common_base_node](skills/common_base_node/SKILL.md)
 - [ros2_service_action](skills/ros2_service_action/SKILL.md)
 - [ros2_testing](skills/ros2_testing/SKILL.md)
 - [ros2_transforms](skills/ros2_transforms/SKILL.md)

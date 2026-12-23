@@ -18,7 +18,8 @@ Process:
 1. Verify the package exists and matches the requested language
    (look at the build type in `package.xml`).
 2. Read the relevant skill:
-   * `ros2_node_creation` for `standard`.
+   * `ros2_node_creation` for architecture, module responsibilities, and file/package organization.
+   * `common_base_node` as well for C++ nodes using the project's common package.
    * `ros2_lifecycle` for `lifecycle`.
 3. Place files following Clean Architecture:
    * **Infrastructure** layer hosts the ROS 2 adapter (the actual Node).
@@ -38,5 +39,6 @@ Process:
 8. Print: files created, the launch command to try it
    (`ros2 launch <package> <node_name>.launch.py`).
 
-Never just dump a Node subclass into `__main__` — it must follow the
-Clean Architecture layout enforced by `.claude/rules/clean_architecture.md`.
+Never put substantial application or domain policy in a ROS node. Follow
+the Clean Architecture and package organization guidance in
+`packs/ros2-core/skills/ros2_node_creation/SKILL.md`.
