@@ -6,7 +6,7 @@ library `behaviortree_cpp`). The ROS 2 integration is a separate layer —
 see `behaviortree_ros2.md`.
 
 - Upstream + docs: <https://www.behaviortree.dev>
-- The repo ships its own `CLAUDE.md` at its root — read it for build /
+- The repo ships its own `AGENTS.md` at its root — read it for build /
   lint / test specifics. C++17, CMake 3.16.3+, Google style, 90-col.
 
 > A behavior tree is a **tick-driven** tree: the root is ticked at some

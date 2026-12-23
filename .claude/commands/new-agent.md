@@ -1,5 +1,5 @@
 ---
-description: Author a new sub-agent under .claude/agents/<name>.md with valid frontmatter (name/description/tools/model), following the template conventions, and index it in CLAUDE.md + README.md.
+description: Author a new sub-agent under .claude/agents/<name>.md with valid frontmatter (name/description/tools/model), following the template conventions, and index it in `.claude/README.md`.
 argument-hint: "<agent_name> [reviewer|architect] [domain]"
 allowed-tools: ["Bash", "Read", "Write", "Edit"]
 ---
@@ -36,7 +36,7 @@ Process:
    * body for an **architect**: trade-off framing, decision questions, and
      "returns a recommendation with trade-offs, not implementation".
 4. **Index it**: add a row to the **Sub-agents** table in
-   `.claude/CLAUDE.md` and to the `agents/` tree in `.claude/README.md`.
+   the `agents/` tree in `.claude/README.md`.
 5. Print: file created + the index rows added.
 
 Ground every reviewer checklist item in an actual rule/skill so the

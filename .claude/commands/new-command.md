@@ -1,5 +1,5 @@
 ---
-description: Author a new slash command under .claude/commands/<name>.md with valid frontmatter, following the template conventions, and index it in CLAUDE.md + README.md.
+description: Author a new slash command under .claude/commands/<name>.md with valid frontmatter, following the template conventions, and index it in `.claude/README.md`.
 argument-hint: "<command_name> [paired_skill] [one-line description]"
 allowed-tools: ["Bash", "Read", "Write", "Edit"]
 ---
@@ -29,7 +29,7 @@ Process:
    * match the structure of a sibling command (e.g. `new-node.md`,
      `new-controller.md`).
 4. **Index it**: add a row to the **Slash commands** table in
-   `.claude/CLAUDE.md`, and to the command list in `.claude/README.md`
+   the command list in `.claude/README.md`
    under "How to use".
 5. Print: file created + the index rows added.
 
