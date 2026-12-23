@@ -19,7 +19,13 @@ Process:
    (look at the build type in `package.xml`).
 2. Read the relevant skill:
    * `ros2_node_creation` for architecture, module responsibilities, and file/package organization.
-   * `common_base_node` as well for C++ nodes using the project's common package.
+   * `common_base_node` for every language and node kind. Use its setup
+     ordering, separation of configuration from runtime work, event-driven
+     versus periodic behavior, and shared node responsibilities as design
+     guidance. Translate these concepts into the requested language and
+     available framework; do not assume the C++ package provides a Python API.
+     Keep `common::BaseNode`, `rclcpp`, and package-specific API examples
+     limited to C++ nodes.
    * `ros2_lifecycle` for `lifecycle`.
 3. Place files following Clean Architecture:
    * **Infrastructure** layer hosts the ROS 2 adapter (the actual Node).

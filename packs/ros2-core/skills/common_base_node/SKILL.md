@@ -1,15 +1,28 @@
 ---
 name: Common BaseNode
-description: Implement C++ ROS 2 nodes with the project common::BaseNode lifecycle, parameter specs, monitoring, QoS, diagnostics, TF, logging, and keep-alive
+description: Apply the project BaseNode structure and lifecycle concepts to ROS 2 nodes in any supported language; use the concrete common::BaseNode API for C++ only
 ---
 
 # Common BaseNode
 
-Use this skill when implementing a C++ node in a workspace that provides the project `common` package. `common::BaseNode` owns shared node mechanics; concrete nodes declare their work in setup hooks and supply application behavior. Do not add another generic base node beside it.
+Use this skill when implementing ROS 2 nodes in any supported language. It describes the project's shared node structure and lifecycle conventions: declare setup responsibilities in distinct hooks, keep configuration ordered and separate from runtime behavior, distinguish event-driven work from periodic work, and keep shared mechanics out of application policy.
+
+The concrete implementation is the C++ `common::BaseNode` API in the `common` package. Use that API only for C++ nodes in workspaces that provide the package. For Python or another supported language, translate the structural and lifecycle guidance into that language's ROS 2 framework and existing project conventions. Do not invent or imply a Python `BaseNode`, `ParamSpec`, logger, monitoring, or other API supplied by the C++ package. Do not create a parallel generic base class unless the project explicitly calls for one.
 
 For architecture, responsibilities, module boundaries, and file/package organization, see [ROS 2 Node Creation](../ros2_node_creation/SKILL.md).
 
-## Lifecycle and setup hooks
+## Shared structure and lifecycle concepts
+
+For every language, keep node setup responsibilities explicit and ordered: parameters, subscriptions, publishers, services, actions, other resources, and diagnostics where supported. Configure resources after the concrete node is constructed; avoid virtual or overridable setup calls from a base constructor. Separate event-triggered work from required periodic work, and make the periodic callback explicit when the node requires periodic execution. Preserve the same startup validation and runtime behavior across node styles.
+
+Map these conventions to the target language's native ROS 2 facilities. For example, a Python node can use clearly named private setup methods called in order from its concrete initialization flow, while keeping callbacks and application policy in their appropriate modules. Reuse established project abstractions where they exist; this skill does not define a Python API for the C++ `common` package.
+
+## C++ `common::BaseNode` implementation
+
+All API names and code examples in the sections below are specific to the
+project's C++ `common::BaseNode` implementation. For other languages, apply
+the shared concepts above using the target language's native ROS 2 APIs; these
+examples do not imply equivalent Python or cross-language APIs.
 
 Construct the node under `std::shared_ptr`, then call `run()` after construction. `run()` calls the protected hooks in this order:
 
