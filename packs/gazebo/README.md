@@ -8,3 +8,11 @@ also develops ROS 2 software; the packs remain independently usable.
 
 **Ownership boundary:** Gazebo Sim and ECS guidance only. ROS 2 integration
 guidance belongs in `ros2-core` and should be linked rather than copied.
+
+## Contents
+
+- [gz-build](skills/gz-build/SKILL.md)
+- [gz-ecs-overview](skills/gz-ecs-overview/SKILL.md)
+- [gz-test](skills/gz-test/SKILL.md)
+- [new-component](skills/new-component/SKILL.md)
+- [new-system](skills/new-system/SKILL.md)

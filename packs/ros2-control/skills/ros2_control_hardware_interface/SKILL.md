@@ -9,10 +9,10 @@ How to bring up a real (or simulated) robot under ros2_control: write a
 `hardware_interface` plugin, wire it in the URDF, and launch it. Mirrors
 the patterns in `~/nav2_ws/src/ros2_control_demos/`.
 
-- Framework + interfaces + lifecycle: `rules/ros2_control_architecture.md`.
-- Example catalog (copy the closest one): `rules/ros2_control_demos.md`.
+- Framework + interfaces + lifecycle: `packs/ros2-control/rules/ros2_control_architecture.md`.
+- Example catalog (copy the closest one): `packs/ros2-control/rules/ros2_control_demos.md`.
 - Controller side (the plugin that *commands* this hardware):
-  `skills/ros2_controller_creation/SKILL.md`.
+  `packs/ros2-control/skills/ros2_controller_creation/SKILL.md`.
 - Reference implementations to mirror:
   - whole robot → `example_1` (RRBot `SystemInterface`)
   - mobile base → `example_2` (DiffBot)
