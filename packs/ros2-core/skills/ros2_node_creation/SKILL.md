@@ -1,241 +1,157 @@
 ---
 name: ROS2 Node Creation
-description: Guide for creating ROS2 nodes following Clean Architecture principles (Python & C++)
+description: Create ROS 2 nodes with Clean Architecture boundaries and the project common::BaseNode API for C++
 ---
 
-# ROS2 Node Creation Skill
+# ROS 2 Node Creation
 
-This skill is used to create ROS2 nodes that adhere to Clean Architecture principles. It covers both Python and C++ implementations.
+Keep ROS interfaces in the infrastructure layer. Put policy and business rules in application/domain code that does not depend on `rclcpp`, `rclpy`, ROS messages, or ROS services. Inject application interfaces into nodes and translate between ROS messages and application types at the node boundary.
 
-## Directory Structure
+For C++, use the project `common::BaseNode` from the `common` package. Do not create another generic base class. `BaseNode` owns setup orchestration, parameter registration, monitored subscriptions, optional diagnostics, TF context, and optional keep-alive reporting.
 
+## C++ node lifecycle
+
+`BaseNode::run()` calls the protected setup hooks in this order:
+
+1. `setupParameters()`
+2. `setupSubscribers()`
+3. `setupPublishers()`
+4. `setupServices()`
+5. `setupActions()`
+6. `setupOther()`
+7. `setupDiagnostics()`
+
+It then installs parameter validation and timers, calls `onStarted()`, and spins. `onStopped()` runs after spinning ends. Override only the hooks the node needs. Create entities in these hooks; do not call virtual setup methods from a constructor. Construct the node under `std::shared_ptr` and call `run()` after construction.
+
+Use the event-driven constructor when work comes from subscriptions, services, or actions:
+
+```cpp
+ExampleNode()
+    : common::BaseNode("example_node") {}
 ```
-src/
-├── domain/                    # Business Logic Layer
-│   ├── entities/             # Core business objects
-│   ├── repositories/         # Repository interfaces (abstract)
-│   └── use_cases/           # Business rules
-├── application/              # Application Layer
-│   ├── services/            # Application services
-│   └── interfaces/          # Port interfaces
-└── infrastructure/           # Infrastructure Layer
-    └── ros2/
-        ├── nodes/           # ROS2 Node implementations
-        ├── publishers/      # Publisher adapters
-        ├── subscribers/     # Subscriber adapters
-        └── services/        # Service adapters
+
+Use the periodic constructor when the node has a required periodic unit of work. It requires a positive rate and a non-empty callback; startup rejects an invalid callback. The timer calls the callback at the configured rate and records a work unit automatically:
+
+```cpp
+ExampleNode()
+    : common::BaseNode("example_node", 20, [this] { update(); }) {}
 ```
 
-## Python Implementation
+Keep callbacks short and delegate substantial policy to injected application services. Periodic nodes should put periodic work in the constructor callback; event-driven nodes should do their work in subscription/service/action callbacks.
 
-### 1. Base Node Template
+## Parameters
+
+Declare every parameter through `parameters().declare(...)` in `setupParameters()`. Add descriptions and constraints with `common::ParamSpec`; this is the source for parameter metadata and runtime validation.
+
+```cpp
+void setupParameters() override {
+  update_rate_ = parameters().declare(
+      "update_rate",
+      20.0,
+      common::ParamSpec{}
+          .withDescription("Control update frequency")
+          .withUnit("Hz")
+          .withRange(1.0, 100.0));
+
+  mode_ = parameters().declare(
+      "mode",
+      std::string("automatic"),
+      common::ParamSpec{}
+          .withDescription("Operating mode")
+          .withOptions({"automatic", "manual"}));
+}
+```
+
+Use `.readOnly()` for values that must not change after startup. Do not separately call `declare_parameter` for parameters managed by `ParameterRegistry`.
+
+## Publishers and QoS
+
+Choose QoS from the communication contract. The `common/qos` header provides only the project’s named semantic profiles:
+
+```cpp
+#include "qos/qos.hpp"
+
+// Sensor data: standard sensor profile, with caller-selected history depth.
+auto sensor_qos = common::qos::SensorQoS(5);
+
+// Retain the latest configuration sample for late joiners.
+auto config_qos = common::qos::LatchedQoS(1);
+```
+
+For other policies, use standard `rclcpp::QoS` directly and make reliability, durability, and depth visible at the call site. Do not use an opaque project `DefaultQoS()` wrapper.
+
+## Monitored subscriptions
+
+Use `createMonitoredSubscription<MessageT>()` when the node needs to detect stale input and recovery. Provide a positive timeout, a check period if the default 50 ms does not fit, and optional transition callbacks. The timeout clock starts after the first message arrives; a topic that has never published does not transition to timed out. A later message after timeout triggers `on_recovered`.
+
+```cpp
+void setupSubscribers() override {
+  common::FreshnessPolicy freshness;
+  freshness.timeout = std::chrono::seconds(2);
+  freshness.on_timeout = [this] { logger().warn("input_stale"); };
+  freshness.on_recovered = [this] { logger().info("input_recovered"); };
+
+  input_ = createMonitoredSubscription<std_msgs::msg::String>(
+      "input", common::qos::SensorQoS(5),
+      [this](std_msgs::msg::String::ConstSharedPtr message) {
+        handleInput(message->data);
+        markWork();
+      },
+      std::move(freshness));
+}
+```
+
+The wrapper tracks message freshness; it does not count useful work. For event-driven nodes, call `markWork()` after the callback completes a useful unit of work. Avoid retaining message pointers beyond the callback unless their lifetime and executor concurrency are handled deliberately.
+
+## Diagnostics and logging
+
+Register diagnostics from `setupDiagnostics()` through the lazy `diagnostics()` accessor. The updater is created only when requested.
+
+```cpp
+void setupDiagnostics() override {
+  diagnostics().add("node health", [this](diagnostic_updater::DiagnosticStatusWrapper& status) {
+    status.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Node is operational");
+    status.add("update_rate_hz", update_rate_);
+  });
+}
+```
+
+Use `logger()` for structured events and fields. `BaseNode` defaults to the ROS logger adapter; inject another `common::Logger` implementation with `setLogger()` when the application uses a different observability backend. Keep logging behind the interface rather than coupling node policy to a specific backend.
+
+## Keep-alive reporting
+
+Keep-alive is optional and project-owned. `common::KeepAliveOptions` supplies a node ID, reporting period, and a callback receiving `common::KeepAliveRecord` (`node_id`, node name, ROS timestamp, and smoothed work rate). The base class owns timing and work-rate calculation; the project owns the message schema, topic, QoS, and transport.
+
+Adapt records to the project’s keep-alive message and publish them from the callback. For event-driven nodes, `markWork()` contributes to the reported work rate. Periodic nodes count each periodic tick automatically. Do not count one unit twice.
+
+```cpp
+common::KeepAliveOptions keep_alive;
+keep_alive.node_id = 12;
+keep_alive.period = std::chrono::milliseconds(200);
+keep_alive.publish = [this](const common::KeepAliveRecord& record) {
+  publishProjectKeepAlive(record);  // Convert to the project's message and topic.
+};
+```
+
+Pass the options to either constructor after `NodeOptions` and optional TF options. Create the publisher during `setupPublishers()`; the reporting timer starts after setup completes.
+
+## TF context
+
+Pass `common::TfContextOptions` to the constructor only when the node needs TF. Access the configured context through `tf()`. Keep TF message conversions and frame handling at the infrastructure boundary.
+
+## Python nodes
+
+`common::BaseNode` is a C++ package API. For Python, subclass `rclpy.node.Node` directly and keep setup in that concrete node’s initialization flow. Use named setup methods for parameters, subscriptions, publishers, services, and timers when that makes the order clear. Do not copy the C++ `BaseNode` abstraction into Python or call overridable setup methods from a shared base constructor.
 
 ```python
-#!/usr/bin/env python3
-"""
-ROS2 Node: [NodeName]
-Description: [Node Description]
-"""
-
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-
-from typing import Optional, Callable
-from abc import ABC, abstractmethod
-
-
-class BaseNode(Node, ABC):
-    """Base class for all nodes."""
-
-    def __init__(self, node_name: str):
-        super().__init__(node_name)
+class ExampleNode(Node):
+    def __init__(self):
+        super().__init__("example_node")
         self._setup_parameters()
-        self._setup_publishers()
         self._setup_subscribers()
-        self._setup_services()
-        self._setup_timers()
-        self.get_logger().info(f'{node_name} initialized')
+        self._setup_publishers()
 
-    @abstractmethod
-    def _setup_parameters(self) -> None:
-        """Define ROS2 parameters."""
-        pass
-
-    @abstractmethod
-    def _setup_publishers(self) -> None:
-        """Create publishers."""
-        pass
-
-    @abstractmethod
-    def _setup_subscribers(self) -> None:
-        """Create subscribers."""
-        pass
-
-    def _setup_services(self) -> None:
-        """Create services (optional)."""
-        pass
-
-    def _setup_timers(self) -> None:
-        """Create timers (optional)."""
-        pass
-
-    def get_default_qos(self) -> QoSProfile:
-        """Default QoS profile."""
-        return QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10
-        )
-```
-
-### 2. Concrete Node Implementation
-
-```python
-# ... (Same as before, but with English comments) ...
-# See previous version for logic, just translate comments
-```
-
-## C++ Implementation
-
-### 1. Base Node Template (Header)
-
-```cpp
-// infrastructure/ros2/nodes/base_node.hpp
-#pragma once
-
-#include <rclcpp/rclcpp.hpp>
-#include <string>
-#include <memory>
-
-namespace infrastructure::ros2::nodes {
-
-class BaseNode : public rclcpp::Node {
-public:
-    explicit BaseNode(const std::string& node_name,
-                      const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
-    virtual ~BaseNode() = default;
-
-protected:
-    virtual void setup_parameters() = 0;
-    virtual void setup_publishers() = 0;
-    virtual void setup_subscribers() = 0;
-    virtual void setup_services() {}
-    virtual void setup_timers() {}
-
-    rclcpp::QoS get_default_qos() const;
-};
-
-} // namespace infrastructure::ros2::nodes
-```
-
-### 2. Base Node Template (Source)
-
-```cpp
-// infrastructure/ros2/nodes/base_node.cpp
-#include "infrastructure/ros2/nodes/base_node.hpp"
-
-namespace infrastructure::ros2::nodes {
-
-BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& options)
-    : Node(node_name, options) {
-
-    // Virtual calls in constructor are dangerous in C++,
-    // but common in ROS2 if careful or using an init() method.
-    // Better pattern: Call these in a separate init() or distinct lifecycle.
-    // For simplicity in this template, we assume derived classes handle initialization
-    // or use the lifecycle node pattern.
-}
-
-rclcpp::QoS BaseNode::get_default_qos() const {
-    return rclcpp::QoS(10)
-        .reliability(rmw_qos_reliability_policy_t::RMW_QOS_POLICY_RELIABILITY_RELIABLE)
-        .history(rmw_qos_history_policy_t::RMW_QOS_POLICY_HISTORY_KEEP_LAST);
-}
-
-} // namespace infrastructure::ros2::nodes
-```
-
-### 3. Concrete Node Implementation (C++)
-
-```cpp
-// infrastructure/ros2/nodes/sensor_node.hpp
-#pragma once
-
-#include "infrastructure/ros2/nodes/base_node.hpp"
-#include "application/services/sensor_service.hpp"
-#include <std_msgs/msg/float64.hpp>
-#include <sensor_msgs/msg/temperature.hpp>
-
-namespace infrastructure::ros2::nodes {
-
-class SensorNode : public BaseNode {
-public:
-    explicit SensorNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
-
-    // Dependency Injection
-    void set_sensor_service(std::shared_ptr<application::services::ISensorService> service);
-
-protected:
-    void setup_parameters() override;
-    void setup_publishers() override;
-    void setup_subscribers() override;
-    void setup_timers() override;
-
-private:
-    void raw_callback(const std_msgs::msg::Float64::SharedPtr msg);
-    void timer_callback();
-
-    std::shared_ptr<application::services::ISensorService> sensor_service_;
-
-    rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr temp_pub_;
-    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr raw_sub_;
-    rclcpp::TimerBase::SharedPtr timer_;
-
-    double update_rate_;
-    std::string sensor_topic_;
-};
-
-} // namespace infrastructure::ros2::nodes
-```
-
-### 4. Dependency Injection (C++)
-
-```cpp
-// application/services/sensor_service.hpp
-#pragma once
-#include "domain/entities/sensor_data.hpp"
-
-namespace application::services {
-
-class ISensorService {
-public:
-    virtual ~ISensorService() = default;
-    virtual domain::entities::SensorData process(double raw_data) = 0;
-};
-
-} // namespace application::services
-```
-
-## QoS Profiles (C++)
-
-```cpp
-// infrastructure/ros2/qos_profiles.hpp
-#pragma once
-#include <rclcpp/qos.hpp>
-
-namespace infrastructure::ros2 {
-
-class QoSProfiles {
-public:
-    static rclcpp::QoS sensor_data() {
-        return rclcpp::QoS(1).best_effort().durability_volatile();
-    }
-
-    static rclcpp::QoS command() {
-        return rclcpp::QoS(10).reliable().transient_local();
-    }
-};
-
-} // namespace
+    def _setup_parameters(self):
+        self.declare_parameter("update_rate", 20.0)
+        self.update_rate = self.get_parameter("update_rate").value
 ```
