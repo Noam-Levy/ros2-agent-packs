@@ -12,7 +12,7 @@ implementations is how the *in-memory model* maps to that JSON.
 
 ## Reference implementations
 
-| Repo (in `~/nav2_ws/src/`) | Role | Lang | Spec ver | Model format |
+| Repository | Role | Lang | Spec ver | Model format |
 |----------------------------|------|------|----------|--------------|
 | `isaac_mission_dispatch` | fleet / master-control | Python | v2.x | **pydantic** BaseModel, camelCase fields |
 | `isaac_ros_cloud_control` | robot / AGV (ROS 2) | C++ + Py | v2.x | **ROS 2 `.msg`** (snake_case) + MQTT bridge that case-converts |
@@ -183,7 +183,7 @@ void from_json(const nlohmann::json& j, Action& a) {
   is QoS 1 with a `CONNECTION_BROKEN` last will; rest QoS 0.
 - **Validation belongs on the model / boundary** (pydantic validators,
   C++ order-graph validator, schema check) — not in business logic.
-- Always validate against `~/nav2_ws/src/VDA5050/json_schemas/*.schema`.
+- Always validate against the [official VDA5050 JSON schemas](https://github.com/VDA5050/VDA5050/tree/main/json_schemas).
 
 ## v2 → v3 enum/field differences (use the v3 spelling when generating)
 

@@ -1,6 +1,6 @@
 # Nav2 Localization & Map Server
 
-Source: `~/nav2_ws/src/navigation2/nav2_amcl/` and `nav2_map_server/`
+Source: [Nav2 `nav2_amcl`](https://github.com/ros-navigation/navigation2/tree/main/nav2_amcl) and [`nav2_map_server`](https://github.com/ros-navigation/navigation2/tree/main/nav2_map_server).
 
 ## AMCL (Adaptive Monte Carlo Localization)
 

@@ -10,14 +10,14 @@ control, jointly published by the **VDA** and **VDMA**.
 - **Authoritative source:** the PDF on the VDA website is the legally
   valid version — <https://www.vda.de/vda-5050> (this reference tracks
   *VDA5050-V3.0.0-2025-03*).
-- **Machine-readable spec:** `~/nav2_ws/src/VDA5050/` (git tag
+- **Machine-readable spec:** [official VDA5050 repository](https://github.com/VDA5050/VDA5050) (git tag
   `3.0.0`, branch `main`):
   - `VDA5050_EN.md` — full prose specification.
   - `json_schemas/*.schema` — JSON Schema for every message
     (`order`, `instantActions`, `state`, `visualization`,
     `connection`, `factsheet`, `zoneSet`, `responses`).
   - `assets/` — UML / process diagrams.
-- **Reference ROS 2 implementation:** `~/nav2_ws/src/vda5050_connector/`
+- **Reference ROS 2 implementation:** `<workspace>/src/vda5050_connector` (if available in the adopting project).
   — a Clean-Architecture bridge that maps VDA 5050 onto Nav 2. See
   skill `vda5050_integration`.
 
@@ -357,5 +357,5 @@ fleet: order(orderId, orderUpdateId=0, base+horizon)
   carrying the offending `orderId`/`orderUpdateId`.
 
 For full prose (corridors, zones, maps, request/response) read
-`~/nav2_ws/src/VDA5050/VDA5050_EN.md` §6, and validate any message
+the [official specification](https://github.com/VDA5050/VDA5050/blob/main/VDA5050_EN.md) §6, and validate any message
 against the corresponding `json_schemas/*.schema`.

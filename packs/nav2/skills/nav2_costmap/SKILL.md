@@ -1,6 +1,6 @@
 # Nav2 Costmap2D
 
-Source: `~/nav2_ws/src/navigation2/nav2_costmap_2d/`
+Source: [Nav2 `nav2_costmap_2d` package](https://github.com/ros-navigation/navigation2/tree/main/nav2_costmap_2d).
 
 ## Architecture
 

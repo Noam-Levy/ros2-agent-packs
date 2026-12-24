@@ -1,7 +1,7 @@
 # BehaviorTree.CPP v4 — Core Reference
 
 The C++ behavior-tree library that Nav 2 and BehaviorTree.ROS2 build on.
-Source: `~/nav2_ws/src/BehaviorTree.CPP/` (~**v4.9.0**, namespace `BT::`,
+Source: [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP) (~**v4.9.0**, namespace `BT::`,
 library `behaviortree_cpp`). The ROS 2 integration is a separate layer —
 see `behaviortree_ros2.md`.
 

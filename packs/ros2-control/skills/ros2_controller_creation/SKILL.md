@@ -6,7 +6,7 @@ description: Scaffold or extend a ros2_control controller or broadcaster (Contro
 # Writing a ros2_control Controller / Broadcaster
 
 How to create or extend a controller in the **ros2_control** framework,
-following the conventions used across `~/nav2_ws/src/ros2_controllers/`.
+following the conventions used across the [ros2_controllers repository](https://github.com/ros-controls/ros2_controllers).
 
 - Framework, lifecycle, and real-time rules: [ros2_control architecture](../../rules/ros2_control_architecture.md).
 - Existing controller catalog: [controller reference](../../rules/ros2_controllers_reference.md).

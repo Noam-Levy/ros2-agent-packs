@@ -25,9 +25,9 @@ Ground your review in:
   against the matching idiom, and flag v2 spellings
   (`CONNECTIONBROKEN`/`TEACHIN`, missing `SINGLE`/`HIBERNATING`/`RETRIABLE`)
   when the project targets v3.0.0.
-* Real reference impls: `~/nav2_ws/src/isaac_mission_dispatch`,
-  `isaac_ros_cloud_control`, `vda5050_core`.
-* When a detail is ambiguous, consult `~/nav2_ws/src/VDA5050/`
+* Real reference implementations: [Isaac Mission Dispatch](https://github.com/NVIDIA-ISAAC/isaac_mission_dispatch),
+  [Isaac ROS Cloud Control](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_cloud_control), and [vda5050_core](https://github.com/ros-industrial/vda5050_core).
+* When a detail is ambiguous, consult the [official VDA5050 specification repository](https://github.com/VDA5050/VDA5050)
   (`VDA5050_EN.md`, `json_schemas/*.schema`) — the JSON schema is the
   machine-checkable truth, the VDA PDF/document wins on conflicts.
 

@@ -1,6 +1,6 @@
 # Nav2 Server Nodes
 
-Source: `~/nav2_ws/src/navigation2/`
+Source: [Nav2 repository](https://github.com/ros-navigation/navigation2).
 
 ## Lifecycle Manager
 

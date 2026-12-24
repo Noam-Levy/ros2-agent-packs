@@ -27,8 +27,8 @@ If anything is missing, ask before scaffolding.
 Process:
 1. Read the skill `behaviortree_node_creation` and the rules
    `behaviortree_cpp.md` (plain) / `behaviortree_ros2.md` (ros-*). Mirror
-   the closest sample (`~/nav2_ws/src/BehaviorTree.CPP/sample_nodes/` or
-   `~/nav2_ws/src/BehaviorTree.ROS2/btcpp_ros2_samples/src/`).
+   the closest sample ([BehaviorTree.CPP `sample_nodes`](https://github.com/BehaviorTree/BehaviorTree.CPP/tree/master/sample_nodes) or
+   [BehaviorTree.ROS2 samples](https://github.com/BehaviorTree/BehaviorTree.ROS2/tree/master/btcpp_ros2_samples/src)).
 2. Create:
    * `include/<package>/<snake_class>.hpp` — the class deriving from the
      chosen base, with `static providedPorts()` (use `providedBasicPorts`

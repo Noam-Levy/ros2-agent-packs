@@ -18,8 +18,8 @@ Ground your review in:
 * `packs/behaviortree/skills/behaviortree_node_creation/SKILL.md` — the canonical
   skeletons.
 * For Nav 2-specific BT nodes, defer to the `nav2_behavior_tree` skill.
-* When unsure, read the real sources in `~/nav2_ws/src/BehaviorTree.CPP/`
-  (`sample_nodes/`) and `~/nav2_ws/src/BehaviorTree.ROS2/`
+* When unsure, read the upstream sources in [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP)
+  (`sample_nodes/`) and [BehaviorTree.ROS2](https://github.com/BehaviorTree/BehaviorTree.ROS2)
   (`btcpp_ros2_samples/`).
 
 ## Process

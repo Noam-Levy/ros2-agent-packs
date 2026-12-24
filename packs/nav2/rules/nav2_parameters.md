@@ -1,7 +1,7 @@
 # Nav2 Key Parameters Reference
 
 ## Default Config File
-`~/nav2_ws/src/navigation2/nav2_bringup/params/nav2_params.yaml`
+[`nav2_bringup/params/nav2_params.yaml`](https://github.com/ros-navigation/navigation2/blob/main/nav2_bringup/params/nav2_params.yaml)
 
 ## AMCL (Localization)
 

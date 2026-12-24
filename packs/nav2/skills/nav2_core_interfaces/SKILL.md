@@ -1,6 +1,6 @@
 # Nav2 Core Plugin Interfaces
 
-Source: `~/nav2_ws/src/navigation2/nav2_core/include/nav2_core/`
+Source: [Nav2 `nav2_core` interfaces](https://github.com/ros-navigation/navigation2/tree/main/nav2_core/include/nav2_core/).
 
 ## Plugin Base Classes
 

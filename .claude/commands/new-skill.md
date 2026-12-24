@@ -21,7 +21,7 @@ Process:
    * YAML frontmatter `name:` + `description:` (the description must say
      **what it does and when to trigger**).
    * a body: intro + pointers to the relevant `rules/` and any reference
-     repo under `~/nav2_ws/src/`, a "first decision" section if it has
+     upstream repository URL, a "first decision" section if it has
      variants, step-by-step instructions, and a "Common pitfalls" list.
    * tone/sections matching a sibling skill (e.g.
      `ros2_controller_creation`).
