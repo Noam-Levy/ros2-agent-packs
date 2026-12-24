@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "vda5050",
+  "version": "0.1.0",
+  "description": "VDA 5050 protocol and fleet integration skills and references."
+}

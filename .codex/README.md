@@ -12,3 +12,7 @@ skill helps select and load the appropriate pack guidance.
 This directory is reserved for optional Codex project configuration in
 `.codex/config.toml`. The template does not set model, approval, sandbox, or
 tool permissions for adopting projects.
+
+The repo marketplace at [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json)
+distributes the domain packs as Codex plugins. Install `ros2-core` first for
+general ROS 2 work, then add any domain plugins the project uses.

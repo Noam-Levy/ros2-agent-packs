@@ -35,6 +35,31 @@ your-project/
 
 The root [`AGENTS.md`](AGENTS.md) explains how agents select and apply guidance. Platform-specific setup is documented in [`.claude/README.md`](.claude/README.md) and [`.codex/README.md`](.codex/README.md).
 
+## Install packs from a marketplace
+
+Each directory under `packs/` is a plugin for Claude Code and Codex. Install
+only the packs you use. Specialized ROS 2 packs refer to shared guidance in
+`ros2-core`, so install that pack alongside them.
+
+For Claude Code, add this repository as a marketplace and install a pack:
+
+```sh
+claude plugin marketplace add Noam-Levy/ros2-claude-code-template
+claude plugin install ros2-core@ros2-agent-packs
+```
+
+For Codex, add the repository marketplace:
+
+```sh
+codex plugin marketplace add Noam-Levy/ros2-claude-code-template
+```
+
+Then choose and install the desired pack in the Codex Plugins Directory. The
+catalogs are `.claude-plugin/marketplace.json` and
+`.agents/plugins/marketplace.json`; both point to the same pack directories.
+The plugins install skills and their pack references. To use this repository's
+root `AGENTS.md` as project guidance, keep or copy it into the target project.
+
 ## Contributing
 
 Put domain rules, workflows, examples, and references in their owning pack. Keep platform directories focused on adapter behavior and link to pack content instead of copying it. Update the pack index when adding or changing a pack.

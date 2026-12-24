@@ -1,5 +1,9 @@
 # Nav2 pack
 
+This directory is an installable plugin for Claude Code and Codex. Install
+`ros2-core` as well to access the shared ROS 2 guidance referenced by this
+pack.
+
 **Scope:** Nav2 architecture, lifecycle and server behavior, plugin interfaces,
 configuration, and Nav2-specific recipes and references.
 

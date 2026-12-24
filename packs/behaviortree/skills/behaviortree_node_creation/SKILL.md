@@ -9,8 +9,8 @@ How to write, register, and use a custom behavior-tree leaf node — both
 plain BehaviorTree.CPP nodes and the ROS 2 wrappers from
 BehaviorTree.ROS2.
 
-- Core library reference: `packs/behaviortree/rules/behaviortree_cpp.md`.
-- ROS 2 wrappers reference: `packs/behaviortree/rules/behaviortree_ros2.md`.
+- Core library reference: [BehaviorTree.CPP guidance](../../rules/behaviortree_cpp.md).
+- ROS 2 wrappers reference: [ROS integration guidance](../../rules/behaviortree_ros2.md).
 - Copy from the real samples:
   - plain → `~/nav2_ws/src/BehaviorTree.CPP/sample_nodes/`
     (`dummy_nodes`, `movebase_node`)
