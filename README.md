@@ -66,11 +66,11 @@ Put domain rules, workflows, examples, and references in their owning pack. Keep
 
 ## Attribution
 
-This template is maintained by [Noam Levy](https://github.com/Noam-Levy) in
-the [ros2-claude-code-template repository](https://github.com/Noam-Levy/ros2-claude-code-template).
-Pack guidance draws on the upstream ROS 2, Nav2, ros2_control,
-BehaviorTree.CPP, VDA 5050, and Gazebo projects; relevant source locations
-and documentation are cited in the owning pack files.
+This repository is a fork of
+[ros2-claude-code-template](https://github.com/harunkurtdev/ros2-claude-code-template),
+originally maintained by [Harun Kurt](https://github.com/harunkurtdev). This
+fork continues that work with a restructured guidance-pack layout and
+additional Codex support.
 
 ## License
 

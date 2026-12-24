@@ -1,11 +1,5 @@
 {
   "name": "vda5050",
   "version": "0.1.0",
-  "description": "VDA 5050 protocol and fleet integration skills and references.",
-  "author": {
-    "name": "Noam Levy",
-    "url": "https://github.com/Noam-Levy"
-  },
-  "repository": "https://github.com/Noam-Levy/ros2-claude-code-template",
-  "license": "Apache-2.0"
+  "description": "VDA 5050 protocol and fleet integration skills and references."
 }
