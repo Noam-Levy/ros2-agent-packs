@@ -69,8 +69,7 @@ Put domain rules, workflows, examples, and references in their owning pack. Keep
 This repository is a fork of
 [ros2-claude-code-template](https://github.com/harunkurtdev/ros2-claude-code-template),
 originally maintained by [Harun Kurt](https://github.com/harunkurtdev). This
-fork continues that work with a restructured guidance-pack layout and
-additional Codex support.
+fork continues that work and matches it to my needs.
 
 ## License
 
