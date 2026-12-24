@@ -1,5 +1,8 @@
 # BehaviorTree pack
 
+This directory is an installable plugin for Claude Code and Codex. Install
+`ros2-core` as well when building ROS-integrated behavior trees.
+
 **Scope:** BehaviorTree.CPP concepts, ROS integration, and behavior-tree
 specific recipes and references.
 

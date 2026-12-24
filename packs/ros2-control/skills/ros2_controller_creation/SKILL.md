@@ -8,8 +8,8 @@ description: Scaffold or extend a ros2_control controller or broadcaster (Contro
 How to create or extend a controller in the **ros2_control** framework,
 following the conventions used across `~/nav2_ws/src/ros2_controllers/`.
 
-- Framework + lifecycle + RT rules: `packs/ros2-control/rules/ros2_control_architecture.md`.
-- Existing controller catalog (copy the closest one): `packs/ros2-control/rules/ros2_controllers_reference.md`.
+- Framework, lifecycle, and real-time rules: [ros2_control architecture](../../rules/ros2_control_architecture.md).
+- Existing controller catalog: [controller reference](../../rules/ros2_controllers_reference.md).
 - Reference implementations to mirror:
   - simplest controller → `forward_command_controller/`
   - feedback + odometry + chaining → `diff_drive_controller/`

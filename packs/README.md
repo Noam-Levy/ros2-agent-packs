@@ -2,6 +2,8 @@
 
 Packs are the portable, domain-owned source for robotics guidance. Adopt
 `ros2-core` by default, then add only the domain packs the project uses.
+Each pack is also an installable plugin for Claude Code and Codex; the
+marketplace catalogs at the repository root expose these directories directly.
 Platform integrations (for example `.claude/`) should route agents to these
 packs and provide platform-specific invocation details.
 

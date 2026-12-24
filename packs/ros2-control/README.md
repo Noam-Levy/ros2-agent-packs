@@ -1,5 +1,9 @@
 # ros2_control pack
 
+This directory is an installable plugin for Claude Code and Codex. Install
+`ros2-core` as well to access the shared ROS 2 guidance referenced by this
+pack.
+
 **Scope:** ros2_control architecture, hardware interfaces, controllers, and
 integration-specific recipes and references.
 

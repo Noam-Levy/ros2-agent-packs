@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ros2-control",
+  "version": "0.1.0",
+  "description": "ros2_control development skills, architecture, and reference guidance."
+}

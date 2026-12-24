@@ -1,5 +1,9 @@
 # ROS 2 core pack
 
+This directory is an installable plugin for Claude Code and Codex. Its
+`skills/` and `rules/` are packaged together so guidance remains available
+after installation from the plugin cache.
+
 **Scope:** portable guidance shared by ROS 2 projects, including architecture,
 packages, nodes, communication, launch, transforms, diagnostics, and testing.
 

@@ -1,0 +1,39 @@
+{
+  "name": "ros2-agent-packs",
+  "description": "Optional ROS 2 and robotics guidance packs for Claude Code.",
+  "owner": {
+    "name": "Noam Levy"
+  },
+  "plugins": [
+    {
+      "name": "ros2-core",
+      "source": "./packs/ros2-core",
+      "description": "Core ROS 2 development skills and architecture guidance."
+    },
+    {
+      "name": "nav2",
+      "source": "./packs/nav2",
+      "description": "Nav2 development skills and architecture guidance."
+    },
+    {
+      "name": "ros2-control",
+      "source": "./packs/ros2-control",
+      "description": "ros2_control development skills and references."
+    },
+    {
+      "name": "behaviortree",
+      "source": "./packs/behaviortree",
+      "description": "BehaviorTree.CPP and ROS integration guidance."
+    },
+    {
+      "name": "vda5050",
+      "source": "./packs/vda5050",
+      "description": "VDA 5050 protocol and fleet integration guidance."
+    },
+    {
+      "name": "gazebo",
+      "source": "./packs/gazebo",
+      "description": "Gazebo Sim build, testing, and ECS guidance."
+    }
+  ]
+}

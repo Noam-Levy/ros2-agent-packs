@@ -4,6 +4,10 @@ The repository root [README](../README.md) is the source of truth for installing
 
 This directory contains optional Claude Code commands, agents, skills, hooks, and settings. Use it only when a project uses Claude Code; other agents can use their own adapters. Reusable robotics rules, workflows, references, and examples belong in `packs/`.
 
+The Claude Code marketplace distributes the domain packs as plugins. It does
+not currently package these repository-local commands, agents, or settings;
+copy this adapter into a project when those workflows are needed.
+
 ## Personal settings
 
 Use `.claude/settings.local.json` for personal permissions and environment settings that should not be committed.

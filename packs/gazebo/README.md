@@ -1,5 +1,8 @@
 # Gazebo Sim pack
 
+This directory is an installable plugin for Claude Code and Codex. Install
+`ros2-core` as well when integrating Gazebo Sim with ROS 2.
+
 **Scope:** Gazebo Sim architecture, Entity-Component-System plugins, build,
 testing, and Gazebo-specific recipes and references.
 

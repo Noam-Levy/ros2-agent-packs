@@ -8,10 +8,10 @@ description: Bridge a VDA 5050 v3.0.0 fleet-control interface (MQTT/JSON) onto N
 How to bridge a **VDA 5050 v3.0.0** fleet-control interface (MQTT/JSON)
 onto a Nav 2 stack **without breaking Clean Architecture**.
 
-- Protocol overview: `packs/vda5050/rules/vda5050_protocol.md`.
-- Complete message/field spec + processes: `packs/vda5050/rules/vda5050_messages.md`.
+- Protocol overview: [VDA 5050 protocol](../../rules/vda5050_protocol.md).
+- Complete message and process specification: [VDA 5050 messages](../../rules/vda5050_messages.md).
 - **Code-generation format analysis** (3 proven idioms — pydantic /
-  ROS `.msg`+bridge / C++ structs): `packs/vda5050/rules/vda5050_implementation_formats.md`.
+  ROS `.msg`+bridge / C++ structs): [implementation formats](../../rules/vda5050_implementation_formats.md).
   Real reference repos in `~/nav2_ws/src/`: `isaac_mission_dispatch`
   (fleet/pydantic), `isaac_ros_cloud_control` (robot/ROS 2),
   `vda5050_core` (C++ core).
@@ -23,7 +23,7 @@ onto a Nav 2 stack **without breaking Clean Architecture**.
 ## The one rule that drives the design
 
 VDA 5050 is an **outer-world protocol** — MQTT topics, JSON payloads,
-schema versions. By the layer rules in `packs/ros2-core/rules/clean_architecture.md`:
+schema versions. Follow the clean architecture guidance in the separately installed `ros2-core` plugin:
 
 > The protocol does **not** belong in the domain. Domain entities model
 > *orders, nodes, edges, actions, state* as plain Python/C++ — no MQTT,
@@ -159,7 +159,7 @@ class MqttClientInterface(ABC):
 ## QoS alignment
 
 VDA 5050 prescribes MQTT QoS, which maps onto ROS 2 QoS at the bridge
-edge (see `packs/ros2-core/rules/ros2_communication.md`):
+edge (see the communication guidance in the separately installed `ros2-core` plugin):
 
 | Data | MQTT QoS | ROS 2 QoS |
 |------|----------|-----------|
@@ -183,7 +183,7 @@ edge (see `packs/ros2-core/rules/ros2_communication.md`):
 7. Send `factsheet` on connect and on `factsheetRequest`.
 8. Test: unit-test entities + handlers without ROS; integration-test the
    adapters with `launch_testing` + a local MQTT broker (see
-   `packs/ros2-core/rules/testing.md`).
+   ROS 2 testing guidance from the separately installed `ros2-core` plugin).
 
 ## Common pitfalls
 
