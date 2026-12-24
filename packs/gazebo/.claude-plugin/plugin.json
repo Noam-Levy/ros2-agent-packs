@@ -1,5 +1,11 @@
 {
   "name": "gazebo",
   "version": "0.1.0",
-  "description": "Gazebo Sim build, testing, and ECS development guidance."
+  "description": "Gazebo Sim build, testing, and ECS development guidance.",
+  "author": {
+    "name": "Noam Levy",
+    "url": "https://github.com/Noam-Levy"
+  },
+  "repository": "https://github.com/Noam-Levy/ros2-claude-code-template",
+  "license": "Apache-2.0"
 }

@@ -2,5 +2,11 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "behaviortree",
   "version": "0.1.0",
-  "description": "BehaviorTree.CPP and ROS integration skills and references."
+  "description": "BehaviorTree.CPP and ROS integration skills and references.",
+  "author": {
+    "name": "Noam Levy",
+    "url": "https://github.com/Noam-Levy"
+  },
+  "repository": "https://github.com/Noam-Levy/ros2-claude-code-template",
+  "license": "Apache-2.0"
 }

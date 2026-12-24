@@ -16,3 +16,7 @@ tool permissions for adopting projects.
 The repo marketplace at [`.agents/plugins/marketplace.json`](../.agents/plugins/marketplace.json)
 distributes the domain packs as Codex plugins. Install `ros2-core` first for
 general ROS 2 work, then add any domain plugins the project uses.
+
+Codex's marketplace catalog identifies the marketplace by name and display
+name. Plugin descriptions, author, and repository attribution are declared in
+each pack's `plugin.json` manifest.

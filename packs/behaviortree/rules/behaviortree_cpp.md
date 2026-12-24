@@ -7,8 +7,7 @@ see `behaviortree_ros2.md`.
 
 - Upstream + docs: <https://www.behaviortree.dev>
 - When using this pack from the template repository, read its root
-  `AGENTS.md` for routing guidance. C++17, CMake 3.16.3+, Google style,
-  90-column lines.
+  `AGENTS.md` for routing guidance.
 
 > A behavior tree is a **tick-driven** tree: the root is ticked at some
 > frequency; each tick propagates down and every node returns a

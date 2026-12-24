@@ -64,6 +64,14 @@ root `AGENTS.md` as project guidance, keep or copy it into the target project.
 
 Put domain rules, workflows, examples, and references in their owning pack. Keep platform directories focused on adapter behavior and link to pack content instead of copying it. Update the pack index when adding or changing a pack.
 
+## Attribution
+
+This template is maintained by [Noam Levy](https://github.com/Noam-Levy) in
+the [ros2-claude-code-template repository](https://github.com/Noam-Levy/ros2-claude-code-template).
+Pack guidance draws on the upstream ROS 2, Nav2, ros2_control,
+BehaviorTree.CPP, VDA 5050, and Gazebo projects; relevant source locations
+and documentation are cited in the owning pack files.
+
 ## License
 
 This project is available under the Apache 2.0 License.

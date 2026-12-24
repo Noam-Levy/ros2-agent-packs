@@ -1,5 +1,11 @@
 {
   "name": "ros2-control",
   "version": "0.1.0",
-  "description": "ros2_control development skills, architecture, and reference guidance."
+  "description": "ros2_control development skills, architecture, and reference guidance.",
+  "author": {
+    "name": "Noam Levy",
+    "url": "https://github.com/Noam-Levy"
+  },
+  "repository": "https://github.com/Noam-Levy/ros2-claude-code-template",
+  "license": "Apache-2.0"
 }
