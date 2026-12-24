@@ -44,14 +44,14 @@ only the packs you use. Specialized ROS 2 packs refer to shared guidance in
 For Claude Code, add this repository as a marketplace and install a pack:
 
 ```sh
-claude plugin marketplace add Noam-Levy/ros2-claude-code-template
+claude plugin marketplace add Noam-Levy/ros2-agent-packs
 claude plugin install ros2-core@ros2-agent-packs
 ```
 
 For Codex, add the repository marketplace:
 
 ```sh
-codex plugin marketplace add Noam-Levy/ros2-claude-code-template
+codex plugin marketplace add Noam-Levy/ros2-agent-packs
 ```
 
 Then choose and install the desired pack in the Codex Plugins Directory. The
