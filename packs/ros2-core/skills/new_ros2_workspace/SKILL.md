@@ -40,7 +40,7 @@ Copy the template config so the workspace is self-documenting and the
 slash commands are available:
 
 ```bash
-cp -r <path-to>/ros2-claude-code-template/.claude <workspace>/.claude
+cp -r <path-to>/ros2-agent-packs/.claude <workspace>/.claude
 ```
 
 If the user is *inside* the template repo already, this step is a no-op.
