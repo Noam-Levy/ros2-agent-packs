@@ -3,8 +3,8 @@
 Exhaustive field-by-field reference for **all eight** VDA 5050 messages
 and **every communication process**. Companion to the conceptual
 overview in `vda5050_protocol.md`. Ground truth:
-`~/nav2_ws/src/VDA5050/VDA5050_EN.md` (§6 processes, §7 message spec) and
-`~/nav2_ws/src/VDA5050/json_schemas/*.schema`.
+the [official VDA5050 specification](https://github.com/VDA5050/VDA5050/blob/main/VDA5050_EN.md) (§6 processes, §7 message spec) and
+the [official JSON schemas](https://github.com/VDA5050/VDA5050/tree/main/json_schemas).
 
 **Notation:** `*field*` = optional · `**field**` = array · objects are
 shown as `{ … }`. Every message also carries the §3 header

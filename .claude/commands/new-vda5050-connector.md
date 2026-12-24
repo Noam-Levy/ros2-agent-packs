@@ -18,10 +18,10 @@ Process:
 1. Read the skill `vda5050_integration`, the format guide
    `vda5050_implementation_formats.md`, and the spec
    `vda5050_messages.md`. Pick the matching reference impl to mirror:
-   * python + fleet → `~/nav2_ws/src/isaac_mission_dispatch`
-   * python/cpp + robot (ROS 2) → `~/nav2_ws/src/isaac_ros_cloud_control`
-     and the template's `~/nav2_ws/src/vda5050_connector`
-   * cpp core → `~/nav2_ws/src/vda5050_core`
+   * python + fleet → [Isaac Mission Dispatch](https://github.com/NVIDIA-ISAAC/isaac_mission_dispatch)
+   * python/cpp + robot (ROS 2) → [Isaac ROS Cloud Control](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_cloud_control)
+     and the local `<workspace>/src/vda5050_connector` project, if available
+   * cpp core → [ros-industrial/vda5050_core](https://github.com/ros-industrial/vda5050_core)
 2. Scaffold the Clean Architecture layout (see `clean_architecture.md`):
    * **domain/entities** — message models for `order`, `state`,
      `action`, `connection`, `factsheet` (pydantic camelCase, or C++
@@ -34,7 +34,7 @@ Process:
    * **infrastructure** — `MqttBridge` (paho / PahoMqttCpp; topic
      `vda5050/v3/<mfr>/<serial>/<topic>`, QoS 0 except `connection` QoS 1
      + `CONNECTION_BROKEN` last will; JSON validated against
-     `~/nav2_ws/src/VDA5050/json_schemas/`), `Nav2Adapter`
+     the [official VDA5050 JSON schemas](https://github.com/VDA5050/VDA5050/tree/main/json_schemas)), `Nav2Adapter`
      (order→`NavigateThroughPoses`, telemetry from `/amcl_pose`,`/odom`,
      `/battery_state`), composition-root node.
 3. Use **v3.0.0 enum spellings** (`CONNECTION_BROKEN`, `TEACH_IN`,

@@ -26,7 +26,7 @@ same indexing — so the config stays coherent.
 ## Conventions (match the existing files)
 
 - **Tone:** concise, imperative, concrete. Tables over prose. Reference
-  real source paths (`~/nav2_ws/src/...`) when the asset documents a
+  stable upstream repository links when the asset documents a
   library.
 - **Cross-link:** a skill points at its rule(s); a command points at its
   skill; an agent points at the rules it reviews against. Use the exact
@@ -45,7 +45,7 @@ No frontmatter. Start with an H1 and a one-line purpose + source path.
 ```markdown
 # <Title> Reference
 
-<one-line purpose>. Source: `~/nav2_ws/src/<repo>/` (version …).
+<one-line purpose>. Source: <upstream repository URL> (version …).
 
 ## 1. <Concept>
 | … | … |

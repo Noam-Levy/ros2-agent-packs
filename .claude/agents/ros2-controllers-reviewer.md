@@ -20,9 +20,9 @@ Ground your review in:
 * For hardware components & bringup: `packs/ros2-control/rules/ros2_control_demos.md`
   + `packs/ros2-control/skills/ros2_control_hardware_interface/SKILL.md`.
 * When unsure, read the real reference packages in
-  `~/nav2_ws/src/ros2_controllers/` (`diff_drive_controller`,
+  [ros2_controllers](https://github.com/ros-controls/ros2_controllers) (`diff_drive_controller`,
   `forward_command_controller`, `imu_sensor_broadcaster`, `pid_controller`)
-  and `~/nav2_ws/src/ros2_control_demos/` (`example_1`, `example_5`,
+  and [ros2_control_demos](https://github.com/ros-controls/ros2_control_demos) (`example_1`, `example_5`,
   `example_6`, `example_12`).
 
 ## Process

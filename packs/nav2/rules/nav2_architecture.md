@@ -2,7 +2,7 @@
 
 ## Overview
 
-Nav2 is the ROS2 navigation stack located at `~/nav2_ws/src/navigation2/`. Version 1.4.0.
+Nav2 is the ROS 2 navigation stack. Its source repository is [ros-navigation/navigation2](https://github.com/ros-navigation/navigation2).
 
 ## System Architecture
 
@@ -122,4 +122,4 @@ User Goal → BT Navigator
 
 ## Source Code Location
 
-All packages: `~/nav2_ws/src/navigation2/<package_name>/`
+All packages: [`<package_name>/` in the Nav2 repository](https://github.com/ros-navigation/navigation2).

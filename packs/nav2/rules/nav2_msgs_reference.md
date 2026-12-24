@@ -1,6 +1,6 @@
 # Nav2 Messages, Services & Actions Reference
 
-Source: `~/nav2_ws/src/navigation2/nav2_msgs/`
+Source: [Nav2 `nav2_msgs`](https://github.com/ros-navigation/navigation2/tree/main/nav2_msgs).
 
 ## Messages (30)
 

@@ -1,7 +1,7 @@
 # ros2_control / ros2_controllers Architecture Reference
 
 `ros2_controllers` is the official controller suite for the
-**ros2_control** framework. Source: `~/nav2_ws/src/ros2_controllers/`
+**ros2_control** framework. Source: [ros2_controllers](https://github.com/ros-controls/ros2_controllers).
 (branch `master`, ~**6.7.0**, ROS 2 Rolling/Jazzy-Kilted line).
 
 - **Upstream:** <https://github.com/ros-controls/ros2_controllers>
@@ -9,7 +9,7 @@
 - **Sibling framework repo** (`controller_manager`, `controller_interface`,
   `hardware_interface`): the `ros2_control` repo — not vendored here, but
   every controller in this repo links `controller_interface::controller_interface`.
-- **Runnable examples / hardware side:** `~/nav2_ws/src/ros2_control_demos/`
+- **Runnable examples / hardware side:** [ros2_control_demos](https://github.com/ros-controls/ros2_control_demos).
   — see `ros2_control_demos.md` (catalog) and
   [hardware interface creation](../skills/ros2_control_hardware_interface/SKILL.md) (write a hardware plugin).
 

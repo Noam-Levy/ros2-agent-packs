@@ -7,7 +7,7 @@ description: Scaffold a ros2_control hardware component (SystemInterface / Actua
 
 How to bring up a real (or simulated) robot under ros2_control: write a
 `hardware_interface` plugin, wire it in the URDF, and launch it. Mirrors
-the patterns in `~/nav2_ws/src/ros2_control_demos/`.
+the patterns in [ros2_control_demos](https://github.com/ros-controls/ros2_control_demos).
 
 - Framework, interfaces, and lifecycle: [ros2_control architecture](../../rules/ros2_control_architecture.md).
 - Example catalog: [ros2_control demos](../../rules/ros2_control_demos.md).

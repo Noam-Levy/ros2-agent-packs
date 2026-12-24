@@ -12,9 +12,9 @@ BehaviorTree.ROS2.
 - Core library reference: [BehaviorTree.CPP guidance](../../rules/behaviortree_cpp.md).
 - ROS 2 wrappers reference: [ROS integration guidance](../../rules/behaviortree_ros2.md).
 - Copy from the real samples:
-  - plain → `~/nav2_ws/src/BehaviorTree.CPP/sample_nodes/`
+  - plain → [BehaviorTree.CPP `sample_nodes`](https://github.com/BehaviorTree/BehaviorTree.CPP/tree/master/sample_nodes)
     (`dummy_nodes`, `movebase_node`)
-  - ROS 2 → `~/nav2_ws/src/BehaviorTree.ROS2/btcpp_ros2_samples/src/`
+  - ROS 2 → [BehaviorTree.ROS2 samples](https://github.com/BehaviorTree/BehaviorTree.ROS2/tree/master/btcpp_ros2_samples/src)
     (`sleep_action`, `set_bool_node`)
 - Nav 2-specific BT nodes: use skill `nav2_behavior_tree` instead.
 

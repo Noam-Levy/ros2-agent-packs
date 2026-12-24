@@ -1,7 +1,7 @@
 # ros2_controllers — Package Catalog Reference
 
 Per-package reference for every controller and broadcaster in
-`~/nav2_ws/src/ros2_controllers/` (~v6.7.0). Framework concepts are in
+[ros2_controllers](https://github.com/ros-controls/ros2_controllers) (~v6.7.0). Framework concepts are in
 `ros2_control_architecture.md`. Each package's authoritative docs are in
 `<pkg>/doc/userdoc.rst`; tunable parameters in
 `<pkg>/src/<pkg>_parameters.yaml`.

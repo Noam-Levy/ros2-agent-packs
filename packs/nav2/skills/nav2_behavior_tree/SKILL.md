@@ -1,6 +1,6 @@
 # Nav2 Behavior Tree Nodes & Behaviors
 
-Source: `~/nav2_ws/src/navigation2/nav2_behavior_tree/` and `nav2_bt_navigator/` and `nav2_behaviors/`
+Source: [Nav2 `nav2_behavior_tree`](https://github.com/ros-navigation/navigation2/tree/main/nav2_behavior_tree), [`nav2_bt_navigator`](https://github.com/ros-navigation/navigation2/tree/main/nav2_bt_navigator), and [`nav2_behaviors`](https://github.com/ros-navigation/navigation2/tree/main/nav2_behaviors).
 
 ## BT Navigator
 
@@ -157,7 +157,7 @@ Orchestrates planning, control, and recovery via Behavior Tree XML files. Loads 
 
 ## Default BT XML Files (15)
 
-Location: `~/nav2_ws/src/navigation2/nav2_bt_navigator/behavior_trees/`
+Location: [Nav2 behavior trees](https://github.com/ros-navigation/navigation2/tree/main/nav2_bt_navigator/behavior_trees/).
 
 | File | Description |
 |------|-------------|

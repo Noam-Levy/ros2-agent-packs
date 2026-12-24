@@ -1,7 +1,7 @@
 # ros2_control_demos — Example Catalog & Learning Map
 
 The official, runnable example suite for ros2_control. Source:
-`~/nav2_ws/src/ros2_control_demos/` (branch `master`). These demos teach
+[`ros2_control_demos`](https://github.com/ros-controls/ros2_control_demos) (choose the branch for your ROS 2 distribution). These demos teach
 the **hardware-component** side of ros2_control (writing
 `hardware_interface` plugins) and **bringup** (URDF `<ros2_control>` tags,
 `controllers.yaml`, launch files) — the complement to the controller side

@@ -12,13 +12,13 @@ onto a Nav 2 stack **without breaking Clean Architecture**.
 - Complete message and process specification: [VDA 5050 messages](../../rules/vda5050_messages.md).
 - **Code-generation format analysis** (3 proven idioms — pydantic /
   ROS `.msg`+bridge / C++ structs): [implementation formats](../../rules/vda5050_implementation_formats.md).
-  Real reference repos in `~/nav2_ws/src/`: `isaac_mission_dispatch`
-  (fleet/pydantic), `isaac_ros_cloud_control` (robot/ROS 2),
+  Real reference repos: [Isaac Mission Dispatch](https://github.com/NVIDIA-ISAAC/isaac_mission_dispatch)
+  (fleet/pydantic), [Isaac ROS Cloud Control](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_cloud_control) (robot/ROS 2),
   `vda5050_core` (C++ core).
-- Authoritative spec + JSON schemas: `~/nav2_ws/src/VDA5050/`
+- Authoritative spec + JSON schemas: [official VDA5050 repository](https://github.com/VDA5050/VDA5050).
   (`VDA5050_EN.md`, `json_schemas/*.schema`).
 - **Reference implementation** (working, Clean-Architecture):
-  `~/nav2_ws/src/vda5050_connector/`. Study it before writing a new one.
+  the local `<workspace>/src/vda5050_connector` project, if available. Study it before writing a new one.
 
 ## The one rule that drives the design
 
@@ -197,5 +197,5 @@ edge (see the communication guidance in the separately installed `ros2-core` plu
 - **Reporting `loads: []` when the load state is unknown** — omit the
   field entirely instead (empty array means *confirmed unloaded*).
 - **Schema drift** — always re-validate against the v3.0.0 schemas in
-  `~/nav2_ws/src/VDA5050/json_schemas/`; the VDA PDF is authoritative if
+  [official VDA5050 JSON schemas](https://github.com/VDA5050/VDA5050/tree/main/json_schemas); the VDA PDF is authoritative if
   they ever differ.

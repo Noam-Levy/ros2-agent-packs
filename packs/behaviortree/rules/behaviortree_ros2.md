@@ -1,7 +1,7 @@
 # BehaviorTree.ROS2 — ROS 2 Integration Reference
 
 The official bridge that exposes **ROS 2 actions / services / topics as
-BehaviorTree.CPP leaf nodes**. Source: `~/nav2_ws/src/BehaviorTree.ROS2/`
+BehaviorTree.CPP leaf nodes**. Source: [BehaviorTree.ROS2](https://github.com/BehaviorTree/BehaviorTree.ROS2).
 (~**v0.3.0**, `humble`). Builds on BehaviorTree.CPP (see
 `behaviortree_cpp.md`).
 
