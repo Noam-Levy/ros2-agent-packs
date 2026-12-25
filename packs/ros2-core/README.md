@@ -33,5 +33,6 @@ adapters.
 - [ros2_node_creation](skills/ros2_node_creation/SKILL.md)
 - [common_base_node](skills/common_base_node/SKILL.md)
 - [ros2_service_action](skills/ros2_service_action/SKILL.md)
+- [ros2-system-map](skills/ros2-system-map/SKILL.md)
 - [ros2_testing](skills/ros2_testing/SKILL.md)
 - [ros2_transforms](skills/ros2_transforms/SKILL.md)
