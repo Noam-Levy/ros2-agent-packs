@@ -17,13 +17,13 @@ const channelKey = item => `${item.kind} ${fullName(item.name)}`;
 
 // A channel is one topic, service or action with all its endpoints.
 const channels = new Map();
-for (const item of [...graph.endpoints, ...graph.unattributed]) {
-  if (item.name === null) continue;
+function channelOf(item) {
   const key = channelKey(item);
   if (!channels.has(key)) channels.set(key, {kind: item.kind, name: fullName(item.name), endpoints: [], links: []});
-  channels.get(key).endpoints.push(item);
+  return channels.get(key);
 }
-for (const link of links) channels.get(channelKey(link))?.links.push(link);
+for (const item of [...graph.endpoints, ...graph.unattributed]) if (item.name !== null) channelOf(item).endpoints.push(item);
+for (const link of links) channelOf(link).links.push(link);
 
 // HTML parts for the details panel
 
@@ -59,8 +59,7 @@ function endpointItem(item, subject) {
   return `${chip(item)} ${subject(item)}<div class="meta">${type}<br>${source(item.evidence)}</div>`;
 }
 
-// Details panel. Each view is a title and a list of sections; a section is a function from the entity to HTML.
-// To show more data, write a function and add it to the list. A section without content returns ''.
+// Details panel: a section is a function from the entity to HTML, or to '' when it has nothing to show.
 
 const views = {
   overview: {
@@ -139,7 +138,7 @@ function channelEndpoints(channel) {
 
 function channelConnections(channel) {
   return section('Connections', channel.links.map(link =>
-    select('connection', link.index, `${link.from.node} → ${link.to.node}`)));
+    select('connection', link.index, `${link.from.node}:${link.from.evidence.line} → ${link.to.node}:${link.to.evidence.line}`)));
 }
 
 function connectionEnds(link) {
@@ -151,7 +150,6 @@ function connectionEnds(link) {
 
 let selection = {kind: 'overview', key: ''}, matches = null;
 
-// Return the nodes, channels and connections that belong to an entity.
 function related(kind, key) {
   const entity = views[kind].find(key);
   const found = {node: new Set(), channel: new Set(), package: new Set(), connections: new Set()};
@@ -232,7 +230,8 @@ function runSearch() {
     return;
   }
   const has = value => value.toLowerCase().includes(text);
-  const foundNodes = graph.nodes.filter(node => has(node.name));
+  const foundNodes = graph.nodes.filter(node => has(node.id));
+  const unresolved = [...graph.endpoints, ...graph.unattributed].filter(item => item.name === null && has(item.name_expression));
   const foundPackages = graph.packages.filter(has);
   const foundChannels = [...channels].filter(([, channel]) => has(channel.name)).sort(([a], [b]) => a < b ? -1 : 1);
   matches = {
@@ -243,11 +242,14 @@ function runSearch() {
   };
   // A topic without connections has no box, so its nodes show where it is.
   for (const [, channel] of foundChannels) channel.endpoints.forEach(item => item.node && matches.node.add(item.node));
-  const count = counted(foundNodes.length + foundPackages.length + foundChannels.length, 'match', 'matches');
+  unresolved.forEach(item => item.node && matches.node.add(item.node));
+  const count = counted(unresolved.length + foundNodes.length + foundPackages.length + foundChannels.length, 'match', 'matches');
   results.innerHTML = `<p>${count}</p>`
     + section('Topics, services and actions', foundChannels.map(([key, channel]) =>
       `${select('channel', key, channel.name)} <small>${escape(channel.kind)}</small>`))
     + section('Nodes', foundNodes.map(node => `${select('node', node.id, node.name)} <small>${escape(node.package)}</small>`))
+    + section('Unresolved names', unresolved.map(item =>
+      `${select(item.node ? 'node' : 'unattributed', item.node ?? '', item.name_expression)} <small>${escape(item.node ?? 'no known node')}</small>`))
     + section('Packages', foundPackages.map(name => select('package', name, name)));
   results.hidden = false;
   byId('status').textContent = count;
@@ -259,7 +261,7 @@ function closeResults() {
 }
 
 search.addEventListener('input', runSearch);
-search.addEventListener('focus', runSearch);
+search.addEventListener('focus', () => { results.hidden = matches === null; });
 search.parentNode.addEventListener('keydown', event => {
   const buttons = [...results.querySelectorAll('button')];
   const index = buttons.indexOf(document.activeElement);
@@ -279,31 +281,31 @@ document.addEventListener('keydown', event => {
   choose('overview', '');
 });
 
-// View: pan, zoom and fit. The view box of the canvas is the only state on the page.
+// Camera: pan, zoom and fit. The view box of the canvas is the only state on the page.
 
 const [, , drawingWidth, drawingHeight] = canvas.getAttribute('viewBox').split(' ').map(Number);
-const view = {x: 0, y: 0, scale: 1};
+const camera = {x: 0, y: 0, scale: 1};
 const READABLE_SCALE = 0.7, MAX_SCALE = 3;
-let fitted = true, frame = 0;
+let fitted = true, animation = 0;
 
 const fitScale = () => Math.min(stage.clientWidth / drawingWidth, stage.clientHeight / drawingHeight, 1);
 
 function show(x, y, scale) {
-  Object.assign(view, {x, y, scale});
+  Object.assign(camera, {x, y, scale});
   canvas.setAttribute('viewBox', `${x} ${y} ${stage.clientWidth / scale} ${stage.clientHeight / scale}`);
 }
 
 function moveTo(x, y, scale) {
-  cancelAnimationFrame(frame);
+  cancelAnimationFrame(animation);
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return show(x, y, scale);
-  const from = {...view}, start = performance.now();
+  const from = {...camera}, start = performance.now();
   const step = now => {
     const part = Math.min(1, Math.max(0, now - start) / 220), eased = 1 - (1 - part) ** 3;
     const mix = (a, b) => a + (b - a) * eased;
     show(mix(from.x, x), mix(from.y, y), mix(from.scale, scale));
-    if (part < 1) frame = requestAnimationFrame(step);
+    if (part < 1) animation = requestAnimationFrame(step);
   };
-  frame = requestAnimationFrame(step);
+  animation = requestAnimationFrame(step);
 }
 
 function center(x, y, scale, go = moveTo) {
@@ -316,20 +318,22 @@ function fit(go = moveTo) {
 }
 
 function zoom(factor, x = stage.clientWidth / 2, y = stage.clientHeight / 2) {
-  cancelAnimationFrame(frame);
+  cancelAnimationFrame(animation);
   fitted = false;
-  const scale = Math.min(MAX_SCALE, Math.max(fitScale() / 2, view.scale * factor));
-  show(view.x + x / view.scale - x / scale, view.y + y / view.scale - y / scale, scale);
+  const scale = Math.min(MAX_SCALE, Math.max(fitScale() / 2, camera.scale * factor));
+  show(camera.x + x / camera.scale - x / scale, camera.y + y / camera.scale - y / scale, scale);
 }
 
 function pan(x, y) {
-  cancelAnimationFrame(frame);
+  cancelAnimationFrame(animation);
   fitted = false;
-  show(view.x - x / view.scale, view.y - y / view.scale, view.scale);
+  show(camera.x - x / camera.scale, camera.y - y / camera.scale, camera.scale);
 }
 
 function focusSelection() {
   if (!hasSelection()) return;
+  matches = null;
+  paint();
   const boxes = [...canvas.querySelectorAll('[role=button].on')].map(element => element.getBBox());
   if (!boxes.length) return;
   const left = Math.min(...boxes.map(box => box.x)), right = Math.max(...boxes.map(box => box.x + box.width));
@@ -396,8 +400,11 @@ stage.addEventListener('keydown', event => {
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   const target = event.target.closest('g[data-select]');
   if (target && (event.key === 'Enter' || event.key === ' ')) choose(target.dataset.select, target.dataset.key);
-  else if (keys[event.key]) keys[event.key]();
-  else return;
+  else {
+    const action = keys[event.key] ?? keys[event.key.toLowerCase()];
+    if (!action) return;
+    action();
+  }
   event.preventDefault();
 });
 
@@ -408,16 +415,16 @@ canvas.addEventListener('focusin', event => {
   if (box.left >= area.left && box.right <= area.right && box.top >= area.top && box.bottom <= area.bottom) return;
   const own = event.target.getBBox();
   fitted = false;
-  center(own.x + own.width / 2, own.y + own.height / 2, Math.max(view.scale, READABLE_SCALE));
+  center(own.x + own.width / 2, own.y + own.height / 2, Math.max(camera.scale, READABLE_SCALE));
 });
 
-new ResizeObserver(() => fitted ? fit(show) : show(view.x, view.y, view.scale)).observe(stage);
+new ResizeObserver(() => fitted ? fit(show) : show(camera.x, camera.y, camera.scale)).observe(stage);
 
 choose('overview', '');
-if (fitScale() >= READABLE_SCALE) fit(show);
+const firstBox = canvas.querySelector('[role=button]')?.getBBox();
+if (!firstBox || fitScale() >= READABLE_SCALE) fit(show);
 else {
   // A large graph starts at its connected nodes, with text that can be read.
   fitted = false;
-  const first = canvas.querySelector('[role=button]').getBBox();
-  show(0, Math.max(0, first.y + first.height / 2 - stage.clientHeight / READABLE_SCALE / 2), READABLE_SCALE);
+  show(0, Math.max(0, firstBox.y + firstBox.height / 2 - stage.clientHeight / READABLE_SCALE / 2), READABLE_SCALE);
 }

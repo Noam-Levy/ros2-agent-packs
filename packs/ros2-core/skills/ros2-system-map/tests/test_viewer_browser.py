@@ -197,12 +197,48 @@ class BrowserTests(unittest.TestCase):
         self.assertLessEqual(result["bottom"], 780)
         self.assertGreaterEqual(result["smallest"], 36)
 
+    def test_focus_and_search_box_keep_the_selection(self):
+        result = self.drive("""click(item('node', 'drive/Base')); const selected = on();
+            type('helper'); click(one('#focus')); const focused = on();
+            type('base'); click(one('#results button')); one('#search').blur(); one('#search').focus();
+            return {selected, focused, again: on()};""")
+        self.assertIn("topic /cmd_vel", result["selected"])
+        self.assertEqual(result["focused"], result["selected"])
+        self.assertEqual(result["again"], result["selected"])
+
+    def test_search_finds_node_ids_and_unresolved_names(self):
+        result = self.drive("""type('drive/help'); const id = text('#results'); type('topic_'); const source = text('#results');
+            click(one('#results button')); return {id, source, details: text('#details h2')};""")
+        self.assertIn("1 match", result["id"])
+        self.assertIn("Unresolved names 1", result["source"])
+        self.assertEqual(result["details"], "Helper")
+
+    def test_connections_between_the_same_nodes_have_different_labels(self):
+        graph = graph_of(["p/A", "p/B"], [("topic", "/x", "p/A", "p/B")])
+        second = {**graph["endpoints"][0], "id": "second", "evidence": {"path": "src/file.cpp", "line": 30}}
+        graph["endpoints"].append(second)
+        graph["connections"].append({**graph["connections"][0], "id": "other", "source": "second"})
+        result = self.drive("""click(item('channel', 'topic /x'));
+            return {labels: [...document.querySelectorAll('#details [data-select=connection]')].map(e => e.textContent)};""", graph)
+        self.assertEqual(len(set(result["labels"])), 2)
+
+    def test_capital_shortcuts_work(self):
+        result = self.drive("press(item('node', 'drive/Base'), 'D'); return {active: document.activeElement.id};")
+        self.assertEqual(result["active"], "details")
+
+    def test_small_landscape_screen(self):
+        empty = self.drive("return {title: text('#details h2'), box: box()};", graph_of([]), size="740,360")
+        self.assertLess(min(empty["box"][:2]), 0)
+        result = self.drive("return {height: one('#stage').clientHeight, width: one('#stage').clientWidth};", size="740,460")
+        self.assertGreater(result["height"], 180)
+        self.assertGreater(result["width"], 300)
+
     def test_text_fits_in_its_box(self):
         long = "VeryLongImplementationNameForTheControllerOfTheRobotBase"
-        graph = graph_of([f"a_package_with_a_long_name_for_this_check/{long}", "p/Short", f"q/{long}", "a_package_name/Node"],
+        graph = graph_of([f"a_package_with_a_long_name_for_this_check/{long}", "p/Short", f"q/{long}", "p/Other", "a_package_name_here/Node"],
                          [("topic", f"/robot/{long}/state", f"a_package_with_a_long_name_for_this_check/{long}", "p/Short"),
-                          ("topic", "/n", "a_package_name/Node", "p/Short")],
-                         unresolved=[f"a_package_with_a_long_name_for_this_check/{long}", f"q/{long}", "a_package_name/Node"])
+                          ("topic", "/n", "a_package_name_here/Node", "p/Other")],
+                         unresolved=[f"a_package_with_a_long_name_for_this_check/{long}", f"q/{long}", "a_package_name_here/Node"])
         for each in (graph, self.graph):
             result = self.drive("""return {outside: [...document.querySelectorAll('#canvas g[role=button] text')].filter(text => {
                 const a = text.getBBox(), b = text.closest('g').querySelector('rect').getBBox();
