@@ -78,11 +78,13 @@ class Endpoint:
 class ClassGraph:
     """Classes by the file that declares them and their name, with the names of their bases."""
 
-    def __init__(self, classes: list[tuple[CppFile | PyFile, str, list[str]]]) -> None:
+    def __init__(self, classes: list[tuple[CppFile | PyFile, str, list[str], str]]) -> None:
         self.bases: dict[tuple, set[str]] = {}
         self.files: dict[str, dict[Path, CppFile | PyFile]] = {}
         self.known: dict[tuple, list[tuple]] = {}
-        for file, name, bases in classes:
+        self.scopes: dict[tuple, set[str]] = {}  # C++ namespaces and classes around a class
+        for file, name, bases, scope in classes:
+            self.scopes.setdefault((file.path, name), set()).add(scope)
             self.bases.setdefault((file.path, name), set()).update(bases)
             self.files.setdefault(name, {})[file.path] = file
 
@@ -117,10 +119,23 @@ class ClassGraph:
 
     def nodes(self, roots: set[str]) -> set[tuple]:
         """Return classes that reach a ROS node base, directly or through other workspace classes."""
-        found = {key for key, bases in self.bases.items() if bases & roots}
+        found = {key for key, bases in self.bases.items() for base in bases & roots if not self.is_own_class(key, base)}
         while more := {key for key in self.bases if key not in found and found.intersection(self.parents(key))}:
             found |= more
         return found
+
+    def is_own_class(self, key: tuple, base: str) -> bool:
+        """Tell whether a bare C++ base such as `Node` names a class of the source and not the ROS class."""
+        file = self.files[key[1]][key[0]]
+        for path, other in {} if re.search(r"\W", base) else self.files.get(base, {}).items():
+            if (path, base) == key or path != key[0] and not file.sees(other, base):
+                continue
+            for scope in self.scopes[path, base]:
+                opened = scope and re.search(rf"\busing\s+(?:namespace\s+(?:\w+::)*{scope.split('::')[-1]}"
+                                             rf"|(?:\w+::)*{scope.split('::')[-1]}::{base})\s*;", file.code)
+                if opened or any(f"{inner}::".startswith(f"{scope}::" if scope else "") for inner in self.scopes[key]):
+                    return True
+        return False
 
     def descends(self, key: tuple, ancestor: tuple) -> bool:
         pending, seen = [key], set()

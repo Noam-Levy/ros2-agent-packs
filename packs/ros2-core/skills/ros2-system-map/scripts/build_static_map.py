@@ -16,14 +16,14 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from cpp_qos import CppQos
-from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
+from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
 from executables import Implementations
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
 from python_qos import python_qos
-from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
+from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, read_source
@@ -186,8 +186,7 @@ def extract(root: Path) -> dict[str, object]:
     link_includes(cpp)
     # Node class or literal node name, by the file that declares it.
     declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
-    python_graph = ClassGraph([(file, item.name, [file.full_name(base) for base in item.bases]) for file in python
-                               for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)])
+    python_graph = ClassGraph([item for file in python for item in python_bases(file)])
     keys = python_graph.nodes(PY_NODE_BASES)
     calls: list[PyCall] = []
     for file in python:
@@ -195,16 +194,16 @@ def extract(root: Path) -> dict[str, object]:
         calls.extend(used)
         declared.update({(file.path, name): (file, line) for name, line in found})
 
-    classes = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or "")) for file in cpp
+    classes = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or ""), file.scope_names(start)) for file in cpp
                for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
-    graph = ClassGraph([(file, name, bases) for file, _, name, bases in classes])
+    graph = ClassGraph([(file, name, bases, scope) for file, _, name, bases, scope in classes])
     keys = graph.nodes(CPP_NODE_BASES)
-    for file, position, name, _ in classes:
+    for file, position, name, *_ in classes:
         if (file.path, name) in keys:
             declared[file.path, name] = file, find_line(file.source, position)
     for file in cpp:
-        for match in CPP_NODE_VARIABLE.finditer(file.source):
-            declared[file.path, match.group(4)] = file, find_line(file.source, match.start())
+        for name, position in file.created:
+            declared[file.path, name] = file, find_line(file.source, position)
     nodes = node_records(declared, root)
     node_ids = {key: str(node["id"]) for key, node in nodes.items()}
     endpoints_found = python_endpoints(calls, node_ids, python_graph) + cpp_endpoints(cpp, node_ids, graph)

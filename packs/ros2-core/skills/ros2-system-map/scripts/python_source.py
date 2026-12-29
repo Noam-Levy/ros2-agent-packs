@@ -70,6 +70,14 @@ class PyFile:
         return f"rclpy.{last}" if name.startswith("rclpy.") and f"rclpy.{last}" in PY_NODE_BASES else name
 
 
+def python_bases(file: PyFile) -> list[tuple[PyFile, str, list[str], str]]:
+    """Return (file, class, bases, scope) for each class."""
+    # A class of the module replaces an import with its name, except the import that the class itself extends.
+    own = {item.name for item in file.tree.body if isinstance(item, ast.ClassDef)}
+    return [(file, item.name, [base.id if isinstance(base, ast.Name) and base.id in own - {item.name} else file.full_name(base)
+                               for base in item.bases], "") for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)]
+
+
 @dataclass
 class PyCall:
     file: PyFile
@@ -87,6 +95,14 @@ def own_statements(item: ast.AST):
             yield from own_statements(child)
 
 
+def created_node(file: PyFile, call: ast.Call) -> str | None:
+    """Return the literal name of the node that a call creates."""
+    name = python_argument(call, 0, "node_name")
+    if file.full_name(call.func) in {"rclpy.create_node", "rclpy.Node"} and isinstance(name, ast.Constant):
+        return name.value if isinstance(name.value, str) else None
+    return None
+
+
 def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, int]], list[PyCall]]:
     """Return (node name, line) declarations and every call with its class, function and node variables."""
     declared: list[tuple[str, int]] = []
@@ -95,14 +111,14 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
     def created(items) -> dict[str, str]:
         variables = {}
         for item in items:
-            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(item.value, ast.Call):
+            if isinstance(item, ast.withitem):
+                value, targets = item.context_expr, [item.optional_vars] if item.optional_vars else []
+            elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                value, targets = item.value, item.targets if isinstance(item, ast.Assign) else [item.target]
+            else:
                 continue
-            name = item.value.args[0] if item.value.args else None
-            if file.full_name(item.value.func) in {"rclpy.create_node", "rclpy.Node"} \
-                    and isinstance(name, ast.Constant) and isinstance(name.value, str):
-                declared.append((name.value, item.lineno))
-                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
-                variables.update({ast.unparse(target): name.value for target in targets})
+            if isinstance(value, ast.Call) and (name := created_node(file, value)):
+                variables.update({ast.unparse(target): name for target in targets})
         return variables
 
     def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str]) -> None:
@@ -121,6 +137,8 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
             variables = {**variables, **created(own_statements(item))}
         if isinstance(item, ast.Call):
             calls.append(PyCall(file, item, cls, function, variables))
+            if name := created_node(file, item):
+                declared.append((name, item.lineno))
         for child in ast.iter_child_nodes(item):
             visit(child, cls, function, variables)
 

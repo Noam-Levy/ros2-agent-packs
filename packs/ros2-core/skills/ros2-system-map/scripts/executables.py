@@ -8,8 +8,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CPP_NODE_VARIABLE, CppFile, find_line
-from python_source import PyFile
+from cpp_source import CppFile, find_line
+from python_source import PyFile, created_node
 from python_values import PyValues
 from ros_source import evidence, read_source
 from symbol_index import Symbol, SymbolIndex
@@ -289,7 +289,7 @@ def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
         called = set(re.findall(r"(?<![\w.])(?<!->)(\w+)\s*(?:<[^<>;]*>)?\s*\(", file.code[start:end]))
         reached.extend(item for item in functions if item[2] in called and item not in reached)
     found = [(next(filter(None, match.groups())), match.start(), True) for match in CPP_CONSTRUCTED.finditer(file.code)]
-    found += [(match.group(4), match.start(), False) for match in CPP_NODE_VARIABLE.finditer(file.source)]
+    found += [(name, position, False) for name, position in file.created]
     return [(name.removeprefix("::"), find_line(file.code, position), is_class) for name, position, is_class in found
             if any(start <= position < end for start, end, _ in reached)]
 
@@ -308,8 +308,8 @@ def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, in
             if name in functions and name not in seen:
                 seen.add(name)
                 pending.append(functions[name])
-            elif name in {"rclpy.create_node", "rclpy.Node"} and item.args and isinstance(item.args[0], ast.Constant):
-                found.append((str(item.args[0].value), item.lineno, False))
+            elif node := created_node(file, item):
+                found.append((node, item.lineno, False))
             else:
                 found.append((name, item.lineno, True))
     return found

@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CppFile, blank, closing, cpp_bases, find_line
+from cpp_source import CppFile, blank, cpp_bases, find_line
 from python_source import PyFile, dotted
 from ros_source import evidence
 
@@ -73,10 +73,6 @@ def without_templates(text: str) -> str:
 
 def cpp_symbols(file: CppFile) -> list[Symbol]:
     code = file.code
-    namespaces = []
-    for match in re.finditer(r"\bnamespace\s+((?:\w+\s*::\s*)*\w+)[^;{}=]*\{", code):
-        end = closing(code, match.end() - 1)
-        namespaces.append((match.end(), end if end > 0 else len(code), re.sub(r"\s", "", match.group(1))))
     functions = {(start, end): function for _, start, end, function in file.functions}
     blocks: dict[int, tuple[str, int]] = {}
     for header, start, end, _ in file.blocks:
@@ -91,7 +87,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
         while stack and stack[-1][0] <= start:
             stack.pop()
         outer = stack[-1][1] if stack else None
-        prefix = "".join(name + "::" for first, last, name in namespaces if first <= start < last)
+        prefix = "".join(name + "::" for first, last, name in file.namespaces if first <= start < last)
         if outer:
             prefix = outer.qualified + "::"
         symbol = None

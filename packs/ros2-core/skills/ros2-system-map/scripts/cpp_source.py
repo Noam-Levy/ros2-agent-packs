@@ -27,10 +27,13 @@ CPP_COMMENT_OR_LITERAL = re.compile(
     re.DOTALL,
 )
 CPP_NODE_TYPE = r"(?:rclcpp::Node|rclcpp_lifecycle::LifecycleNode)"
-CPP_NODE_VARIABLE = re.compile(
-    rf"(?:([\w>&*]\s+)?\b(\w+)\s*=\s*(?:{CPP_NODE_TYPE}::make_shared"
-    rf"|std::make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|new\s+{CPP_NODE_TYPE})\s*\(\s*"
-    rf"|\b{CPP_NODE_TYPE}\s+(\w+)\s*[({{]\s*)\"([^\"]+)\"\s*[,)}}]")
+CPP_NODE_CREATED = re.compile(
+    rf"(?:{CPP_NODE_TYPE}::make_shared|\bstd::make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|\bnew\s+{CPP_NODE_TYPE}"
+    rf"|(?<==)\s*{CPP_NODE_TYPE}|\b{CPP_NODE_TYPE}\s+(\w+))\s*[({{]\s*\"([^\"]+)\"\s*[,)}}]")
+# What can stand before the creation of a node when a variable takes it: an assignment, or a declared pointer.
+CPP_ASSIGNED = re.compile(r"([\w>&*]\s+)?\b(\w+)\s*=\s*$")
+CPP_POINTER = re.compile(rf"\b{CPP_NODE_TYPE}(?:::(?:SharedPtr|UniquePtr)|\s*>)\s+(\w+)\s*[({{]\s*$")
+CPP_INITIALIZER = re.compile(r"\)[^;]*(?<!:):(?!:)[^;]*[\s,:](\w+)\s*[({]\s*$", re.DOTALL)
 CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
 CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
 CPP_SPECIFIERS = {"decltype", "alignas", "explicit", "noexcept", "throw", "requires", "__attribute__"}
@@ -174,11 +177,17 @@ class CppFile:
     blocks: list[tuple[str, int, int, bool]] = field(default_factory=list)
     classes: list[tuple[int, int, int, str]] = field(default_factory=list)
     functions: list[tuple[int, int, int, CppFunction]] = field(default_factory=list)
-    variables: list[tuple[int, int, int, str, str]] = field(default_factory=list)
+    created: list[tuple[str, int]] = field(default_factory=list)  # nodes with a literal name
+    # The scope of a variable, its name, the node that it holds, and the class that sets it.
+    variables: list[tuple[int, int, int, str, str, str | None]] = field(default_factory=list)
+    namespaces: list[tuple[int, int, str]] = field(default_factory=list)
     included: set[Path] = field(default_factory=set)  # source files that this file includes, also through others
 
     def __post_init__(self) -> None:
         self.blocks = cpp_blocks(self.code)
+        for match in re.finditer(r"\bnamespace\s+((?:\w+\s*::\s*)*\w+)[^;{}=]*\{", self.code):
+            end = closing(self.code, match.end() - 1)
+            self.namespaces.append((match.end(), end if end > 0 else len(self.code), re.sub(r"\s", "", match.group(1))))
         for header, start, end, outer in self.blocks:
             size = end - start
             match = CPP_CLASS.search(header.rstrip())
@@ -192,13 +201,45 @@ class CppFile:
                     rf"\b{name}\s*(?:\+?=(?!=)|\.\s*(?:append|insert|replace|erase|assign)\b)",
                     self.code[start + len(header):end])}
                 self.functions.append((size, start, end, function))
-        for match in CPP_NODE_VARIABLE.finditer(self.source):
-            typed, assigned, constructed, name = match.groups()
-            scope = (len(self.code), 0, len(self.code))
-            if typed or constructed:
-                scope = min(((end - start, start, end) for _, start, end, _ in self.blocks
-                             if start <= match.start() < end), default=scope)
-            self.variables.append((*scope, assigned or constructed, name))
+        for match in CPP_NODE_CREATED.finditer(self.source):
+            self.add_created_node(match.group(2), match.start(), match.group(1))
+
+    def add_created_node(self, name: str, position: int, variable: str | None) -> None:
+        """Record a node with a literal name, and the variable that holds it when source shows one."""
+        before = self.code[max(0, position - 200):position]
+        local = bool(variable)
+        if not local and (match := CPP_ASSIGNED.search(before)):
+            variable, local = match.group(2), bool(match.group(1))
+            position -= len(before) - match.start(2)
+        elif not local and (match := CPP_POINTER.search(before)):
+            variable, local = match.group(1), True
+        elif not local:
+            variable = self.initialized_member(position)
+        self.created.append((name, position))
+        if not variable:
+            return
+        scope = (len(self.code), 0, len(self.code))
+        if local:
+            scope = min(((end - start, start, end) for header, start, end, _ in self.blocks
+                         if start + len(header) < position - len(variable) - 1 and position < end), default=scope)
+        self.variables.append((*scope, variable, name, self.at(self.classes, position)))
+
+    def initialized_member(self, position: int) -> str | None:
+        """Return the member that a constructor initializes with the value at `position`."""
+        header = next((self.code[start:position] for text, start, end, _ in self.blocks
+                       if start <= position < start + len(text) and self.function(start, start + len(text))), "")
+        match = CPP_INITIALIZER.search(header)
+        # The bracket after the member must be the only open one.
+        if not match or sum(map(header.count, "([{")) - sum(map(header.count, ")]}")) != 1:
+            return None
+        types = set(re.findall(rf"([\w:<>]*[\w>])[\s&*]+{match.group(1)}\s*[;={{]", self.code)) - {"return"}
+        return match.group(1) if all("Node" in item for item in types) else None
+
+    def scope_names(self, start: int) -> str:
+        """Return the namespaces and classes around the block that starts at `start`, such as `robot::Arm`."""
+        around = [(first, name) for first, end, name in self.namespaces if first <= start < end]
+        around += [(first, name) for _, first, end, name in self.classes if first < start < end]
+        return "::".join(name for _, name in sorted(around))
 
     def sees(self, other: CppFile, text: str = "") -> bool:
         """Tell whether this file includes the other one, or is a header that the other one includes."""
@@ -255,7 +296,10 @@ class CppFile:
                    for header, start, end, _ in self.blocks)
 
     def node_variable(self, name: str, position: int) -> str | None:
-        found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]]
+        cls = self.at(self.classes, position)
+        # Another class can have its own member with this name. A test macro such as TEST_F hides the class.
+        found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]
+                 and (cls is None or item[5] in {None, cls})]
         smallest = {item[4] for item in found if item[0] == min(found)[0]}
         return smallest.pop() if len(smallest) == 1 else None
 
