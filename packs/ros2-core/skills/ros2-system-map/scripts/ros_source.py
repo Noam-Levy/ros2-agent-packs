@@ -104,7 +104,7 @@ class ClassGraph:
             return file.path, name
         # Another file can hold the members of a class only when it includes the declaration.
         found = self.nearest(file, str(name), [item for item in declared.values() if item.package == file.package
-                                               and (item.path.suffix in {".h", ".hpp"} or file.sees(item, str(name)))])
+                                               and (item.is_header or file.sees(item, str(name)))])
         if len(found) == 1:
             return found[0].path, name
         return (file.path if found else file.package), name

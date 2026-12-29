@@ -33,6 +33,7 @@ CPP_NODE_CREATED = re.compile(
 # What can stand before the creation of a node when a variable takes it: an assignment, or a declared pointer.
 CPP_ASSIGNED = re.compile(r"([\w>&*]\s+)?\b(\w+)\s*=\s*$")
 CPP_POINTER = re.compile(rf"\b{CPP_NODE_TYPE}(?:::(?:SharedPtr|UniquePtr)|\s*>)\s+(\w+)\s*[({{]\s*$")
+CPP_POINTER_TYPE = re.compile(rf"(?:::)?(?:{CPP_NODE_TYPE}::(?:SharedPtr|UniquePtr)|std::(?:shared|unique)_ptr<{CPP_NODE_TYPE}>)")
 CPP_INITIALIZER = re.compile(r"\)[^;]*(?<!:):(?!:)[^;]*[\s,:](\w+)\s*[({]\s*$", re.DOTALL)
 CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
 CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
@@ -169,6 +170,17 @@ class CppFunction:
 
 
 @dataclass
+class NodeVariable:
+    """A variable that holds a node with a literal name, in the scope code[start:end]."""
+    name: str
+    node: str
+    start: int
+    end: int
+    cls: str | None  # class that sets it
+    is_member: bool  # set by a constructor initializer; the declaration must show that it is a node
+
+
+@dataclass
 class CppFile:
     path: Path
     package: str
@@ -178,11 +190,14 @@ class CppFile:
     classes: list[tuple[int, int, int, str]] = field(default_factory=list)
     functions: list[tuple[int, int, int, CppFunction]] = field(default_factory=list)
     created: list[tuple[str, int]] = field(default_factory=list)  # nodes with a literal name
-    # The scope of a variable, its name, the node that it holds, and the class that sets it.
-    variables: list[tuple[int, int, int, str, str, str | None]] = field(default_factory=list)
+    variables: list[NodeVariable] = field(default_factory=list)
     namespaces: list[tuple[int, int, str]] = field(default_factory=list)
-    included: set[Path] = field(default_factory=set)  # source files that this file includes, also through others
+    included: dict[Path, CppFile] = field(default_factory=dict)  # source files that this file includes, also through others
     unread: set[Path] = field(default_factory=set)  # the same for files of test code
+
+    @property
+    def is_header(self) -> bool:
+        return self.path.suffix in {".h", ".hpp"}
 
     def __post_init__(self) -> None:
         self.blocks = cpp_blocks(self.code)
@@ -208,22 +223,23 @@ class CppFile:
     def add_created_node(self, name: str, position: int, variable: str | None) -> None:
         """Record a node with a literal name, and the variable that holds it when source shows one."""
         before = self.code[max(0, position - 200):position]
-        local = bool(variable)
+        local, is_member = bool(variable), False
         if not local and (match := CPP_ASSIGNED.search(before)):
             variable, local = match.group(2), bool(match.group(1))
             position -= len(before) - match.start(2)
         elif not local and (match := CPP_POINTER.search(before)):
             variable, local = match.group(1), True
         elif not local:
-            variable = self.initialized_member(position)
+            variable, is_member = self.initialized_member(position), True
         self.created.append((name, position))
         if not variable:
             return
-        scope = (len(self.code), 0, len(self.code))
+        scope = 0, len(self.code)
         if local:
-            scope = min(((end - start, start, end) for header, start, end, _ in self.blocks
-                         if start + len(header) < position - len(variable) - 1 and position < end), default=scope)
-        self.variables.append((*scope, variable, name, self.at(self.classes, position)))
+            scope = min(((start, end) for header, start, end, _ in self.blocks
+                         if start + len(header) < position - len(variable) - 1 and position < end),
+                        default=scope, key=lambda item: item[1] - item[0])
+        self.variables.append(NodeVariable(variable, name, *scope, self.at(self.classes, position), is_member))
 
     def initialized_member(self, position: int) -> str | None:
         """Return the member that a constructor initializes with the value at `position`."""
@@ -233,8 +249,13 @@ class CppFile:
         # The bracket after the member must be the only open one.
         if not match or sum(map(header.count, "([{")) - sum(map(header.count, ")]}")) != 1:
             return None
-        types = set(re.findall(rf"([\w:<>]*[\w>])[\s&*]+{match.group(1)}\s*[;={{]", self.code)) - {"return"}
-        return match.group(1) if all("Node" in item for item in types) else None
+        return match.group(1)
+
+    def is_node_pointer(self, name: str) -> bool:
+        """Tell whether each declaration of a member, here or in an included file, gives it a node pointer type."""
+        types = {item for file in [self, *self.included.values()]
+                 for item in re.findall(rf"([\w:<>]*[\w>])[\s&*]+{name}\s*[;={{]", file.code)} - {"return"}
+        return bool(types) and all(CPP_POINTER_TYPE.fullmatch(item) for item in types)
 
     def scope_names(self, start: int) -> str:
         """Return the namespaces and classes around the block that starts at `start`, such as `robot::Arm`."""
@@ -244,7 +265,7 @@ class CppFile:
 
     def sees(self, other: CppFile, text: str = "") -> bool:
         """Tell whether this file includes the other one, or is a header that the other one includes."""
-        return other.path in self.included or self.path.suffix in {".h", ".hpp"} and self.path in other.included
+        return other.path in self.included or self.is_header and self.path in other.included
 
     def function(self, start: int, end: int) -> CppFunction | None:
         """Parse the function signature in the block header code[start:end]."""
@@ -299,9 +320,10 @@ class CppFile:
     def node_variable(self, name: str, position: int) -> str | None:
         cls = self.at(self.classes, position)
         # Another class can have its own member with this name. A test macro such as TEST_F hides the class.
-        found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]
-                 and (cls is None or item[5] in {None, cls})]
-        smallest = {item[4] for item in found if item[0] == min(found)[0]}
+        found = [item for item in self.variables if item.name == name and item.start <= position < item.end
+                 and (cls is None or item.cls in {None, cls}) and (not item.is_member or self.is_node_pointer(name))]
+        nearest = min((item.end - item.start for item in found), default=0)
+        smallest = {item.node for item in found if item.end - item.start == nearest}
         return smallest.pop() if len(smallest) == 1 else None
 
     def calls(self, names: str):
@@ -350,7 +372,7 @@ def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
         while pending:
             item = pending.pop()
             if item.path not in file.included:
-                file.included.add(item.path)
+                file.included[item.path] = item
                 file.unread |= own[item.path]
                 pending.extend(direct[item.path])
 
@@ -380,7 +402,7 @@ def redeclared(name: str, source: str) -> bool:
 
 
 def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
-    headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
+    headers = [file for file in files if file.is_header]
     all_constants = cpp_constants(headers)
     found: list[Endpoint] = []
 

@@ -83,9 +83,16 @@ rclcpp::Node::SharedPtr make() { return std::make_shared<rclcpp::Node>("c6"); }
   rclcpp::Node::SharedPtr node_; Helper helper_; };
 class Other { void go() { node_->create_publisher<A>("other", 1); } rclcpp::Node::SharedPtr node_; };
 class Base : public rclcpp::Node { Base() : rclcpp::Node("not_a_second_node") { } };
-""", "p/b.cpp": 'Far::Far() : node_{std::make_shared<rclcpp::Node>("far")} { }\nvoid Far::go() { node_->create_publisher<A>("far_topic", 1); }'})
-        self.assertEqual(topics(graph), {"p/held": {"one"}, "p/given": set(), "p/Base": set(), "p/far": {"far_topic"}})
-        self.assertEqual(sorted(e["name"] for e in graph["unattributed"]), ["helped", "other"])
+""", "p/far.hpp": "class Far { Far(); std::shared_ptr<rclcpp::Node> node_; Helper helper_; NodeWrapper wrapper_; };",
+                         "p/c.cpp": """#include "far.hpp"
+Far::Far(int) : helper_(std::make_shared<rclcpp::Node>("h")), wrapper_(std::make_shared<rclcpp::Node>("w")),
+  hidden_(std::make_shared<rclcpp::Node>("u")) {
+  helper_.create_publisher<A>("on_helper", 1); wrapper_.create_publisher<A>("on_wrapper", 1);
+  hidden_->create_publisher<A>("on_hidden", 1); }""",
+                         "p/b.cpp": '#include "far.hpp"\nFar::Far() : node_{std::make_shared<rclcpp::Node>("far")} { }\nvoid Far::go() { node_->create_publisher<A>("far_topic", 1); }'})
+        self.assertEqual(topics(graph), {"p/held": {"one"}, "p/given": set(), "p/Base": set(), "p/far": {"far_topic"},
+                                         "p/h": set(), "p/w": set(), "p/u": set()})
+        self.assertEqual(sorted(e["name"] for e in graph["unattributed"]), ["helped", "on_helper", "on_hidden", "on_wrapper", "other"])
 
 
 if __name__ == "__main__":

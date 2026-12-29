@@ -59,7 +59,7 @@ class CppQos:
         for file in files:
             for *_, function in file.functions:
                 self.functions.setdefault(function.name, []).append(function)
-        self.headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
+        self.headers = [file for file in files if file.is_header]
 
     def visible(self, file: CppFile) -> list[CppFile]:
         return [file, *(item for item in self.headers if item.package == file.package and item is not file)]
