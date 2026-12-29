@@ -1,0 +1,353 @@
+"""Read ROS nodes and endpoints from C++ source text."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ros_source import ClassGraph, Endpoint, ROLES, SELF
+
+
+CPP_CLASS = re.compile(
+    r"\b(?<!enum )(?:class|struct)\s+(?:\w+\s+)*?(\w+)(?:\s+final)?\s*(?::(?!:)(.*))?$", re.DOTALL)
+CPP_MEMBER = re.compile(r"(\w+)(?:<[^<>]*>)?::~?\w+\s*\(")
+CPP_NAMESPACE = re.compile(r"\bnamespace\b|\bextern\s*$")
+CPP_QUALIFIER = re.compile(r"(?:\w+(?:\(\))?\s*(?:\.|->)\s*|\w+(?:<[^<>;]*>)?\s*::\s*)+$")
+CPP_CONSTANT = re.compile(
+    r'\bconst(?:expr)?\b[^;={}()"]*?\b(\w+)\s*(?:\[\s*\])?\s*'
+    r'(?:=\s*"([^"\\]*)"|\{\s*"([^"\\]*)"\s*\}|\(\s*"([^"\\]*)"\s*\))\s*;'
+    r'|#[ \t]*define[ \t]+(\w+)[ \t]+"([^"\\]*)"[ \t]*(?=\n|$)')
+CPP_DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.MULTILINE)
+# A quote after a hex digit is a C++ digit separator (1'000), not a character literal.
+CPP_COMMENT_OR_LITERAL = re.compile(
+    r"//[^\n]*|/\*.*?\*/|R\"([^\s()\\]{0,16})\(.*?\)\1\"|\"(?:\\.|[^\"\\\n])*\"|(?<![0-9a-fA-F])'(?:\\.|[^'\\\n])*'",
+    re.DOTALL,
+)
+CPP_NODE_TYPE = r"(?:rclcpp::Node|rclcpp_lifecycle::LifecycleNode)"
+CPP_NODE_VARIABLE = re.compile(
+    rf"(?:([\w>&*]\s+)?\b(\w+)\s*=\s*(?:{CPP_NODE_TYPE}::make_shared"
+    rf"|std::make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|new\s+{CPP_NODE_TYPE})\s*\(\s*"
+    rf"|\b{CPP_NODE_TYPE}\s+(\w+)\s*[({{]\s*)\"([^\"]+)\"\s*[,)}}]")
+CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
+CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
+CPP_SPECIFIERS = {"decltype", "alignas", "explicit", "noexcept", "throw", "requires", "__attribute__"}
+CPP_NODE_BASES = {"Node", "rclcpp::Node", "LifecycleNode", "rclcpp_lifecycle::LifecycleNode",
+                  "nav2_util::LifecycleNode", "nav2::LifecycleNode"}
+IMAGE = "sensor_msgs::msg::Image"
+IMAGE_FUNCTIONS = {**ROLES, "create_camera_publisher": "publisher", "create_camera_subscription": "subscriber"}
+IMAGE_METHODS = {"advertise": "publisher", "advertiseCamera": "publisher",
+                 "subscribe": "subscriber", "subscribeCamera": "subscriber"}
+
+
+def find_line(source: str, offset: int) -> int:
+    return source.count("\n", 0, offset) + 1
+
+
+def blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def cpp_blocks(code: str) -> list[tuple[str, int, int, bool]]:
+    """Return (header, start, end, at namespace scope) for each brace block except namespaces."""
+    blocks = []
+    stack: list[tuple[str, int, bool]] = []
+    start = 0
+    for match in re.finditer(r"[{};]", code):
+        i = match.start()
+        if match.group() == "{":
+            header = code[start:i]
+            stack.append((header, start, bool(CPP_NAMESPACE.search(header))))
+            start = i + 1
+        elif match.group() == "}" and stack:
+            header, header_start, is_namespace = stack.pop()
+            if not is_namespace:
+                blocks.append((header, header_start, i + 1, all(parent[2] for parent in stack)))
+            # A brace initializer or lambda belongs to a constructor header that is still open.
+            start = header_start if code[i + 1:].lstrip()[:1] in {",", "{", ")"} else i + 1
+        else:
+            start = i + 1
+    return blocks
+
+
+def cpp_bases(clause: str) -> list[str]:
+    while re.search(r"<[^<>]*>", clause):
+        clause = re.sub(r"<[^<>]*>", "", clause)
+    return [re.sub(r"\b(?:public|protected|private|virtual)\b|\s", "", base).removeprefix("::") for base in clause.split(",")]
+
+
+def closing(code: str, opening: int) -> int:
+    """Return the offset of the bracket that closes code[opening], or -1."""
+    stack: list[str] = []
+    for i in range(opening, len(code)):
+        char = code[i]
+        if char in "([{" or char == "<" and (not stack or stack[-1] == "<"):
+            stack.append(char)
+        elif char == ">" and stack[-1] == "<" and code[i - 1] != "-":
+            stack.pop()
+        elif char in ")]}":
+            if stack.pop() + char not in {"()", "[]", "{}"}:
+                return -1
+        elif char == ";" and stack[0] == "<":
+            return -1
+        if not stack:
+            return i
+    return -1
+
+
+def arguments(code: str, source: str, opening: int) -> tuple[list[str], int] | None:
+    """Split the bracketed list at `opening` on its top-level commas."""
+    end = closing(code, opening)
+    if end < 0:
+        return None
+    parts, start, i = [], opening + 1, opening + 1
+    while i < end:
+        if code[i] in "([{<":
+            inner = closing(code, i)
+            i = inner if 0 < inner < end else i
+        elif code[i] == ",":
+            parts.append(source[start:i].strip())
+            start = i + 1
+        i += 1
+    if parts or source[start:end].strip():
+        parts.append(source[start:end].strip())
+    return parts, end
+
+
+def parameter_name(parameter: str) -> str:
+    match = re.search(r"(\w+)\s*(?:\[\s*\])?\s*(?:=.*)?$", parameter, re.DOTALL)
+    return match.group(1) if match else ""
+
+
+@dataclass
+class CppFunction:
+    name: str
+    parameters: list[str]
+    template: list[str]
+
+
+@dataclass
+class CppFile:
+    path: Path
+    package: str
+    source: str  # comments blanked
+    code: str  # comments and literals blanked
+    blocks: list[tuple[str, int, int, bool]] = field(default_factory=list)
+    classes: list[tuple[int, int, int, str]] = field(default_factory=list)
+    functions: list[tuple[int, int, int, CppFunction]] = field(default_factory=list)
+    variables: list[tuple[int, int, int, str, str]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.blocks = cpp_blocks(self.code)
+        for header, start, end, outer in self.blocks:
+            size = end - start
+            match = CPP_CLASS.search(header.rstrip())
+            if match:
+                self.classes.append((size, start, end, match.group(1)))
+                continue
+            if outer and (match := CPP_MEMBER.search(header)):
+                self.classes.append((size, start, end, match.group(1)))
+            if function := self.function(start, start + len(header)):
+                self.functions.append((size, start, end, function))
+        for match in CPP_NODE_VARIABLE.finditer(self.source):
+            typed, assigned, constructed, name = match.groups()
+            scope = (len(self.code), 0, len(self.code))
+            if typed or constructed:
+                scope = min(((end - start, start, end) for _, start, end, _ in self.blocks
+                             if start <= match.start() < end), default=scope)
+            self.variables.append((*scope, assigned or constructed, name))
+
+    def function(self, start: int, end: int) -> CppFunction | None:
+        """Parse the function signature in the block header code[start:end]."""
+        template: list[str] = []
+        match = re.compile(r"\btemplate\s*(?=<)").search(self.code, start, end)
+        if match and (parsed := arguments(self.code, self.source, match.end())):
+            template, start = [parameter_name(item) for item in parsed[0]], parsed[1] + 1
+        i, found = start, None
+        while i < end:
+            char = self.code[i]
+            if char == "=":
+                return None
+            if char == ":" and self.code[i + 1] == ":":
+                i += 1
+            elif found and (char == ":" or self.code.startswith("->", i)):
+                break
+            elif char == "<":
+                i = max(i, closing(self.code, i))
+            elif char == "(":
+                name = re.search(r"(\w+)\s*$", self.code[start:i])
+                parsed = arguments(self.code, self.source, i)
+                if not name or not parsed or parsed[1] >= end or name.group(1) in CPP_NOT_FUNCTIONS:
+                    return None
+                # An annotation macro can follow the parameters; a registration macro can precede the function.
+                if name.group(1) not in CPP_SPECIFIERS and not (found and name.group(1).isupper()):
+                    found = CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template)
+                i = parsed[1]
+            i += 1
+        return found
+
+    def at(self, regions: list[tuple], position: int):
+        """Return the value of the smallest region around `position`."""
+        found = min((item for item in regions if item[1] <= position < item[2]), key=lambda item: item[0], default=None)
+        return found[3] if found else None
+
+    def node_variable(self, name: str, position: int) -> str | None:
+        found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]]
+        smallest = {item[4] for item in found if item[0] == min(found)[0]}
+        return smallest.pop() if len(smallest) == 1 else None
+
+    def calls(self, names: str):
+        """Yield (name, qualifier, template arguments, arguments, position) for calls to `names`."""
+        for match in re.finditer(rf"\b({names})\s*(?=[<(])", self.code):
+            i, template = match.end(), []
+            if self.code[i] == "<":
+                if not (parsed := arguments(self.code, self.source, i)):
+                    continue
+                template, i = parsed
+                i = re.compile(r"\s*").match(self.code, i + 1).end()
+            if self.code[i:i + 1] != "(" or not (parsed := arguments(self.code, self.source, i)):
+                continue
+            before = re.sub(r"\btemplate$", "", self.code[max(0, match.start() - 200):match.start()].rstrip()).rstrip()
+            qualifier = CPP_QUALIFIER.search(before)
+            rest = before[:qualifier.start()].rstrip() if qualifier else before
+            declared = re.search(r"(?:(\w+)|(?<!-)>|(?<!&)&|\*)$", rest)
+            if not template and declared and declared.group(1) not in {
+                    "return", "co_return", "co_await", "co_yield", "throw", "else", "do"}:
+                continue
+            text = re.sub(r"\s", "", qualifier.group()) if qualifier else ""
+            yield match.group(1), "?" if rest.endswith((".", "->")) else text, template, parsed[0], match.start()
+
+
+def cpp_reference(text: str) -> str:
+    """Reduce `this->node_.get()`, `*node_` or `node_->` to the variable that names the node."""
+    text = re.sub(r"\s|^[&*]+|(?:\.|->)$|\.get\(\)$", "", text)
+    if re.search(r"\(this[,)]", text):
+        return ""
+    return "" if text.endswith("::") else re.sub(r"^this->", "", text)
+
+
+def cpp_constants(files: list[CppFile]) -> dict[str, set[str]]:
+    values: dict[str, set[str]] = {}
+    for file in files:
+        for match in CPP_CONSTANT.finditer(file.source):
+            value = next(item for item in match.group(2, 3, 4, 6) if item is not None)
+            values.setdefault(match.group(1) or match.group(5), set()).add(value)
+    return values
+
+
+def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
+    headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
+    all_constants = cpp_constants(headers)
+    found: list[Endpoint] = []
+
+    def topic_value(file: CppFile, expression: str) -> str | None:
+        literal = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', expression)
+        if literal:
+            return literal.group(1)
+        if not re.fullmatch(r"(?:\w+::)*[A-Za-z_]\w*", expression):
+            return None
+        name = expression.split("::")[-1]
+        # Another declaration or assignment of the name in this file makes its value uncertain.
+        rest = CPP_CONSTANT.sub("", file.source)
+        for match in re.finditer(rf"(\w+|[>&*])[\s&*]*(?<!\w){name}\s*(?:[,;)={{(\[]|:(?!:))|\b{name}\s*=(?!=)"
+                                 rf"|\[[^\[\];]*\b{name}\b[^\[\];]*\]\s*:(?!:)", rest):
+            if match.group(1) != "return":
+                return None
+        for values in (cpp_constants([file]), cpp_constants([h for h in headers if h.package == file.package]),
+                       all_constants):
+            if name in values:
+                return next(iter(values[name])) if len(values[name]) == 1 else None
+        return None
+
+    def owner(file: CppFile, position: int, reference: str) -> str | None:
+        name = file.at(file.classes, position) if reference in SELF else file.node_variable(reference, position)
+        return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
+
+    def add(file: CppFile, position: int, role: str, interface: str | None, expression: str, node: str | None) -> None:
+        found.append(Endpoint(file, position, role, interface, expression, node, topic_value(file, expression)))
+
+    for file in files:
+        visible = [file, *(h for h in headers if h.package == file.package and h is not file)]
+        for name, qualifier, template, args, position in file.calls("|".join(IMAGE_FUNCTIONS)):
+            if qualifier == "image_transport::" and len(args) > 1:
+                add(file, position, IMAGE_FUNCTIONS[name], IMAGE, args[1], owner(file, position, cpp_reference(args[0])))
+            elif name in ROLES and template and qualifier == "rclcpp::" and len(args) > 1:
+                add(file, position, ROLES[name], template[0], args[1], owner(file, position, cpp_reference(args[0])))
+            elif name in ROLES and template and args:
+                add(file, position, ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
+
+        filters: dict[str, str] = {}
+        transports: dict[str, str | None] = {}
+        for other in visible:
+            for match in re.finditer(r"\b(?:message_filters::Subscriber|image_transport::SubscriberFilter)\b\s*", other.code):
+                i, interface = match.end(), IMAGE
+                if other.code[i:i + 1] == "<" and (parsed := arguments(other.code, other.source, i)) and parsed[0]:
+                    interface, i = parsed[0][0], parsed[1] + 1
+                if declared := re.compile(CPP_DECLARED).match(other.code, i):
+                    filters.update({name.strip(): interface for name in declared.group(1).split(",")})
+                before = other.code[max(0, match.start() - 40):match.start()]
+                made = re.compile(r"\s*>?\s*(?=[({])").match(other.code, i)
+                if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$|\bnew\s+$", before):
+                    args = arguments(file.code, file.source, made.end())
+                    if args and len(args[0]) > 1:
+                        add(file, match.start(), "subscriber", interface, args[0][1],
+                            owner(file, match.start(), cpp_reference(args[0][0])))
+            for match in re.finditer(r"\bimage_transport::ImageTransport\b" + CPP_DECLARED, other.code):
+                transports.update({name.strip(): None for name in match.group(1).split(",")})
+        if filters:
+            for match in re.finditer(rf"\b({'|'.join(filters)})\s*(?:(?:\.|->)\s*subscribe\s*)?(?=[({{])", file.code):
+                args = arguments(file.code, file.source, match.end())
+                if args and len(args[0]) > 1:
+                    add(file, match.start(), "subscriber", filters[match.group(1)], args[0][1],
+                        owner(file, match.start(), cpp_reference(args[0][0])))
+        if transports:
+            for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:=\s*(?:std::make_(?:shared|unique)\s*<\s*|new\s+)"
+                                     r"image_transport::ImageTransport\s*>?\s*)?[({]", file.code):
+                args = arguments(file.code, file.source, match.end() - 1)
+                if args and args[0]:
+                    transports[match.group(1)] = cpp_reference(args[0][0])
+            for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:\.|->)\s*({'|'.join(IMAGE_METHODS)})\s*(?=\()", file.code):
+                args = arguments(file.code, file.source, match.end())
+                if args and args[0]:
+                    node = owner(file, match.start(), transports[match.group(1)] or "")
+                    add(file, match.start(), IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node)
+
+    # The list grows while helpers of helpers are followed.
+    seen: set[tuple] = set()
+    for endpoint in found:
+        file = endpoint.file
+        function = file.at(file.functions, endpoint.position)
+        cls = file.at(file.classes, endpoint.position)
+        if not function or function.name == cls or endpoint.expression not in function.parameters:
+            continue
+        index = function.parameters.index(endpoint.expression)
+        key = (file.package, cls, function.name, index, endpoint.role, endpoint.interface)
+        if key in seen:
+            endpoint.is_helper = True
+            continue
+        seen.add(key)
+        for other in files:
+            for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
+                caller = other.at(other.classes, position)
+                if cls and not (cpp_reference(qualifier) in SELF
+                                and graph.descends((other.package, caller), (file.package, cls))):
+                    continue
+                inside = other.at(other.functions, position)
+                if inside and inside.name == function.name and caller == cls:
+                    continue
+                if not cls and (other.package != file.package or cpp_reference(qualifier)):
+                    continue
+                interface = endpoint.interface
+                if interface in function.template:
+                    at = function.template.index(interface)
+                    interface = template[at] if at < len(template) else None
+                # A wrapper with the same name as the ROS method replaces the direct reading of this call.
+                for direct in found:
+                    if direct.file is other and direct.position == position and direct.role == endpoint.role:
+                        direct.is_helper = True
+                references = [""] if cls else [*map(cpp_reference, args), ""]
+                node = next(filter(None, (owner(other, position, item) for item in references)), None)
+                add(other, position, endpoint.role, interface,
+                    args[index] if index < len(args) else "<default argument>", node)
+                endpoint.is_helper = True
+    return [endpoint for endpoint in found if not endpoint.is_helper]

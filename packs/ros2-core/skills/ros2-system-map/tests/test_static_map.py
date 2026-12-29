@@ -1,8 +1,8 @@
 import contextlib
-import importlib.util
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,13 +10,10 @@ from pathlib import Path
 
 
 SKILL_ROOT = Path(__file__).parents[1]
-SCRIPT = SKILL_ROOT / "scripts" / "build_static_map.py"
 FIXTURE = SKILL_ROOT / "fixtures" / "tiny_ws"
-spec = importlib.util.spec_from_file_location("build_static_map", SCRIPT)
-builder = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-sys.modules[spec.name] = builder
-spec.loader.exec_module(builder)
+sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+
+import build_static_map as builder  # noqa: E402
 
 
 class StaticMapTests(unittest.TestCase):
@@ -63,6 +60,17 @@ def extract_sources(files):
 
 def summary(graph):
     return {(e["node"].split("/", 1)[1], e["role"], e["topic"]) for e in graph["endpoints"]}
+
+
+class CommandTests(unittest.TestCase):
+    def test_command_writes_a_page_with_links_relative_to_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page = Path(directory) / "out" / "map.html"
+            subprocess.run([sys.executable, str(SKILL_ROOT / "scripts" / "build_static_map.py"), str(FIXTURE), str(page)],
+                           check=True, capture_output=True)
+            embedded = page.read_text().split('type="application/json">', 1)[1].split("</script>", 1)[0]
+            for node in json.loads(embedded)["nodes"]:
+                self.assertTrue((page.parent / node["evidence"]["path"]).resolve().is_file())
 
 
 class SourceLayoutTests(unittest.TestCase):

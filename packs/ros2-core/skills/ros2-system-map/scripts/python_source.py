@@ -1,0 +1,218 @@
+"""Read ROS nodes and endpoints from Python syntax trees."""
+
+from __future__ import annotations
+
+import ast
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ros_source import ClassGraph, Endpoint, ROLES, SELF
+
+
+PY_NODE_BASES = {"rclpy.Node", "rclpy.LifecycleNode"}
+
+
+def dotted(expression: ast.expr) -> str:
+    """Return the source text of a name such as `self.node` or `super()`, or `?` for anything else."""
+    parts = []
+    while isinstance(expression, ast.Attribute):
+        parts.append(expression.attr)
+        expression = expression.value
+    if isinstance(expression, ast.Name):
+        parts.append(expression.id)
+    elif isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name) and expression.func.id == "super":
+        parts.append("super()")
+    else:
+        parts.append("?")
+    return ".".join(reversed(parts))
+
+
+@dataclass
+class PyFile:
+    path: Path
+    package: str
+    tree: ast.Module
+    imports: dict[str, str] = field(default_factory=dict)  # local name -> full name
+
+    def __post_init__(self) -> None:
+        for item in ast.walk(self.tree):
+            if isinstance(item, ast.ImportFrom):
+                for alias in item.names:
+                    if alias.name == "*" and item.module == "rclpy.node":
+                        self.imports["Node"] = "rclpy.node.Node"
+                    self.imports[alias.asname or alias.name] = f"{item.module}.{alias.name}"
+            elif isinstance(item, ast.Import):
+                for alias in item.names:
+                    self.imports[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+
+    def full_name(self, expression: ast.expr) -> str:
+        """Return the imported name an expression refers to; rclpy node classes become `rclpy.<class>`."""
+        first, dot, rest = dotted(expression).partition(".")
+        name = self.imports.get(first, first) + dot + rest
+        last = name.split(".")[-1]
+        return f"rclpy.{last}" if name.startswith("rclpy.") and f"rclpy.{last}" in PY_NODE_BASES else name
+
+
+@dataclass
+class PyCall:
+    file: PyFile
+    call: ast.Call
+    cls: str | None
+    function: ast.FunctionDef | ast.AsyncFunctionDef | None
+    variables: dict[str, str]
+
+
+def own_statements(item: ast.AST):
+    """Yield the nodes of one scope, without entering nested functions or classes."""
+    for child in ast.iter_child_nodes(item):
+        yield child
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            yield from own_statements(child)
+
+
+def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, int]], list[PyCall]]:
+    """Return (node name, line) declarations and every call with its class, function and node variables."""
+    declared: list[tuple[str, int]] = []
+    calls: list[PyCall] = []
+
+    def created(items) -> dict[str, str]:
+        variables = {}
+        for item in items:
+            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(item.value, ast.Call):
+                continue
+            name = item.value.args[0] if item.value.args else None
+            if file.full_name(item.value.func) in {"rclpy.create_node", "rclpy.Node"} \
+                    and isinstance(name, ast.Constant) and isinstance(name.value, str):
+                declared.append((name.value, item.lineno))
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                variables.update({ast.unparse(target): name.value for target in targets})
+        return variables
+
+    def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str]) -> None:
+        if isinstance(item, ast.ClassDef):
+            cls, function = item.name, None
+            if cls in class_names:
+                declared.append((cls, item.lineno))
+            members = created(ast.walk(item))
+            variables = {**variables, **{name: node for name, node in members.items() if name.startswith("self.")}}
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            names = {arg.arg for arg in ast.walk(item.args) if isinstance(arg, ast.arg)}
+            variables = {name: node for name, node in variables.items() if name not in names}
+            if not isinstance(item, ast.Lambda):
+                function = item
+        if isinstance(item, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            variables = {**variables, **created(own_statements(item))}
+        if isinstance(item, ast.Call):
+            calls.append(PyCall(file, item, cls, function, variables))
+        for child in ast.iter_child_nodes(item):
+            visit(child, cls, function, variables)
+
+    visit(file.tree, None, None, {})
+    return declared, calls
+
+
+def python_argument(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    if index < len(call.args) and not any(isinstance(arg, ast.Starred) for arg in call.args[:index + 1]):
+        return call.args[index]
+    return next((item.value for item in call.keywords if item.arg == keyword), None)
+
+
+def unpacked_arguments(call: ast.Call) -> str | None:
+    """Return the source of the first `*args` or `**kwargs` in a call."""
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            return ast.unparse(arg)
+    return next((f"**{ast.unparse(item.value)}" for item in call.keywords if item.arg is None), None)
+
+
+def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
+    found: list[tuple[Endpoint, PyCall, ast.expr | None, ast.expr | None]] = []
+    constants: dict[Path, dict[str, str]] = {}
+
+    def topic_value(file: PyFile, topic: ast.expr | None) -> str | None:
+        if isinstance(topic, ast.Constant) and isinstance(topic.value, str):
+            return topic.value
+        if not isinstance(topic, ast.Name):
+            return None
+        if file.path not in constants:
+            bound = Counter(item.id for item in ast.walk(file.tree)
+                            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store))
+            bound.update(item.arg for item in ast.walk(file.tree) if isinstance(item, ast.arg))
+            bound.update(file.imports.keys())
+            constants[file.path] = {
+                target.id: item.value.value for item in ast.walk(file.tree)
+                if isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Constant)
+                and isinstance(item.value.value, str)
+                for target in (item.targets if isinstance(item, ast.Assign) else [item.target])
+                if isinstance(target, ast.Name) and bound[target.id] == 1}
+        return constants[file.path].get(topic.id)
+
+    def owner(use: PyCall, reference: str) -> str | None:
+        name = use.cls if reference in SELF else use.variables.get(reference)
+        return f"{use.file.package}/{name}" if f"{use.file.package}/{name}" in node_ids else None
+
+    def add(use: PyCall, role: str, interface: ast.expr | None, topic: ast.expr | None, node: str | None) -> None:
+        found.append((Endpoint(use.file, use.call.lineno, role, ast.unparse(interface) if interface else None,
+                               ast.unparse(topic) if topic else unpacked_arguments(use.call) or "<default argument>", node,
+                               topic_value(use.file, topic)), use, interface, topic))
+
+    for use in calls:
+        call = use.call
+        if isinstance(call.func, ast.Attribute) and call.func.attr in ROLES:
+            topic = python_argument(call, 1, "topic")
+            if topic or unpacked_arguments(call):
+                add(use, ROLES[call.func.attr], python_argument(call, 0, "msg_type"), topic,
+                    owner(use, dotted(call.func.value)))
+        elif use.file.full_name(call.func) == "message_filters.Subscriber":
+            node, topic = python_argument(call, 0, "node"), python_argument(call, 2, "topic")
+            if topic or unpacked_arguments(call):
+                add(use, "subscriber", python_argument(call, 1, "msg_type"), topic, owner(use, dotted(node) if node else "?"))
+
+    seen: set[tuple] = set()
+    for endpoint, use, interface, topic in found:
+        function = use.function
+        if not function or function.name == "__init__" or not isinstance(topic, ast.Name):
+            continue
+        parameters = [arg.arg for arg in [*function.args.posonlyargs, *function.args.args]]
+        keywords = [arg.arg for arg in function.args.kwonlyargs]
+        if use.cls and parameters[:1] in (["self"], ["cls"]):
+            parameters = parameters[1:]
+        if topic.id not in parameters + keywords:
+            continue
+        key = (use.file.package, use.cls, function.name, topic.id, endpoint.role, endpoint.interface)
+        if key in seen:
+            endpoint.is_helper = True
+            continue
+        seen.add(key)
+
+        def passed(call: ast.Call, name: str) -> ast.expr | None:
+            return python_argument(call, parameters.index(name) if name in parameters else len(call.args), name)
+
+        for other in calls:
+            target = other.call.func
+            if other.function is function:
+                continue
+            if use.cls:
+                if not (isinstance(target, ast.Attribute) and target.attr == function.name
+                        and dotted(target.value) in SELF
+                        and graph.descends((other.file.package, other.cls), (use.file.package, use.cls))):
+                    continue
+                references = ["self"]
+            else:
+                imported = isinstance(target, ast.Name) or dotted(target).split(".")[0] in other.file.imports
+                if not (imported and other.file.full_name(target).split(".")[-1] == function.name
+                        and other.file.package == use.file.package):
+                    continue
+                references = [dotted(arg) for arg in [*other.call.args, *(k.value for k in other.call.keywords)]]
+            kind = interface
+            if isinstance(interface, ast.Name) and interface.id in parameters + keywords:
+                kind = passed(other.call, interface.id)
+            node = next(filter(None, (owner(other, item) for item in references)), None)
+            # A wrapper with the same name as the ROS method replaces the direct reading of this call.
+            for direct, direct_use, _, _ in found:
+                if direct_use is other and direct.role == endpoint.role:
+                    direct.is_helper = True
+            add(other, endpoint.role, kind, passed(other.call, topic.id), node)
+            endpoint.is_helper = True
+    return [endpoint for endpoint, *_ in found if not endpoint.is_helper]
