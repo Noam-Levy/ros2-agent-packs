@@ -199,9 +199,10 @@ class BrowserTests(unittest.TestCase):
 
     def test_text_fits_in_its_box(self):
         long = "VeryLongImplementationNameForTheControllerOfTheRobotBase"
-        graph = graph_of([f"a_package_with_a_long_name_for_this_check/{long}", "p/Short", f"q/{long}"],
-                         [("topic", f"/robot/{long}/state", f"a_package_with_a_long_name_for_this_check/{long}", "p/Short")],
-                         unresolved=[f"a_package_with_a_long_name_for_this_check/{long}", f"q/{long}"])
+        graph = graph_of([f"a_package_with_a_long_name_for_this_check/{long}", "p/Short", f"q/{long}", "a_package_name/Node"],
+                         [("topic", f"/robot/{long}/state", f"a_package_with_a_long_name_for_this_check/{long}", "p/Short"),
+                          ("topic", "/n", "a_package_name/Node", "p/Short")],
+                         unresolved=[f"a_package_with_a_long_name_for_this_check/{long}", f"q/{long}", "a_package_name/Node"])
         for each in (graph, self.graph):
             result = self.drive("""return {outside: [...document.querySelectorAll('#canvas g[role=button] text')].filter(text => {
                 const a = text.getBBox(), b = text.closest('g').querySelector('rect').getBBox();
