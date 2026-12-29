@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import ast
     from cpp_source import CppFile
     from python_source import PyCall, PyFile
 
@@ -33,6 +33,16 @@ class Expression:
         return replace(self, bindings={name: item and item.bind(values) for name, item in self.bindings.items()})
 
 
+def written_by(expression: Expression | None) -> frozenset[str]:
+    """Return the texts that the calling context supplies to an expression."""
+    if expression is None:
+        return frozenset()
+    if expression.bindings is None:
+        text = expression.text
+        return frozenset([text if isinstance(text, str) else ast.unparse(text)])
+    return frozenset().union(*map(written_by, expression.bindings.values()))
+
+
 @dataclass
 class Endpoint:
     """A call that creates a ROS endpoint. `name` is None when source does not establish it."""
@@ -44,6 +54,7 @@ class Endpoint:
     expression: str
     node: str | None
     name: str | None
+    qos: Expression | None = None  # empty text when the call leaves the ROS default
     is_helper: bool = False
 
 

@@ -13,11 +13,14 @@ from pathlib import Path
 from typing import Callable
 from xml.etree import ElementTree
 
+from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
+from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
+from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph
+from ros_source import ClassGraph, Expression
 
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
@@ -60,6 +63,13 @@ def source_files(root: Path) -> list[Path]:
 
 def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
     return {"path": path.relative_to(root).as_posix(), "line": line}
+
+
+def written(expression: Expression | None) -> str | None:
+    """Return the source text of an expression."""
+    if expression is None:
+        return None
+    return expression.text if isinstance(expression.text, str) else ast.unparse(expression.text)
 
 
 def extract(root: Path) -> dict[str, object]:
@@ -119,7 +129,7 @@ def extract(root: Path) -> dict[str, object]:
             cpp_ids.add(f"{file.package}/{match.group(4)}")
     found.extend(cpp_endpoints(cpp, cpp_ids, graph))
 
-    aliases = cpp_aliases(cpp)
+    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
@@ -131,8 +141,16 @@ def extract(root: Path) -> dict[str, object]:
         if interface_type:
             interfaces.setdefault(interface_type, [])
         endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
-                    "interface": interface and (interface.text if isinstance(interface.text, str) else ast.unparse(interface.text)),
+                    "interface": written(interface),
                     "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
+        if item.kind == "topic":
+            read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
+            settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
+            endpoint["qos"] = {"expression": written(item.qos) or None, "settings": {
+                key: {"value": settings[key].value, "provenance": settings[key].provenance, "source": settings[key].source,
+                      "evidence": evidence(settings[key].file.path, root, settings[key].line)} for key in SETTINGS}}
+            if settings["history"].value == "keep_all":
+                endpoint["qos"]["settings"]["depth"].update(value=None, provenance="not used")
         if item.node:
             endpoint_id = f"{item.node}:{item.role}:{item.name or item.expression}:{line}"
             used_ids[endpoint_id] += 1

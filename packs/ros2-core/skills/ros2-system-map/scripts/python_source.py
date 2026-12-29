@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ros_source import ClassGraph, Endpoint, Expression, ROLES, SELF
+from ros_source import ClassGraph, Endpoint, Expression, ROLES, SELF, written_by
 
 
 PY_NODE_BASES = {"rclpy.Node", "rclpy.LifecycleNode"}
@@ -155,10 +155,10 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
         return f"{use.file.package}/{name}" if f"{use.file.package}/{name}" in node_ids else None
 
     def add(use: PyCall, kind: str, role: str, interface: Expression | None, topic: ast.expr | None,
-            node: str | None) -> None:
+            node: str | None, qos: Expression | None = None) -> None:
         found.append((Endpoint(use.file, use.call.lineno, kind, role, interface,
                                ast.unparse(topic) if topic else unpacked_arguments(use.call) or "<default argument>", node,
-                               literal_name(use.file, topic)), use, topic))
+                               literal_name(use.file, topic), qos), use, topic))
 
     def written(use: PyCall, expression: ast.expr | None) -> Expression | None:
         return Expression(expression, use.file, use) if expression else None
@@ -171,12 +171,14 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
             topic = python_argument(call, 1, "topic" if kind == "topic" else "srv_name")
             # Other libraries have a create_client that takes text, for example boto3.
             if (topic or unpacked_arguments(call)) and not isinstance(interface, ast.Constant):
-                add(use, kind, role, written(use, interface), topic, owner(use, dotted(call.func.value)))
+                add(use, kind, role, written(use, interface), topic, owner(use, dotted(call.func.value)),
+                    written(use, python_argument(call, 2 if role == "publisher" else 3, "qos_profile")) if kind == "topic" else None)
         elif use.file.full_name(call.func) == "message_filters.Subscriber":
             node, topic = python_argument(call, 0, "node"), python_argument(call, 2, "topic")
             if topic or unpacked_arguments(call):
                 add(use, "topic", "subscriber", written(use, python_argument(call, 1, "msg_type")), topic,
-                    owner(use, dotted(node) if node else "?"))
+                    owner(use, dotted(node) if node else "?"),
+                    written(use, python_argument(call, 3, "qos_profile")) or Expression("", use.file, use))
         elif role := PY_ACTIONS.get(use.file.full_name(call.func)):
             node, name = python_argument(call, 0, "node"), python_argument(call, 2, "action_name")
             if name or unpacked_arguments(call):
@@ -184,6 +186,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                     owner(use, dotted(node) if node else "?"))
 
     seen: set[tuple] = set()
+    read_directly = list(found)
     for endpoint, use, topic in found:
         function = use.function
         if not function or function.name == "__init__" or not isinstance(topic, ast.Name):
@@ -195,7 +198,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
         if topic.id not in parameters + keywords:
             continue
         key = (use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
-               endpoint.interface and ast.unparse(endpoint.interface.text))
+               endpoint.interface and ast.unparse(endpoint.interface.text), written_by(endpoint.qos))
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -203,6 +206,16 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
 
         def passed(call: ast.Call, name: str) -> ast.expr | None:
             return python_argument(call, parameters.index(name) if name in parameters else len(call.args), name)
+
+        defaults = {**dict(zip(reversed(parameters), reversed(function.args.defaults))),
+                    **{name: item for name, item in zip(keywords, function.args.kw_defaults) if item}}
+
+        def value(other: PyCall, name: str) -> Expression | None:
+            if given := passed(other.call, name):
+                return written(other, given)
+            if name not in defaults or unpacked_arguments(other.call):
+                return None
+            return written(replace(use, call=defaults[name], cls=None, function=None), defaults[name])
 
         for other in calls:
             target = other.call.func
@@ -225,9 +238,10 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                 given = written(other, passed(other.call, given.text.id))
             node = next(filter(None, (owner(other, item) for item in references)), None)
             # A wrapper with the same name as the ROS method replaces the direct reading of this call.
-            for direct, direct_use, _ in found:
+            for direct, direct_use, _ in read_directly:
                 if direct_use is other and (direct.kind, direct.role) == (endpoint.kind, endpoint.role):
                     direct.is_helper = True
-            add(other, endpoint.kind, endpoint.role, given, passed(other.call, topic.id), node)
+            add(other, endpoint.kind, endpoint.role, given, passed(other.call, topic.id), node,
+                endpoint.qos and endpoint.qos.bind({name: value(other, name) for name in parameters + keywords}))
             endpoint.is_helper = True
     return [endpoint for endpoint, *_ in found if not endpoint.is_helper]

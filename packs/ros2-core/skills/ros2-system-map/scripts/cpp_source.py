@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ros_source import ClassGraph, Endpoint, Expression, ROLES, SELF
+from ros_source import ClassGraph, Endpoint, Expression, ROLES, SELF, written_by
 
 
 CPP_CLASS = re.compile(
@@ -37,6 +37,8 @@ CPP_NODE_BASES = {"Node", "rclcpp::Node", "LifecycleNode", "rclcpp_lifecycle::Li
 IMAGE = "sensor_msgs::msg::Image"
 IMAGE_FUNCTIONS = {"create_publisher": "publisher", "create_camera_publisher": "publisher",
                    "create_subscription": "subscriber", "create_camera_subscription": "subscriber"}
+# Position of the QoS argument when the default is ROS's own.
+IMAGE_QOS = {"create_publisher": 2, "create_camera_publisher": 2, "create_subscription": 4, "create_camera_subscription": 4}
 IMAGE_METHODS = {"advertise": "publisher", "advertiseCamera": "publisher",
                  "subscribe": "subscriber", "subscribeCamera": "subscriber"}
 
@@ -121,6 +123,10 @@ def arguments(code: str, source: str, opening: int) -> tuple[list[str], int] | N
     return parts, end
 
 
+def argument(args: list[str], index: int) -> str | None:
+    return args[index] if index < len(args) else None
+
+
 def parameter_name(parameter: str) -> str:
     match = re.search(r"(\w+)\s*(?:\[\s*\])?\s*(?:=.*)?$", parameter, re.DOTALL)
     return match.group(1) if match else ""
@@ -131,6 +137,7 @@ class CppFunction:
     name: str
     parameters: list[str]
     template: list[str]
+    defaults: dict[str, str]
 
 
 @dataclass
@@ -188,7 +195,8 @@ class CppFile:
                     return None
                 # An annotation macro can follow the parameters; a registration macro can precede the function.
                 if name.group(1) not in CPP_SPECIFIERS and not (found and name.group(1).isupper()):
-                    found = CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template)
+                    found = CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template,
+                                        {parameter_name(item): item.split("=", 1)[1].strip() for item in parsed[0] if "=" in item})
                 i = parsed[1]
             i += 1
         return found
@@ -284,49 +292,61 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
 
     def add(file: CppFile, position: int, kind: str, role: str, interface: str | Expression | None,
-            expression: str, node: str | None) -> None:
+            expression: str, node: str | None, qos: str | Expression | None = None) -> None:
         if isinstance(interface, str):
             interface = Expression(interface, file, position)
-        found.append(Endpoint(file, position, kind, role, interface, expression, node, literal_name(file, expression)))
+        if isinstance(qos, str):
+            qos = Expression(qos, file, position)
+        found.append(Endpoint(file, position, kind, role, interface, expression, node, literal_name(file, expression), qos))
 
     for file in files:
         visible = [file, *(h for h in headers if h.package == file.package and h is not file)]
         for name, qualifier, template, args, position in file.calls("|".join({**ROLES, **IMAGE_FUNCTIONS, **ACTIONS})):
             if qualifier == "image_transport::" and name in IMAGE_FUNCTIONS and len(args) > 1:
-                add(file, position, "topic", IMAGE_FUNCTIONS[name], IMAGE, args[1], owner(file, position, cpp_reference(args[0])))
+                add(file, position, "topic", IMAGE_FUNCTIONS[name], IMAGE, args[1],
+                    owner(file, position, cpp_reference(args[0])), argument(args, IMAGE_QOS[name]) or "")
             elif name in ACTIONS and template and qualifier == "rclcpp_action::" and len(args) > 1:
                 role, interface_form = ACTIONS[name]
                 add(file, position, "action", role, template[0], args[4 if len(args) >= interface_form else 1],
                     owner(file, position, cpp_reference(args[0])))
             elif name in ROLES and template and qualifier == "rclcpp::" and len(args) > FREE_NAME[name]:
-                add(file, position, *ROLES[name], template[0], args[FREE_NAME[name]], owner(file, position, cpp_reference(args[0])))
+                add(file, position, *ROLES[name], template[0], args[FREE_NAME[name]],
+                    owner(file, position, cpp_reference(args[0])), argument(args, 2) if ROLES[name][0] == "topic" else None)
             elif name in ROLES and template and args:
-                add(file, position, *ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
+                add(file, position, *ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)),
+                    argument(args, 1) if ROLES[name][0] == "topic" else None)
 
-        filters: dict[str, str] = {}
+        filters: dict[str, list[tuple[Expression, int, CppFile, str | None]]] = {}
         transports: dict[str, str | None] = {}
         for other in visible:
             for match in re.finditer(r"\b(?:message_filters::Subscriber|image_transport::SubscriberFilter)\b\s*", other.code):
-                i, interface = match.end(), IMAGE
+                # image_transport puts the transport before the QoS.
+                i, interface, qos_index = match.end(), IMAGE, 3
                 if other.code[i:i + 1] == "<" and (parsed := arguments(other.code, other.source, i)) and parsed[0]:
-                    interface, i = parsed[0][0], parsed[1] + 1
+                    interface, i, qos_index = parsed[0][0], parsed[1] + 1, 2
                 if declared := re.compile(CPP_DECLARED).match(other.code, i):
-                    filters.update({name.strip(): interface for name in declared.group(1).split(",")})
+                    entry = (Expression(interface, other, match.start()), qos_index, other, other.at(other.classes, match.start()))
+                    for name in declared.group(1).split(","):
+                        filters.setdefault(name.strip(), []).append(entry)
                 before = other.code[max(0, match.start() - 40):match.start()]
                 made = re.compile(r"\s*>?\s*(?=[({])").match(other.code, i)
                 if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$|\bnew\s+$", before):
                     args = arguments(file.code, file.source, made.end())
                     if args and len(args[0]) > 1:
                         add(file, match.start(), "topic", "subscriber", interface, args[0][1],
-                            owner(file, match.start(), cpp_reference(args[0][0])))
+                            owner(file, match.start(), cpp_reference(args[0][0])), argument(args[0], qos_index) or "")
             for match in re.finditer(r"\bimage_transport::ImageTransport\b" + CPP_DECLARED, other.code):
                 transports.update({name.strip(): None for name in match.group(1).split(",")})
         if filters:
             for match in re.finditer(rf"\b({'|'.join(filters)})\s*(?:(?:\.|->)\s*subscribe\s*)?(?=[({{])", file.code):
                 args = arguments(file.code, file.source, match.end())
+                cls = file.at(file.classes, match.start())
+                known = filters[match.group(1)]
+                known = [item for item in known if cls and item[3] == cls] or [item for item in known if item[2] is file] or known
+                interface, qos_index = known[0][:2]
                 if args and len(args[0]) > 1:
-                    add(file, match.start(), "topic", "subscriber", filters[match.group(1)], args[0][1],
-                        owner(file, match.start(), cpp_reference(args[0][0])))
+                    add(file, match.start(), "topic", "subscriber", interface, args[0][1],
+                        owner(file, match.start(), cpp_reference(args[0][0])), argument(args[0], qos_index) or "")
         if transports:
             for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:=\s*(?:std::make_(?:shared|unique)\s*<\s*|new\s+)"
                                      r"image_transport::ImageTransport\s*>?\s*)?[({]", file.code):
@@ -337,10 +357,11 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 args = arguments(file.code, file.source, match.end())
                 if args and args[0]:
                     node = owner(file, match.start(), transports[match.group(1)] or "")
-                    add(file, match.start(), "topic", IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node)
+                    add(file, match.start(), "topic", IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node, argument(args[0], 1))
 
     # The list grows while helpers of helpers are followed.
     seen: set[tuple] = set()
+    read_directly = list(found)
     for endpoint in found:
         file = endpoint.file
         function = file.at(file.functions, endpoint.position)
@@ -349,11 +370,18 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             continue
         index = function.parameters.index(endpoint.expression)
         key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role,
-               endpoint.interface and endpoint.interface.text)
+               endpoint.interface and endpoint.interface.text, written_by(endpoint.qos))
         if key in seen:
             endpoint.is_helper = True
             continue
         seen.add(key)
+
+        def value(other: CppFile, args: list[str], position: int, i: int) -> Expression | None:
+            if i < len(args):
+                return Expression(args[i], other, position)
+            default = function.defaults.get(function.parameters[i])
+            return Expression(default, file, endpoint.position) if default else None
+
         for other in files:
             for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
                 caller = other.at(other.classes, position)
@@ -370,13 +398,14 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                     at = function.template.index(interface.text)
                     interface = template[at] if at < len(template) else None
                 # A wrapper with the same name as the ROS method replaces the direct reading of this call.
-                for direct in found:
+                for direct in read_directly:
                     if direct.file is other and direct.position == position \
                             and (direct.kind, direct.role) == (endpoint.kind, endpoint.role):
                         direct.is_helper = True
                 references = [""] if cls else [*map(cpp_reference, args), ""]
                 node = next(filter(None, (owner(other, position, item) for item in references)), None)
                 add(other, position, endpoint.kind, endpoint.role, interface,
-                    args[index] if index < len(args) else "<default argument>", node)
+                    argument(args, index) or "<default argument>", node,
+                    endpoint.qos and endpoint.qos.bind({name: value(other, args, position, i) for i, name in enumerate(function.parameters)}))
                 endpoint.is_helper = True
     return [endpoint for endpoint in found if not endpoint.is_helper]

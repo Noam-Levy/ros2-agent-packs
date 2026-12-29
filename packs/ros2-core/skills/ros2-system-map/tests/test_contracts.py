@@ -192,5 +192,193 @@ class App : public Base { App() { add<T>("bool"); fixed("fixed"); } };""",
             "bool": "std_msgs/msg/Bool", "fixed": "std_msgs/msg/Empty", "int": "std_msgs/msg/Int8"})
 
 
+def qos(graph, name=None):
+    """Return {setting: (value, provenance)} for the one endpoint with this name."""
+    found = [e for e in graph["endpoints"] if name in (None, e["name"])]
+    assert len(found) == 1, found
+    return {key: (item["value"], item["provenance"]) for key, item in found[0]["qos"]["settings"].items()}
+
+
+def cpp_qos(expression, before=""):
+    return qos(extract_sources({"a.cpp": CPP % f'A() {{ {before} create_publisher<M>("x", {expression}); }}'}))
+
+
+def python_qos(expression, before="pass", module=""):
+    return qos(extract_sources({"n.py": NODE + f"""
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy, DurabilityPolicy, LivelinessPolicy, HistoryPolicy
+from rclpy.qos import qos_profile_sensor_data, QoSPresetProfiles
+from rclpy.duration import Duration
+{module}
+class A(Node):
+  def f(self, given):
+    {before}
+    self.create_publisher(M, 'x', {expression})
+"""}))
+
+
+DEFAULTS = {
+    "history": ("keep_last", "default"), "depth": (10, "default"), "reliability": ("reliable", "default"),
+    "durability": ("volatile", "default"), "deadline": ("infinite", "default"), "lifespan": ("infinite", "default"),
+    "liveliness": ("system_default", "default"), "liveliness_lease_duration": ("infinite", "default")}
+UNKNOWN = {key: (None, "unknown") for key in DEFAULTS}
+
+
+class CppQosTests(unittest.TestCase):
+    def test_depth_number_uses_ros_defaults_for_the_rest(self):
+        self.assertEqual(cpp_qos("7"), {**DEFAULTS, "depth": (7, "explicit")})
+        self.assertEqual(cpp_qos("rclcpp::QoS(7)"), {**DEFAULTS, "depth": (7, "explicit")})
+
+    def test_chained_calls_are_explicit(self):
+        self.assertEqual(cpp_qos("rclcpp::QoS(rclcpp::KeepLast{1}).transient_local().best_effort().deadline(100ms)"
+                                 ".liveliness(rclcpp::LivelinessPolicy::ManualByTopic)"
+                                 ".liveliness_lease_duration(rclcpp::Duration(1, 500000000))"
+                                 ".lifespan(std::chrono::seconds(2))"),
+                         {"history": ("keep_last", "explicit"), "depth": (1, "explicit"),
+                          "durability": ("transient_local", "explicit"), "reliability": ("best_effort", "explicit"),
+                          "deadline": (0.1, "explicit"), "liveliness": ("manual_by_topic", "explicit"),
+                          "liveliness_lease_duration": (1.5, "explicit"), "lifespan": (2.0, "explicit")})
+        self.assertEqual(cpp_qos("rclcpp::QoS(5).keep_all().reliability(RMW_QOS_POLICY_RELIABILITY_RELIABLE)"),
+                         {**DEFAULTS, "history": ("keep_all", "explicit"), "depth": (None, "not used"),
+                          "reliability": ("reliable", "explicit")})
+
+    def test_predefined_profiles(self):
+        # Values printed by rclcpp 16 (Humble).
+        for expression, depth, reliability, durability, lifespan in (
+                ("rclcpp::SensorDataQoS()", 5, "best_effort", "volatile", "infinite"),
+                ("rmw_qos_profile_sensor_data", 5, "best_effort", "volatile", "infinite"),
+                ("rclcpp::ClockQoS()", 1, "best_effort", "volatile", "infinite"),
+                ("rclcpp::ParametersQoS()", 1000, "reliable", "volatile", "infinite"),
+                ("rclcpp::ServicesQoS().get_rmw_qos_profile()", 10, "reliable", "volatile", "infinite"),
+                ("rclcpp::ParameterEventsQoS()", 1000, "reliable", "volatile", "infinite"),
+                ("rclcpp::RosoutQoS()", 1000, "reliable", "transient_local", 10.0),
+                ("rclcpp::SystemDefaultsQoS()", "system_default", "system_default", "system_default", "infinite")):
+            with self.subTest(expression):
+                found = cpp_qos(expression)
+                self.assertEqual([found[key][0] for key in ("depth", "reliability", "durability", "lifespan")],
+                                 [depth, reliability, durability, lifespan])
+                self.assertEqual({item[1] for item in found.values()}, {"profile"})
+        self.assertEqual(cpp_qos("rclcpp::SensorDataQoS(rclcpp::KeepLast(3)).reliable()")["depth"], (3, "explicit"))
+        self.assertEqual(cpp_qos("rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(rmw_qos_profile_sensor_data))"),
+                         {**DEFAULTS, "history": ("keep_last", "profile"), "depth": (5, "profile")})
+
+    def test_variables_follow_later_changes(self):
+        found = cpp_qos("qos", "rclcpp::QoS qos(rclcpp::KeepLast(7)); qos.transient_local().reliable(); auto n = qos.depth();")
+        self.assertEqual((found["depth"], found["durability"]), ((7, "explicit"), ("transient_local", "explicit")))
+        found = cpp_qos("qos", "rmw_qos_profile_t qos = rmw_qos_profile_sensor_data; qos.depth = 3;")
+        self.assertEqual((found["depth"], found["reliability"]), ((3, "explicit"), ("best_effort", "profile")))
+        found = cpp_qos("rclcpp::QoS(rclcpp::KeepLast(depth))", "const int depth = 4;")
+        self.assertEqual(found["depth"], (4, "explicit"))
+
+    def test_conditional_changes_leave_only_agreed_settings_known(self):
+        found = cpp_qos("qos", "rclcpp::QoS qos(10); if (fast) { qos.best_effort(); } if (late) qos.transient_local();")
+        self.assertEqual(found, {**DEFAULTS, "depth": (10, "explicit"), "reliability": (None, "unknown"),
+                                 "durability": (None, "unknown")})
+        found = cpp_qos("qos", "rclcpp::QoS qos = rclcpp::SensorDataQoS(); if (x) { qos = rclcpp::SystemDefaultsQoS(); }")
+        self.assertEqual((found["reliability"], found["deadline"]), ((None, "unknown"), ("infinite", "profile")))
+
+    def test_what_source_does_not_establish_is_unknown(self):
+        for expression, before in (("qos_", ""), ("makeQos()", ""), ("rclcpp::QoS(10).something()", ""),
+                                   ("fast ? rclcpp::QoS(1) : rclcpp::SensorDataQoS()", "")):
+            with self.subTest(expression):
+                self.assertEqual(cpp_qos(expression, before), UNKNOWN)
+        self.assertEqual(cpp_qos("depth", 'int depth = 10; get_parameter("depth", depth);'),
+                         {**DEFAULTS, "depth": (None, "unknown")})
+
+    def test_project_constants_and_helper_arguments(self):
+        graph = extract_sources({
+            "p/package.xml": package("p"),
+            "p/qos.hpp": "static const rclcpp::QoS kLatched = rclcpp::QoS(1).transient_local(); constexpr int kDepth = 3;",
+            "p/a.cpp": CPP % """
+  A() { create_publisher<M>("/constant", kLatched); add("/helper", kDepth, rclcpp::SensorDataQoS()); more("/default"); }
+  void add(const std::string & topic, int depth, const rclcpp::QoS & qos) {
+    create_publisher<M>(topic, qos);
+    create_subscription<M>(topic, rclcpp::QoS(rclcpp::KeepLast(depth)).best_effort(), cb);
+  }
+  void more(const std::string & topic, const rclcpp::QoS & qos = rclcpp::QoS(2)) { add(topic, 9, qos); }""",
+        })
+        found = {(e["role"], e["name"]): e["qos"]["settings"] for e in graph["endpoints"]}
+        self.assertEqual(found["publisher", "/constant"]["durability"]["value"], "transient_local")
+        self.assertEqual(found["publisher", "/constant"]["durability"]["evidence"], {"path": "p/qos.hpp", "line": 1})
+        self.assertEqual(found["publisher", "/helper"]["reliability"]["value"], "best_effort")
+        self.assertEqual(found["subscriber", "/helper"]["depth"]["value"], 3)
+        self.assertEqual(found["publisher", "/default"]["depth"]["value"], 2)
+        self.assertEqual(found["subscriber", "/default"]["depth"]["value"], 9)
+
+    def test_two_settings_in_one_helper_stay_separate(self):
+        graph = extract_sources({"a.cpp": CPP % """
+  A() { add("/x"); }
+  void add(const std::string & topic) {
+    if (fast) { create_publisher<M>(topic, rclcpp::SensorDataQoS()); } else { create_publisher<M>(topic, 10); }
+  }"""})
+        self.assertEqual([e["qos"]["settings"]["reliability"]["value"] for e in graph["endpoints"]],
+                         ["best_effort", "reliable"])
+
+    def test_image_transport_and_message_filters(self):
+        graph = extract_sources({"a.cpp": CPP % """
+  A() : it_(this) {
+    image_transport::create_publisher(this, "default");
+    image_transport::create_subscription(this, "custom", cb, "raw", rmw_qos_profile_sensor_data);
+    it_.advertise("queue", 2);
+    filter_.subscribe(this, "filter", rmw_qos_profile_sensor_data);
+    plain_.subscribe(this, "plain");
+  }
+  image_transport::ImageTransport it_;
+  message_filters::Subscriber<M> filter_, plain_;"""})
+        self.assertEqual(qos(graph, "default"), DEFAULTS)
+        self.assertEqual(qos(graph, "custom")["reliability"], ("best_effort", "profile"))
+        self.assertEqual(qos(graph, "queue"), {**DEFAULTS, "depth": (2, "explicit")})
+        self.assertEqual(qos(graph, "filter")["reliability"], ("best_effort", "profile"))
+        self.assertEqual(qos(graph, "plain"), DEFAULTS)
+
+    def test_services_and_actions_have_no_qos_claim(self):
+        graph = extract_sources({"a.cpp": CPP % 'A() { create_client<S>("/s"); }'})
+        self.assertNotIn("qos", graph["endpoints"][0])
+
+
+class PythonQosTests(unittest.TestCase):
+    def test_depth_number_and_profile(self):
+        self.assertEqual(python_qos("7"), {**DEFAULTS, "depth": (7, "explicit")})
+        self.assertEqual(python_qos(
+            "QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=QoSReliabilityPolicy.BEST_EFFORT, "
+            "durability=DurabilityPolicy.TRANSIENT_LOCAL, deadline=Duration(seconds=1, nanoseconds=500000000), "
+            "liveliness=LivelinessPolicy.MANUAL_BY_TOPIC)"),
+            {**DEFAULTS, "depth": (1, "explicit"), "history": ("keep_last", "explicit"),
+             "reliability": ("best_effort", "explicit"), "durability": ("transient_local", "explicit"),
+             "deadline": (1.5, "explicit"), "liveliness": ("manual_by_topic", "explicit")})
+
+    def test_predefined_profiles(self):
+        for expression in ("qos_profile_sensor_data", "QoSPresetProfiles.SENSOR_DATA.value"):
+            found = python_qos(expression)
+            self.assertEqual((found["depth"], found["reliability"]), ((5, "profile"), ("best_effort", "profile")))
+
+    def test_variables_constants_and_attributes(self):
+        found = python_qos("qos", "qos = QoSProfile(depth=2); qos.reliability = QoSReliabilityPolicy.BEST_EFFORT")
+        self.assertEqual((found["depth"], found["reliability"]), ((2, "explicit"), ("best_effort", "explicit")))
+        self.assertEqual(python_qos("QOS", module="DEPTH = 4\nQOS = QoSProfile(depth=DEPTH)")["depth"], (4, "explicit"))
+        self.assertEqual(python_qos("self.qos", "self.qos = QoSProfile(depth=6)")["depth"], (6, "explicit"))
+
+    def test_branches_leave_only_agreed_settings_known(self):
+        found = python_qos("qos", """if given: qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.RELIABLE)
+    else: qos = qos_profile_sensor_data""")
+        self.assertEqual((found["depth"][0], found["reliability"], found["durability"][0]),
+                         (5, (None, "unknown"), "volatile"))
+
+    def test_what_source_does_not_establish_is_unknown(self):
+        for expression in ("given", "self.other", "make()", "QoSProfile(**options)", "missing"):
+            with self.subTest(expression):
+                self.assertEqual(python_qos(expression), UNKNOWN)
+        self.assertEqual(python_qos("QoSProfile(depth=given)"), {**DEFAULTS, "depth": (None, "unknown")})
+
+    def test_helper_arguments_and_defaults(self):
+        graph = extract_sources({"n.py": NODE + """
+from rclpy.qos import qos_profile_sensor_data
+class A(Node):
+  def f(self): self.add('/given', qos_profile_sensor_data); self.add('/default')
+  def add(self, topic, qos=3): self.create_subscription(M, topic, cb, qos)
+"""})
+        self.assertEqual(qos(graph, "/given")["reliability"], ("best_effort", "profile"))
+        self.assertEqual(qos(graph, "/default")["depth"], (3, "explicit"))
+
+
 if __name__ == "__main__":
     unittest.main()
