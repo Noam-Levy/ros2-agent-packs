@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import itertools
 import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +85,7 @@ class Workspace:
         self.trees = trees
         graph = trees[0].graph  # it also holds what was read from external packages
         self.files = {file["location"]: file for file in graph["launch_files"]}
+        self.folders = {posixpath.dirname(file["id"]): [Path(file["location"]).parent] for file in graph["launch_files"]}
         self.instances: dict[str, list[dict[str, object]]] = {}
         self.endpoints: dict[str, list[dict[str, object]]] = {}
         for item in graph["instances"]:
@@ -95,14 +97,16 @@ class Workspace:
     def tree(self, package: object) -> Tree | None:
         return next((tree for tree in self.trees if package in tree.implementations.packages), None)
 
-    def locate(self, name: str) -> Path | None:
+    def locate(self, name: object) -> Path | None:
         """Return the source file that a path names, when there is exactly one."""
+        if not isinstance(name, str):
+            return None
         if name.startswith(SHARE):
             package, _, rest = name[len(SHARE):].partition(")")
             tree = self.tree(package.strip())
             folders = tree.implementations.packages[package.strip()] if tree else []
         elif match := re.match(r"\$\(dirname (.*?)\)", name):
-            folders, rest = [Path(match.group(1))], name[match.end():]
+            folders, rest = self.folders.get(match.group(1), []), name[match.end():]
         else:
             return None
         files = {Path(os.path.normpath(f"{folder}/{rest}")) for folder in folders}
@@ -145,8 +149,6 @@ class LaunchView:
         while self.delayed:
             self.run(*self.delayed.pop(0))
 
-    # The state of the launch.
-
     def applies(self, conditions: tuple[Condition, ...]) -> bool | None:
         """Tell whether an earlier action, with these conditions, ran when the action that runs now does."""
         open_conditions = [item for item in conditions if item not in self.conditions and item.holds is not True]
@@ -179,7 +181,7 @@ class LaunchView:
         found = evaluate(tree, self.look_up) if tree else Known(None, "?")
         if DIRNAME not in found.symbol:
             return found
-        folder = f"$(dirname {Path(str(self.visit.file['location'])).parent})"
+        folder = f"$(dirname {posixpath.dirname(str(self.visit.file['id']))})"
         return Known(found.value.replace(DIRNAME, folder) if isinstance(found.value, str) else None,
                      found.symbol.replace(DIRNAME, folder), found.tail)
 
@@ -195,8 +197,6 @@ class LaunchView:
                 symbol, negated = symbol[4:], not negated
             self.visit.known[id(guard)] = Condition(guard.text, (symbol, negated), None if holds is None else holds is not guard.is_negated)
         return self.visit.known[id(guard)]
-
-    # Launch files, in the order in which ROS runs their actions.
 
     def read(self, visit: Visit) -> None:
         file = visit.file
@@ -258,7 +258,7 @@ class LaunchView:
 
     def include(self, item: dict[str, object]) -> None:
         path, visit = self.setting(item["path"]), self.visit
-        found = self.workspace.locate(path.value) if isinstance(path.value, str) else None
+        found = self.workspace.locate(path.value)
         file = self.workspace.files.get(str(found))
         given = []
         for argument in item["arguments"]:
@@ -269,13 +269,11 @@ class LaunchView:
         reason = "the file name is not resolved" if path.value is None else \
             "no launch file with this name was read" if file is None else \
             "this file includes itself" if file["location"] in visit.path or len(visit.path) > MAX_DEPTH else None
-        self.includes.append({"file": file["id"] if file else None, "path": re.sub(r"\$\(dirname .*?\)", DIRNAME, path.shown), "arguments": given,
+        self.includes.append({"file": file["id"] if file else None, "path": path.shown, "arguments": given,
                               "reason": reason, "starts": self.state(visit.loops + tuple(item["loops"])), "conditions": self.described(),
                               "evidence": item["evidence"]})
         if reason is None:
             self.read(Visit(file, self.conditions, visit.loops + tuple(item["loops"]), (*visit.path, str(file["location"]))))
-
-    # Nodes.
 
     def state(self, loops: tuple[str, ...], traced: bool = True) -> bool | None:
         """Tell whether the launch starts what runs now; None when the source does not decide it."""
@@ -291,8 +289,8 @@ class LaunchView:
     def parameter(self, item: dict[str, object]) -> tuple:
         if item["kind"] == "file":
             path = self.setting(item["path"])
-            found = self.workspace.locate(path.value) if isinstance(path.value, str) else None
-            return "file", found, re.sub(r"\$\(dirname .*?\)", DIRNAME, path.shown), item["rewritten"], item["evidence"]
+            found = self.workspace.locate(path.value)
+            return "file", found, path.shown, item["rewritten"], item["evidence"]
         value = self.setting(item["value"]) or Known(None, str(item["expression"]))
         return "value", item["name"], value, item["evidence"]
 
@@ -350,7 +348,7 @@ class LaunchView:
             if not is_ros or previous in OPTION_VALUES:
                 continue
             if previous == "--params-file":
-                found = self.workspace.locate(word.value) if isinstance(word.value, str) else None
+                found = self.workspace.locate(word.value)
                 unit.parameters.add_file(found, word.shown, lambda line, path=found: self.workspace.at(path, line), place, False, True)
             elif previous in {"-r", "--remap", "-p", "--param"}:
                 source, sign, target = word.symbol.partition(":=")

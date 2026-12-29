@@ -21,7 +21,7 @@ INSTANCES = {"Node": "node", "LifecycleNode": "node", "ComposableNodeContainer":
              "ComposableNode": "component", "ComposableLifecycleNode": "component"}
 NAMESPACES = {"PushRosNamespace", "PushROSNamespace"}
 SCOPED = {*NAMESPACES, "SetRemap", "SetParameter", "SetParametersFromFile", "SetUseSimTime"}
-CONFIGURATIONS = {"DeclareLaunchArgument", "SetLaunchConfiguration", "UnsetLaunchConfiguration"}
+CONFIGURATIONS = {"DeclareLaunchArgument": "argument", "SetLaunchConfiguration": "set", "UnsetLaunchConfiguration": "unset"}
 TIMERS = {"TimerAction", "RosTimer"}
 PROCESSES = {"ExecuteProcess", "ExecuteLocal"}
 # Launch calls that can start the actions in their arguments. Other launch calls only refer to an action.
@@ -421,7 +421,7 @@ class PythonLaunch:
                 self.file.effect(kind, step, self.scoped_entry(call, conditions))
             else:
                 value = python_argument(call, 1, "default_value" if name == "DeclareLaunchArgument" else "value")
-                self.file.effect({"D": "argument", "S": "set", "U": "unset"}[name[0]], step, {
+                self.file.effect(CONFIGURATIONS[name], step, {
                     "name": self.values.tree(python_argument(call, 0, "name")), "value": self.values.tree(value) if value else None,
                     "evidence": self.file.at(call.lineno)})
 
@@ -463,7 +463,7 @@ class PythonLaunch:
                        key=lambda item: (item.lineno, item.col_offset))
         for call in calls:
             name = self.action(call)
-            if name in SCOPED | CONFIGURATIONS | {"GroupAction"}:
+            if name in {*SCOPED, *CONFIGURATIONS, "GroupAction"}:
                 self.add_effects(call)
             if name == "DeclareLaunchArgument":
                 self.file.argument(self.keyword(call, "name", 0) or self.file.unknown(ast.unparse(call)),

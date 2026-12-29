@@ -63,7 +63,7 @@ def hide_texts(text: str) -> str:
 
 class CppNames:
     def __init__(self, files: list[CppFile], graph: ClassGraph, qos: CppQos, root: Path) -> None:
-        self.files, self.graph, self.qos, self.root = files, graph, qos, root
+        self.graph, self.qos, self.root = graph, qos, root
         self.constants = CppConstants(files)
         self.regions: dict[tuple, list[tuple[CppFile, int, int]]] = {}
         for file in files:

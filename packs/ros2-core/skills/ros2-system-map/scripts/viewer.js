@@ -407,7 +407,7 @@ function instanceLaunch(instance) {
 const launchedName = node => node.name ?? `${node.expression} (unresolved)`;
 const stateLabel = node => node.starts === true ? '' : ` <span class="warn">${node.starts === null ? 'conditional' : 'not started by default'}</span>`;
 const launchedLink = node => select('launched', node.id, launchedName(node)) + stateLabel(node);
-const given = item => !item ? 'nothing' : item.value === null ? unresolvedText(item) : code(item.value);
+const given = item => !item ? 'nothing' : item.value === '' ? '(empty)' : item.value === null ? unresolvedText(item) : code(item.value);
 const showView = (id, text) => `<button type="button" class="link" data-view="${escape(id)}">${escape(text)}</button>`;
 const conditionItem = item => `${code(item.text)} <small>${item.holds === null ? 'not decided in source'
   : `${item.holds ? 'true' : 'false'} with the default arguments`}</small>`;

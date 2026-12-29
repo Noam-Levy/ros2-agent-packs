@@ -318,6 +318,14 @@ class ViewTests(unittest.TestCase):
         self.assertEqual([json.loads(first)[key] for key in ("nodes", "endpoints", "connections")],
                          [without[key] for key in ("nodes", "endpoints", "connections")])
 
+    def test_view_does_not_hold_the_place_of_the_source_on_this_computer(self):
+        view = xml_view("""<arg name="file" default="$(dirname)/talk.yaml"/>
+          <include file="$(dirname)/b.launch.xml"><arg name="other" value="$(var file)"/></include>""",
+                        **{"p/launch/b.launch.xml": "<launch/>"})
+        self.assertEqual(view["arguments"][0]["default"]["value"], "$(dirname p/launch)/talk.yaml")
+        self.assertEqual(view["includes"][0]["file"], "p/launch/b.launch.xml")
+        self.assertEqual(view["includes"][0]["arguments"][0]["value"]["value"], "$(dirname p/launch)/talk.yaml")
+
 
 if __name__ == "__main__":
     unittest.main()
