@@ -3,18 +3,34 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import ast
     from cpp_source import CppFile
-    from python_source import PyFile
+    from python_source import PyCall, PyFile
 
 
 # Node method -> (kind, role)
 ROLES = {"create_publisher": ("topic", "publisher"), "create_subscription": ("topic", "subscriber"),
          "create_service": ("service", "server"), "create_client": ("service", "client")}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
+
+
+@dataclass(frozen=True)
+class Expression:
+    """An expression with the place that gives its names a meaning: an offset in C++, a call in Python."""
+    text: str | ast.expr
+    file: CppFile | PyFile
+    position: int | PyCall
+    bindings: dict[str, Expression | None] | None = None  # helper parameters, None when the call omits one
+
+    def bind(self, values: dict[str, Expression | None]) -> Expression:
+        """Return the expression as seen by a caller that passes `values` to the function around it."""
+        if self.bindings is None:
+            return replace(self, bindings=values)
+        return replace(self, bindings={name: item and item.bind(values) for name, item in self.bindings.items()})
 
 
 @dataclass
@@ -24,7 +40,7 @@ class Endpoint:
     position: int
     kind: str
     role: str
-    interface: str | None
+    interface: Expression | None
     expression: str
     node: str | None
     name: str | None

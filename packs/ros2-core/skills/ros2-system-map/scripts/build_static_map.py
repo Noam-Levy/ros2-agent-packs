@@ -10,9 +10,11 @@ import sys
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 from xml.etree import ElementTree
 
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph
@@ -52,7 +54,7 @@ def source_files(root: Path) -> list[Path]:
             continue
         seen.add(real)
         children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES)
+        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES | INTERFACE_SUFFIXES)
     return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
@@ -65,11 +67,15 @@ def extract(root: Path) -> dict[str, object]:
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
+    interfaces: dict[str, list[dict[str, object]]] = {}
     for path in source_files(root):
         source = path.read_text(errors="replace")
         package = package_for(path, root)
         packages.add(package)
-        if path.suffix == ".py":
+        if path.suffix in INTERFACE_SUFFIXES:
+            interfaces.setdefault(interface_name(path, package), []).append(
+                {"content": source, "evidence": evidence(path, root, 1)})
+        elif path.suffix == ".py":
             try:
                 file = PyFile(path, package, ast.parse(source))
                 python_scan(file, set())
@@ -113,13 +119,20 @@ def extract(root: Path) -> dict[str, object]:
             cpp_ids.add(f"{file.package}/{match.group(4)}")
     found.extend(cpp_endpoints(cpp, cpp_ids, graph))
 
+    aliases = cpp_aliases(cpp)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
     for item in found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
+        interface = item.interface
+        interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
+                                        else cpp_interface(interface, aliases))
+        if interface_type:
+            interfaces.setdefault(interface_type, [])
         endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
-                    "interface": item.interface, "evidence": evidence(item.file.path, root, line)}
+                    "interface": interface and (interface.text if isinstance(interface.text, str) else ast.unparse(interface.text)),
+                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
         if item.node:
             endpoint_id = f"{item.node}:{item.role}:{item.name or item.expression}:{line}"
             used_ids[endpoint_id] += 1
@@ -145,7 +158,19 @@ def extract(root: Path) -> dict[str, object]:
     return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
+            "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
+                           for name, definitions in sorted(interfaces.items())],
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
+
+
+def relocate(item: object, move: Callable[[str], str]) -> None:
+    """Change the path of each evidence record in the graph, at any depth."""
+    children = item.items() if isinstance(item, dict) else enumerate(item) if isinstance(item, list) else ()
+    for key, child in children:
+        if key == "evidence":
+            item[key] = {**child, "path": move(child["path"])}
+        else:
+            relocate(child, move)
 
 
 def main() -> None:
@@ -159,9 +184,7 @@ def main() -> None:
     graph = extract(root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     output_parent = args.output.parent.resolve()
-    for item in [*graph["nodes"], *graph["endpoints"], *graph["unattributed"]]:
-        source_file = root / str(item["evidence"]["path"])
-        item["evidence"]["path"] = Path(os.path.relpath(source_file, output_parent)).as_posix()
+    relocate(graph, lambda path: Path(os.path.relpath(root / path, output_parent)).as_posix())
     args.output.write_text(render(graph), encoding="utf-8")
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
 

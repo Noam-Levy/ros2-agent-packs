@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ros_source import ClassGraph, Endpoint, ROLES, SELF
+from ros_source import ClassGraph, Endpoint, Expression, ROLES, SELF
 
 
 CPP_CLASS = re.compile(
@@ -198,6 +198,19 @@ class CppFile:
         found = min((item for item in regions if item[1] <= position < item[2]), key=lambda item: item[0], default=None)
         return found[3] if found else None
 
+    def scope(self, position: int) -> tuple[tuple[int, int] | None, str | None]:
+        """Return the braces around `position`, and the class when they are a class body. Namespaces do not count."""
+        bodies = [(start + len(header), end) for header, start, end, _ in self.blocks if start + len(header) < position < end]
+        if not bodies:
+            return None, None
+        body = max(bodies)
+        return body, next((name for _, start, end, name in self.classes
+                           if end == body[1] and CPP_CLASS.search(self.code[start:body[0]].rstrip())), None)
+
+    def is_template_parameter(self, name: str, position: int) -> bool:
+        return any(start <= position < end and re.search(rf"\btemplate\b.*\b(?:typename|class)\s+{name}\b", header, re.DOTALL)
+                   for header, start, end, _ in self.blocks)
+
     def node_variable(self, name: str, position: int) -> str | None:
         found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]]
         smallest = {item[4] for item in found if item[0] == min(found)[0]}
@@ -270,8 +283,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         name = file.at(file.classes, position) if reference in SELF else file.node_variable(reference, position)
         return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
 
-    def add(file: CppFile, position: int, kind: str, role: str, interface: str | None, expression: str,
-            node: str | None) -> None:
+    def add(file: CppFile, position: int, kind: str, role: str, interface: str | Expression | None,
+            expression: str, node: str | None) -> None:
+        if isinstance(interface, str):
+            interface = Expression(interface, file, position)
         found.append(Endpoint(file, position, kind, role, interface, expression, node, literal_name(file, expression)))
 
     for file in files:
@@ -333,7 +348,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         if not function or function.name == cls or endpoint.expression not in function.parameters:
             continue
         index = function.parameters.index(endpoint.expression)
-        key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role, endpoint.interface)
+        key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role,
+               endpoint.interface and endpoint.interface.text)
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -350,8 +366,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 if not cls and (other.package != file.package or cpp_reference(qualifier)):
                     continue
                 interface = endpoint.interface
-                if interface in function.template:
-                    at = function.template.index(interface)
+                if interface and interface.text in function.template:
+                    at = function.template.index(interface.text)
                     interface = template[at] if at < len(template) else None
                 # A wrapper with the same name as the ROS method replaces the direct reading of this call.
                 for direct in found:

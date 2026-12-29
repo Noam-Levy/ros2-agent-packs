@@ -90,5 +90,107 @@ class B(Node):
         self.assertRegex(page, r'aria-label="Service /x: \S+/A to \S+/B')
 
 
+def package(name):
+    return f"<package><name>{name}</name></package>"
+
+
+def interface_types(graph):
+    return {e["name"]: e["interface_type"] for e in graph["endpoints"]}
+
+
+class InterfaceTests(unittest.TestCase):
+    def test_definitions_inside_the_source_boundary_have_content_and_evidence(self):
+        graph = extract_sources({
+            "robot_msgs/package.xml": package("robot_msgs"),
+            "robot_msgs/msg/Status.msg": "# battery\nfloat32 volts\n",
+            "robot_msgs/srv/Reset.srv": "---\nbool ok\n",
+            "robot_msgs/action/Dock.action": "---\n---\nfloat32 distance\n",
+            "app/package.xml": package("app"),
+            "app/a.cpp": CPP % """A() {
+    create_publisher<robot_msgs::msg::Status>("/status", 10);
+    create_publisher<std_msgs::msg::String>("/text", 10);
+  }""",
+        })
+        interfaces = {item["name"]: item for item in graph["interfaces"]}
+        self.assertEqual(sorted(interfaces), ["robot_msgs/action/Dock", "robot_msgs/msg/Status", "robot_msgs/srv/Reset",
+                                              "std_msgs/msg/String"])
+        status = interfaces["robot_msgs/msg/Status"]
+        self.assertFalse(status["external"])
+        self.assertEqual(status["definitions"], [{"content": "# battery\nfloat32 volts\n",
+                                                  "evidence": {"path": "robot_msgs/msg/Status.msg", "line": 1}}])
+        self.assertEqual(interfaces["std_msgs/msg/String"],
+                         {"name": "std_msgs/msg/String", "external": True, "definitions": []})
+        self.assertIn("robot_msgs", graph["packages"])
+
+    def test_cpp_interface_names_are_normalised_through_aliases(self):
+        graph = extract_sources({
+            "p/package.xml": package("p"),
+            "p/a.hpp": """using std_msgs::msg::Int32;
+class A : public rclcpp::Node { using Member = nav_msgs::msg::Path; };
+class B : public rclcpp::Node { using Member = nav_msgs::msg::Odometry; };""",
+            "p/a.cpp": """typedef std_msgs::msg::Bool Flag;
+using Text = ::std_msgs::msg::String;
+using Again = Text;
+A::A() {
+  using Local = std_msgs::msg::Empty;
+  create_publisher<Flag>("flag", 1); create_publisher<Again>("text", 1); create_publisher<Int32>("int", 1);
+  create_publisher<Member>("path", 1); create_publisher<Local>("local", 1); create_publisher<Missing>("missing", 1);
+}
+B::B() { create_publisher<Member>("odometry", 1); create_publisher<Local>("not_here", 1); }
+""",
+        })
+        self.assertEqual(interface_types(graph), {
+            "flag": "std_msgs/msg/Bool", "text": "std_msgs/msg/String", "int": "std_msgs/msg/Int32",
+            "path": "nav_msgs/msg/Path", "local": "std_msgs/msg/Empty", "missing": None,
+            "odometry": "nav_msgs/msg/Odometry", "not_here": None})
+        self.assertIn("Missing", {e["interface"] for e in graph["endpoints"]})
+
+    def test_ambiguous_cpp_aliases_and_template_parameters_stay_unknown(self):
+        graph = extract_sources({"a.cpp": """
+#ifdef X
+using T = std_msgs::msg::Bool;
+#else
+using T = std_msgs::msg::String;
+#endif
+using P = std_msgs::msg::String;
+template <typename P> class A : public rclcpp::Node {
+  A() { create_publisher<T>("either", 1); create_publisher<P>("parameter", 1); }
+};"""})
+        self.assertEqual(interface_types(graph), {"either": None, "parameter": None})
+
+    def test_python_interface_names_are_normalised_through_imports(self):
+        graph = extract_sources({"n.py": NODE + """
+import std_msgs.msg
+from std_msgs.msg import String as Text
+from nav_msgs import msg
+class A(Node):
+  def f(self):
+    self.create_publisher(Text, 'text', 1)
+    self.create_publisher(std_msgs.msg.Bool, 'bool', 1)
+    self.create_publisher(msg.Path, 'path', 1)
+    self.create_publisher(String, 'missing', 1)
+  def g(self, Text): self.create_publisher(Text, 'parameter', 1)
+"""})
+        self.assertEqual(interface_types(graph), {
+            "text": "std_msgs/msg/String", "bool": "std_msgs/msg/Bool", "path": "nav_msgs/msg/Path",
+            "missing": None, "parameter": None})
+
+    def test_interface_given_to_a_helper_is_read_where_it_is_written(self):
+        graph = extract_sources({
+            "p/package.xml": package("p"),
+            "p/base.hpp": """class Base : public rclcpp::Node {
+  template <typename T> void add(const std::string & topic) { create_publisher<T>(topic, 1); }
+  using Fixed = std_msgs::msg::Empty;
+  void fixed(const std::string & topic) { create_publisher<Fixed>(topic, 1); }
+};""",
+            "p/app.cpp": """using T = std_msgs::msg::Bool;
+class App : public Base { App() { add<T>("bool"); fixed("fixed"); } };""",
+            "p/base.py": NODE + "class PyBase(Node):\n  def add(self, kind, topic): self.create_publisher(kind, topic, 1)\n",
+            "p/app.py": "from std_msgs.msg import Int8\nclass PyApp(PyBase):\n  def f(self): self.add(Int8, 'int')\n",
+        })
+        self.assertEqual(interface_types(graph), {
+            "bool": "std_msgs/msg/Bool", "fixed": "std_msgs/msg/Empty", "int": "std_msgs/msg/Int8"})
+
+
 if __name__ == "__main__":
     unittest.main()
