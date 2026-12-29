@@ -710,7 +710,7 @@ class ContractBrowserTests(unittest.TestCase):
         self.assertIn("1 not established from source", result["overview"])
         for part in ("Incompatible QoS. reliability: offered best_effort, requested reliable", "float32 volts",
                      "robot_msgs/msg/Battery.msg:1", "Publisher QoS", "from a named Humble profile: rclcpp::SensorDataQoS",
-                     "Subscriber QoS", "written in source: ReliabilityPolicy.RELIABLE", "ROS default"):
+                     "Subscriber QoS", "written in source: ReliabilityPolicy.RELIABLE", "ROS 2 Humble default"):
             self.assertIn(part, result["details"])
         self.assertEqual(result["tables"], 2)
 
