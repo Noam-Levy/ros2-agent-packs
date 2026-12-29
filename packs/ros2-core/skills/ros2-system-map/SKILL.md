@@ -147,7 +147,7 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 
 ## Launch views
 
-`launch_views` has one entry for each top-level launch file: a launch file of the source root that no other launch file includes. It follows the rules of ROS 2 Humble and holds the nodes that this file and its includes start, with final names and with connections between nodes of this view only.
+`launch_views` has one entry for each launch file of the source root that has nodes, directly or through its includes. The view shows the file as if it is run by itself, so an included file does not get the arguments of the file around it. `is_included` tells whether another launch file includes it. The view follows the rules of ROS 2 Humble and holds the nodes that this file and its includes start, with final names and with connections between nodes of this view only.
 
 - The view uses the default of each launch argument. `arguments` lists them; one without a default stays unresolved. `includes` lists each included file with the arguments that it receives, or the `reason` why it is not followed.
 - `name` is the final name. It is `null` when source does not decide it; then `expression` and `reason` say what is missing. `origin` says whether the launch file or the code gives the node name.
@@ -161,7 +161,7 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 ## Read and report the result
 
 - Open the generated HTML directly in a browser; it embeds graph data and all styling and interaction code.
-- The View control in the header switches between the source view and each launch view. The page opens in the launch view when there is exactly one, and in the source view otherwise. Search, details, and focus use the chosen view.
+- The View control in the header switches between the source view and each launch view. The launch files that no other launch file includes come first, then the included ones. The page opens in a launch view when exactly one of them is not included by another launch file, and in the source view otherwise. Search, details, and focus use the chosen view.
 - The canvas draws each shared topic, service or action once, between its endpoints, so many publishers and subscribers do not hide each other. Nodes without connections are below, grouped by package.
 - Select a node to see its description, package, implementation evidence, endpoints, node instances from launch files, and code. Select a topic to see all its endpoints and connections. Select a line, or a connection in the panel, to see its two endpoints, findings, interface definition, QoS settings, and source evidence. Service and action lines go from client to server.
 - The overview lists each connection that has an error or a warning, and its topic shows the number on the canvas.
