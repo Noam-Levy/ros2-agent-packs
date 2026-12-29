@@ -223,7 +223,7 @@ class Implementations:
         return sorted(nodes), chain + [nodes[node] for node in sorted(nodes)], None
 
     def link(self, instance: dict[str, object]) -> None:
-        """Add the implementations of a launch instance, or the reason why none is known."""
+        """Add the implementations of a node instance, or the reason why none is known."""
         package = (instance["package"] or {}).get("value")
         target = (instance["plugin"] or instance["executable"] or {}).get("value")
         if not isinstance(package, str) or not isinstance(target, str):

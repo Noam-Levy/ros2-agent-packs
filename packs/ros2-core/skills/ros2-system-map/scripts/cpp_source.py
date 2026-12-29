@@ -64,7 +64,8 @@ def cpp_blocks(code: str) -> list[tuple[str, int, int, bool]]:
             if not is_namespace:
                 blocks.append((header, header_start, i + 1, all(parent[2] for parent in stack)))
             # A brace initializer or lambda belongs to a constructor header that is still open.
-            start = header_start if code[i + 1:].lstrip()[:1] in {",", "{", ")"} else i + 1
+            follows = re.compile(r"\s*([,{)])").match(code, i + 1)
+            start = header_start if follows and "(" in header else i + 1
         else:
             start = i + 1
     return blocks
@@ -124,6 +125,7 @@ class CppFunction:
     name: str
     parameters: list[str]
     template: list[str]
+    changed: set[str] = field(default_factory=set)  # parameters that the body assigns
 
 
 @dataclass
@@ -148,6 +150,9 @@ class CppFile:
             if outer and (match := CPP_MEMBER.search(header)):
                 self.classes.append((size, start, end, match.group(1)))
             if function := self.function(start, start + len(header)):
+                function.changed = {name for name in function.parameters if name and re.search(
+                    rf"\b{name}\s*(?:\+?=(?!=)|\.\s*(?:append|insert|replace|erase|assign)\b)",
+                    self.code[start + len(header):end])}
                 self.functions.append((size, start, end, function))
         for match in CPP_NODE_VARIABLE.finditer(self.source):
             typed, assigned, constructed, name = match.groups()
@@ -235,6 +240,13 @@ def cpp_constants(files: list[CppFile]) -> dict[str, set[str]]:
     return values
 
 
+def redeclared(name: str, source: str) -> bool:
+    """Return whether the name is also declared, assigned or initialized as something other than a constant."""
+    pattern = (rf"(\w+|[>&*])[\s&*]*(?<!\w){name}\s*(?:[,;)={{(\[]|:(?!:))|\b{name}\s*=(?!=)|[:,]\s*{name}\s*[({{]"
+               rf"|\[[^\[\];]*\b{name}\b[^\[\];]*\]\s*:(?!:)")
+    return any(match.group(1) != "return" for match in re.finditer(pattern, CPP_CONSTANT.sub("", source)))
+
+
 def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
     headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
     all_constants = cpp_constants(headers)
@@ -247,16 +259,13 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         if not re.fullmatch(r"(?:\w+::)*[A-Za-z_]\w*", expression):
             return None
         name = expression.split("::")[-1]
-        # Another declaration or assignment of the name in this file makes its value uncertain.
-        rest = CPP_CONSTANT.sub("", file.source)
-        for match in re.finditer(rf"(\w+|[>&*])[\s&*]*(?<!\w){name}\s*(?:[,;)={{(\[]|:(?!:))|\b{name}\s*=(?!=)"
-                                 rf"|\[[^\[\];]*\b{name}\b[^\[\];]*\]\s*:(?!:)", rest):
-            if match.group(1) != "return":
-                return None
-        for values in (cpp_constants([file]), cpp_constants([h for h in headers if h.package == file.package]),
-                       all_constants):
+        package_headers = [h for h in headers if h.package == file.package]
+        own = cpp_constants([file])
+        for values in (own, cpp_constants(package_headers), all_constants):
             if name in values:
-                return next(iter(values[name])) if len(values[name]) == 1 else None
+                sources = [file] if values is own else [file, *package_headers]
+                certain = len(values[name]) == 1 and not any(redeclared(name, item.source) for item in sources)
+                return next(iter(values[name])) if certain else None
         return None
 
     def owner(file: CppFile, position: int, reference: str) -> str | None:
@@ -267,7 +276,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         found.append(Endpoint(file, position, role, interface, expression, node, topic_value(file, expression)))
 
     for file in files:
-        visible = [file, *(h for h in headers if h.package == file.package and h is not file)]
+        included = {name.split("/")[-1] for name in re.findall(r'#\s*include\s*["<]([^">]+)[">]', file.source)}
+        # Nearest declaration first: this file, then the headers it includes, then the rest of its package.
+        visible = sorted((h for h in {id(f): f for f in [file, *headers]}.values() if h.package == file.package),
+                         key=lambda h: (h is not file, h.path.name not in included))
         for name, qualifier, template, args, position in file.calls("|".join(IMAGE_FUNCTIONS)):
             if qualifier == "image_transport::" and len(args) > 1:
                 add(file, position, IMAGE_FUNCTIONS[name], IMAGE, args[1], owner(file, position, cpp_reference(args[0])))
@@ -276,7 +288,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             elif name in ROLES and template and args:
                 add(file, position, ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
 
-        filters: dict[str, str] = {}
+        filters: dict[str, str | None] = {}
+        distance: dict[str, int] = {}
         transports: dict[str, str | None] = {}
         for other in visible:
             for match in re.finditer(r"\b(?:message_filters::Subscriber|image_transport::SubscriberFilter)\b\s*", other.code):
@@ -284,7 +297,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 if other.code[i:i + 1] == "<" and (parsed := arguments(other.code, other.source, i)) and parsed[0]:
                     interface, i = parsed[0][0], parsed[1] + 1
                 if declared := re.compile(CPP_DECLARED).match(other.code, i):
-                    filters.update({name.strip(): interface for name in declared.group(1).split(",")})
+                    rank = 0 if other is file else 1 if other.path.name in included else 2
+                    for name in map(str.strip, declared.group(1).split(",")):
+                        if distance.setdefault(name, rank) == rank:
+                            filters[name] = interface if filters.get(name, interface) == interface else None
                 before = other.code[max(0, match.start() - 40):match.start()]
                 made = re.compile(r"\s*>?\s*(?=[({])").match(other.code, i)
                 if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$|\bnew\s+$", before):
@@ -294,6 +310,16 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                             owner(file, match.start(), cpp_reference(args[0][0])))
             for match in re.finditer(r"\bimage_transport::ImageTransport\b" + CPP_DECLARED, other.code):
                 transports.update({name.strip(): None for name in match.group(1).split(",")})
+            for match in re.finditer(r"\b(\w+)\s*=\s*(?:std::make_(?:shared|unique)\s*<\s*|new\s+)image_transport::ImageTransport\b",
+                                     other.code):
+                transports.setdefault(match.group(1), None)
+        for match in re.finditer(r"\bimage_transport::ImageTransport\s*(?=\()", file.code):
+            made = arguments(file.code, file.source, match.end())
+            call = made and re.compile(rf"\s*\.\s*({'|'.join(IMAGE_METHODS)})\s*(?=\()").match(file.code, made[1] + 1)
+            args = arguments(file.code, file.source, call.end()) if call else None
+            if args and args[0] and made[0]:
+                add(file, match.start(), IMAGE_METHODS[call.group(1)], IMAGE, args[0][0],
+                    owner(file, match.start(), cpp_reference(made[0][0])))
         if filters:
             for match in re.finditer(rf"\b({'|'.join(filters)})\s*(?:(?:\.|->)\s*subscribe\s*)?(?=[({{])", file.code):
                 args = arguments(file.code, file.source, match.end())
@@ -314,11 +340,15 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
 
     # The list grows while helpers of helpers are followed.
     seen: set[tuple] = set()
+    direct_calls = list(found)
+    free_functions = {(file.package, item[3].name) for file in files for item in file.functions
+                      if not file.at(file.classes, item[1] + 1)}
     for endpoint in found:
         file = endpoint.file
         function = file.at(file.functions, endpoint.position)
         cls = file.at(file.classes, endpoint.position)
-        if not function or function.name == cls or endpoint.expression not in function.parameters:
+        if not function or function.name == cls or endpoint.expression not in function.parameters \
+                or endpoint.expression in function.changed:
             continue
         index = function.parameters.index(endpoint.expression)
         key = (file.package, cls, function.name, index, endpoint.role, endpoint.interface)
@@ -326,28 +356,33 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             endpoint.is_helper = True
             continue
         seen.add(key)
+        followed = missed = False
         for other in files:
             for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
                 caller = other.at(other.classes, position)
                 if cls and not (cpp_reference(qualifier) in SELF
                                 and graph.descends((other.package, caller), (file.package, cls))):
+                    missed = missed or qualifier.endswith((".", "->", "?"))
                     continue
                 inside = other.at(other.functions, position)
                 if inside and inside.name == function.name and caller == cls:
                     continue
-                if not cls and (other.package != file.package or cpp_reference(qualifier)):
+                if not cls and (cpp_reference(qualifier) or other.package != file.package
+                                and (other.package, function.name) in free_functions):
                     continue
                 interface = endpoint.interface
                 if interface in function.template:
                     at = function.template.index(interface)
                     interface = template[at] if at < len(template) else None
                 # A wrapper with the same name as the ROS method replaces the direct reading of this call.
-                for direct in found:
+                for direct in direct_calls:
                     if direct.file is other and direct.position == position and direct.role == endpoint.role:
                         direct.is_helper = True
                 references = [""] if cls else [*map(cpp_reference, args), ""]
                 node = next(filter(None, (owner(other, position, item) for item in references)), None)
                 add(other, position, endpoint.role, interface,
                     args[index] if index < len(args) else "<default argument>", node)
-                endpoint.is_helper = True
+                followed = True
+        # A call on another object can pass a topic that is not known here, so the helper stays visible.
+        endpoint.is_helper = followed and not missed
     return [endpoint for endpoint in found if not endpoint.is_helper]

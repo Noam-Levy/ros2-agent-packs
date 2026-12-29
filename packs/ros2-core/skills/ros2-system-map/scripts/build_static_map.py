@@ -256,7 +256,7 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8")
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} topic connections)")
-    print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} launch instances "
+    print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")
 

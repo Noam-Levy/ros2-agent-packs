@@ -51,7 +51,7 @@ The page labels each description as model inferred, and marks each symbol that h
 
 ## Launch configuration
 
-- A node implementation (`nodes`) and a launch instance (`instances`) are separate entities. An instance links to an implementation only through evidence: package and executable or plugin, then `CMakeLists.txt`, the component registration or `setup.py`, then the class that the program constructs. Without this evidence, `implementation_note` gives the reason.
+- A node implementation (`nodes`) and a node instance (`instances`) are separate entities. An instance links to an implementation only through evidence: package and executable or plugin, then `CMakeLists.txt`, the component registration or `setup.py`, then the class that the program constructs. Without this evidence, `implementation_note` gives the reason.
 - A launch file is recognized by its content. Python launch files are read from their syntax tree and never run. XML files are read in full. YAML files are read only in simple block style; every other YAML entry is listed as unresolved.
 - A setting has `value`, `default`, and `expression`. `value` is `null` when source does not prove it. `default` is the value that applies if nobody overrides the launch arguments; report it as a default, not as a fact.
 - Remappings, parameters, parameter files, conditions, loops, and the namespaces that a group pushes are recorded on each instance. The page also shows which launch files include the file of an instance, with the arguments. These are not applied to topic names or connections.
@@ -62,11 +62,14 @@ The page labels each description as model inferred, and marks each symbol that h
 ## Read and report the result
 
 - Open the generated HTML directly in a browser; it embeds graph data and all styling and interaction code.
-- Select a node to see its package, implementation evidence, recognized topic endpoints, launch instances, and code. The Workspace section below the graph lists all launch files and all symbols. Select a directional edge to see the topic, publisher, subscriber, interface types, and source evidence.
+- The canvas draws each shared topic, service or action once, between its endpoints, so many publishers and subscribers do not hide each other. Nodes without connections are below, grouped by package.
+- Select a node to see its description, package, implementation evidence, endpoints, node instances from launch files, and code. Select a topic to see all its endpoints and connections. Select a line, or a connection in the panel, to see its two endpoints, interface types, and source evidence.
+- The Launch files and Code buttons above the details panel list all launch files and all functions and classes.
+- Search finds nodes, packages, topics, services, actions, launch files, node instances, functions and classes by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.
-- Report unresolved topics and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved topics on each node, and lists unattributed endpoints in the details panel.
+- Report unresolved topics and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved topics on each node, and a button above the details panel lists the endpoints without a known node.
 - Report unsupported or unresolved constructs as unknown. Do not infer topic names, endpoints, or node identity to fill gaps.
 - The generated graph is also available as JSON in the page's `graph-data` script element.
 
