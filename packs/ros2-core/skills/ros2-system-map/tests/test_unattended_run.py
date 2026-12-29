@@ -89,7 +89,7 @@ class UnattendedRunTests(unittest.TestCase):
                 result = run(root, self.page)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(embedded(self.page)["revision"]["repositories"], [{"folder": ".", "commit": None, "uncommitted": None}])
-                self.assertIn(f"warning: git gives no commit for {root}", result.stderr)
+                self.assertIn(f"warning: git gives no commit for {root.resolve()}", result.stderr)
 
 
 if __name__ == "__main__":
