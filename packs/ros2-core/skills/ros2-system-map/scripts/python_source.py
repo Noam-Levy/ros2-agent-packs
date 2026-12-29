@@ -186,7 +186,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                     owner(use, dotted(node) if node else "?"))
 
     seen: set[tuple] = set()
-    read_directly = list(found)
+    direct_calls = list(found)
     for endpoint, use, topic in found:
         function = use.function
         if not function or function.name == "__init__" or not isinstance(topic, ast.Name):
@@ -195,7 +195,9 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
         keywords = [arg.arg for arg in function.args.kwonlyargs]
         if use.cls and parameters[:1] in (["self"], ["cls"]):
             parameters = parameters[1:]
-        if topic.id not in parameters + keywords:
+        changed = any(isinstance(item, ast.Name) and item.id == topic.id and isinstance(item.ctx, ast.Store)
+                      for item in ast.walk(function))
+        if topic.id not in parameters + keywords or changed:
             continue
         key = (use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
                endpoint.interface and ast.unparse(endpoint.interface.text), written_by(endpoint.qos))
@@ -203,6 +205,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
             endpoint.is_helper = True
             continue
         seen.add(key)
+        followed = missed = False
 
         def passed(call: ast.Call, name: str) -> ast.expr | None:
             return python_argument(call, parameters.index(name) if name in parameters else len(call.args), name)
@@ -225,12 +228,15 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                 if not (isinstance(target, ast.Attribute) and target.attr == function.name
                         and dotted(target.value) in SELF
                         and graph.descends((other.file.package, other.cls), (use.file.package, use.cls))):
+                    missed = missed or (isinstance(target, ast.Attribute) and target.attr == function.name
+                                        and dotted(target.value) not in SELF)
                     continue
                 references = ["self"]
             else:
                 imported = isinstance(target, ast.Name) or dotted(target).split(".")[0] in other.file.imports
-                if not (imported and other.file.full_name(target).split(".")[-1] == function.name
-                        and other.file.package == use.file.package):
+                module, _, name = other.file.full_name(target).rpartition(".")
+                if not (imported and name == function.name
+                        and (other.file.package == use.file.package or module.split(".")[-1] == use.file.path.stem)):
                     continue
                 references = [dotted(arg) for arg in [*other.call.args, *(k.value for k in other.call.keywords)]]
             given = endpoint.interface
@@ -238,10 +244,12 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                 given = written(other, passed(other.call, given.text.id))
             node = next(filter(None, (owner(other, item) for item in references)), None)
             # A wrapper with the same name as the ROS method replaces the direct reading of this call.
-            for direct, direct_use, _ in read_directly:
+            for direct, direct_use, _ in direct_calls:
                 if direct_use is other and (direct.kind, direct.role) == (endpoint.kind, endpoint.role):
                     direct.is_helper = True
             add(other, endpoint.kind, endpoint.role, given, passed(other.call, topic.id), node,
                 endpoint.qos and endpoint.qos.bind({name: value(other, name) for name in parameters + keywords}))
-            endpoint.is_helper = True
+            followed = True
+        # A call on another object can pass a topic that is not known here, so the helper stays visible.
+        endpoint.is_helper = followed and not missed
     return [endpoint for endpoint, *_ in found if not endpoint.is_helper]
