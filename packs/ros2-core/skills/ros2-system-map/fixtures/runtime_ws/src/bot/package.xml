@@ -1,0 +1,1 @@
+<package format="3"><name>bot</name><version>0.0.1</version><description>x</description><maintainer email="a@b.c">a</maintainer><license>MIT</license><exec_depend>rclpy</exec_depend><export><build_type>ament_python</build_type></export></package>

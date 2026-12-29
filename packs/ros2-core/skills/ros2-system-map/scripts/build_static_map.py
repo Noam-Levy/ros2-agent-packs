@@ -31,6 +31,7 @@ from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_en
 from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, map_evidence, read_source
+from runtime_snapshot import compare_runtime, read_snapshot
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, reusable, undescribed
 
@@ -310,6 +311,8 @@ def main() -> None:
                         help="write the external packages that the source uses, with version candidates, to this file")
     parser.add_argument("--external-sources", type=Path, metavar="DIR",
                         help="fetched files of external packages, one folder for each package, with their sources.json")
+    parser.add_argument("--runtime-snapshot", type=Path, metavar="JSON",
+                        help="file from capture_runtime.py; the observed nodes are compared with the launch views")
     args = parser.parse_args()
     root = args.source.resolve()
     if not root.is_dir():
@@ -317,12 +320,15 @@ def main() -> None:
     try:
         descriptions = read_descriptions(args.descriptions)
         earlier = read_earlier(args.earlier) if args.earlier else []
+        observed = read_snapshot(args.runtime_snapshot) if args.runtime_snapshot else None
     except ValueError as error:
         parser.error(str(error))
     try:
         graph = extract(root, args.external_sources)
     except ExternalSourceError as error:
         parser.error(str(error))
+    if observed:
+        graph["runtime"] = compare_runtime(graph, observed)
     symbols, instances = graph["symbols"], graph["instances"]
     reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
     for symbol_id in describe(symbols, {**reused, **descriptions}):
@@ -342,6 +348,8 @@ def main() -> None:
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
     print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
+    if observed:
+        print(f"{sum(not node['infrastructure'] for node in observed['nodes'])} observed nodes read from {args.runtime_snapshot}")
     if args.earlier:
         print(f"{len(reused)} descriptions reused from {args.earlier}")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")
