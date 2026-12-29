@@ -502,7 +502,8 @@ class UncertainSourceTests(unittest.TestCase):
             self.assertEqual(found[setting], (None, "unknown"), setting)
 
     def test_cpp_variables_that_a_call_or_an_alias_can_change(self):
-        for before in ("configure(qos);", "tune(qos);", "auto & q = qos; q.best_effort();", "stream >> qos;",
+        for before in ("configure(qos);", "tune(qos);", "auto & q = qos; q.best_effort();", "auto & q{qos}; q.best_effort();",
+                       "rclcpp::QoS * q = &qos; q->best_effort();", "a && change() && (qos.best_effort(), true);", "stream >> qos;",
                        'config_->get("reliability", qos);', 'get_parameter(std::string(get_name()) + ".qos", qos);',
                        "for (auto & qos : list) { use(qos); }", "for (auto & [t, qos] : list) { use(t); }"):
             with self.subTest(before):
@@ -582,7 +583,8 @@ class B(Node):
     def test_python_objects_that_a_call_or_an_alias_can_change(self):
         change = "reliability = QoSReliabilityPolicy.BEST_EFFORT"
         for before in ("self.tune(qos)", f"other = qos; other.{change}", "setattr(qos, 'reliability', given)",
-                       "\n    for qos in given: pass", "\n    with given as qos: pass", "\n    if (qos := given): pass"):
+                       "\n    for qos in given: pass", "\n    with given as qos: pass", "\n    if (qos := given): pass",
+                       f"(other := qos).{change}", f"items = [qos]; items[0].{change}", f"\n    def g(): qos.{change}\n    g()"):
             with self.subTest(before):
                 self.assert_unknown(python_qos("qos", f"qos = QoSProfile(depth=1); {before}"), "reliability")
         for after in ("self.tune(self.qos)", f"other = self.qos; other.{change}"):

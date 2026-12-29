@@ -19,6 +19,12 @@ def stores(item: ast.AST, name: str) -> bool:
     return any(isinstance(child, ast.Name) and child.id == name and isinstance(child.ctx, ast.Store) for child in ast.walk(item))
 
 
+def writes(place: ast.AST, target: str) -> bool:
+    """Tell whether code in `place` sets an attribute of `target`."""
+    return any(isinstance(item, ast.Attribute) and isinstance(item.ctx, ast.Store) and ast.unparse(item.value) == target
+               for item in ast.walk(place))
+
+
 def assigned(statement: ast.stmt) -> list[ast.expr]:
     if isinstance(statement, ast.Assign):
         return statement.targets
@@ -35,13 +41,12 @@ def can_change(scope: ast.AST, name: str, tree: ast.Module) -> bool:
     def same(item: ast.AST) -> bool:
         return isinstance(item, (ast.Name, ast.Attribute)) and ast.unparse(item) == name
 
-    def writes(place: ast.AST, target: str) -> bool:
-        return any(isinstance(item, ast.Attribute) and isinstance(item.ctx, ast.Store) and ast.unparse(item.value) == target
-                   for item in ast.walk(place))
-
     for item in ast.walk(scope):
         if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value and same(item.value) \
                 and any(writes(tree, ast.unparse(target)) for target in assigned(item)):
+            return True
+        if isinstance(item, ast.NamedExpr) and same(item.value) or isinstance(item, (ast.List, ast.Tuple, ast.Set)) \
+                and any(map(same, item.elts)) or isinstance(item, ast.Dict) and any(map(same, item.values)):
             return True
         if not isinstance(item, ast.Call):
             continue
@@ -208,6 +213,8 @@ def follow(body: list[ast.stmt], stop: ast.AST | None, state: State | None, expr
         if contains(statement, stop):
             return state, True
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if writes(statement, name):
+                state = nothing
             continue
         for target in assigned(statement):
             if isinstance(target, ast.Name) and target.id == name:

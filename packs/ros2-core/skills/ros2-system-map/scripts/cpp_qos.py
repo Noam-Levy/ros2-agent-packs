@@ -288,9 +288,9 @@ class CppQos:
     def can_change(self, file: CppFile, start: int, end: int) -> bool:
         """Tell whether the use of a variable at code[start:end] lets other code change it."""
         before, after = file.code[max(0, start - 600):start].rstrip(), file.code[end:end + 200]
-        if re.match(r"\s*(?:\+\+|--|[-+*/%|&^]=)", after) or re.search(r"(?:\+\+|--|>>|[(,]\s*&)$", before) \
-                or re.search(r"(?<!const )(?:auto|\b\w*QoS|\bint|\bsize_t)\s*&\s*\w+\s*=$", before) and not re.search(
-                    r"\bconst\s+[\w:]+\s*&\s*\w+\s*=$", before):
+        if re.match(r"\s*(?:\+\+|--|[-+*/%|&^]=)", after) or re.search(r"(?:\+\+|--|>>|[(,=]\s*&)$", before) \
+                or re.search(r"(?<!const )(?:auto|\b\w*QoS|\bint|\bsize_t)\s*&\s*\w+\s*[=({]$", before) and not re.search(
+                    r"\bconst\s+[\w:]+\s*&\s*\w+\s*[=({]$", before):
             return True
         if not re.match(r"\s*[,)]", after):
             return False
@@ -326,7 +326,7 @@ class CppQos:
             if at >= position and not any(declared_at < begin and at < finish for begin, finish in loops):
                 continue
             always = at < position and (not body or body[0] <= position < body[1]) \
-                and not re.search(r"\b(?:if|else|for|while|do|case|default)\b|\?", prefix) \
+                and not re.search(r"\b(?:if|else|for|while|do|case|default)\b|\?|&&|\|\|", prefix) \
                 and prefix.count("(") >= prefix.count(")") \
                 and not self.other_branch(file, at, position)
             if declared := self.declaration(file, at, end):
