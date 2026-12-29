@@ -457,6 +457,12 @@ class CppConstants:
     def __init__(self, files: list[CppFile]) -> None:
         self.headers = [file for file in files if file.is_header]
         self.shared = cpp_constants(self.headers)
+        self.known: dict[object, dict[str, set[str]]] = {}
+
+    def of(self, key: object, files: list[CppFile]) -> dict[str, set[str]]:
+        if key not in self.known:
+            self.known[key] = cpp_constants(files)
+        return self.known[key]
 
     def value(self, file: CppFile, expression: str) -> str | None:
         """Return the text of a string literal, or of a constant that has one value in the source."""
@@ -467,8 +473,8 @@ class CppConstants:
             return None
         name = expression.split("::")[-1]
         package_headers = [h for h in self.headers if h.package == file.package]
-        own = cpp_constants([file])
-        for values in (own, cpp_constants(package_headers), self.shared):
+        own = self.of(file.path, [file])
+        for values in (own, self.of(file.package, package_headers), self.shared):
             if name in values:
                 if file.unread and values is not own:
                     return None

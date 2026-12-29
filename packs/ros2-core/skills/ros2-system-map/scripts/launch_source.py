@@ -15,7 +15,7 @@ DIRNAME = "$(dirname)"
 
 
 # Keys that hold what the launch views need to work out a file again. `without_trees` takes them out of the graph.
-INTERNAL = {"tree", "step", "effects", "tokens"}
+INTERNAL = {"tree", "step", "effects", "tokens", "own", "location"}
 
 
 def setting(value: object, default: object, expression: str, tree: Tree) -> dict[str, object]:
@@ -79,7 +79,7 @@ class LaunchFile:
         self.instances: list[dict[str, object]] = []
         self.record: dict[str, object] = {
             "id": path.relative_to(root).as_posix(), "package": package, "evidence": self.at(1),
-            "arguments": [], "includes": [], "unresolved": [], "effects": []}
+            "arguments": [], "includes": [], "unresolved": [], "effects": [], "location": str(path)}
 
     def at(self, line: int) -> dict[str, object]:
         return evidence(self.path, self.root, line)
@@ -150,4 +150,4 @@ class LaunchFile:
             "remappings": [*scoped.remappings, *remappings], "parameters": [*scoped.parameters, *parameters],
             "conditions": list(conditions), "loops": list(loops), "container": container, "arguments": arguments,
             "ros_arguments": ros_arguments, "unpacked_arguments": unpacked_arguments, "traced": traced, "evidence": self.at(line),
-            "step": step, "tokens": tokens})
+            "step": step, "tokens": tokens, "own": {"remappings": list(remappings), "parameters": list(parameters)}})

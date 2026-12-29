@@ -8,7 +8,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CppFile, find_line
+from cpp_names import CppNames, NodeName, no_name
+from cpp_names import Place as CppPlace
+from cpp_source import CppFile, arguments, find_line
+from python_names import Place, PyNames
 from python_source import PyFile, created_node
 from python_values import PyValues
 from ros_source import evidence, read_source
@@ -175,7 +178,8 @@ class Implementations:
     """Links a package executable or component to the node implementations it runs, with the evidence."""
 
     def __init__(self, root: Path, packages: dict[str, list[Path]], python: list[PyFile], cpp: list[CppFile],
-                 symbols: SymbolIndex, node_ids: dict[tuple, str]) -> None:
+                 symbols: SymbolIndex, node_ids: dict[tuple, str], cpp_names: CppNames, python_names: PyNames) -> None:
+        self.cpp_names, self.python_names = cpp_names, python_names
         self.root, self.packages, self.symbols, self.node_ids = root, packages, symbols, node_ids
         self.sources: dict[Path, PyFile | CppFile] = {file.path: file for file in [*python, *cpp]}
         self.executables: dict[tuple[str, str], list[Executable]] = {}
@@ -234,24 +238,56 @@ class Implementations:
             return [], chain, f"package {package} has more than one class {plugin}"
         return (sorted(nodes), chain, None) if nodes else ([], chain, f"the class of component {plugin} is not a recognized node")
 
-    def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
-        """Return the nodes that an executable constructs, with the place, or the reason why none is known."""
-        sources = [self.sources[path] for path in (Path(os.path.normpath(path)) for path in item.sources) if path in self.sources]
-        variable = next((path.name for path in item.sources if "${" in path.name), None)
-        if not sources:
-            if variable:
-                return {}, f"the source files of this executable depend on {variable}, which the map does not know"
-            return {}, "no source file of this executable was read"
-        nodes: dict[str, dict[str, object]] = {}
-        for file in sources:
+    def constructed(self, item: Executable) -> list[tuple[str, PyFile | CppFile, str, ast.Call | int, bool]]:
+        """Return (node, file, name, call or position, is a class) for each node that an executable constructs."""
+        found = []
+        for file in self.read_sources(item):
             is_python = isinstance(file, PyFile)
-            for name, line, is_class in python_constructed(file, item.function) if is_python else cpp_constructed(file):
+            for name, place, is_class in python_constructed(file, item.function) if is_python else cpp_constructed(file):
                 if is_class:
                     node = self.class_node(self.symbols.python_name(file, name) if is_python else self.symbols.cpp_class(file, name))
                 else:
                     node = self.node_ids.get((file.path, name))
                 if node:
-                    nodes.setdefault(node, evidence(file.path, self.root, line))
+                    found.append((node, file, name, place, is_class))
+        return found
+
+    def read_sources(self, item: Executable) -> list[PyFile | CppFile]:
+        return [self.sources[path] for path in (Path(os.path.normpath(path)) for path in item.sources) if path in self.sources]
+
+    def node_name(self, package: str, target: str, is_plugin: bool, node: str) -> NodeName:
+        """Return the name that the code gives to a node which an executable or component runs."""
+        key = next(key for key, value in self.node_ids.items() if value == node)
+        found = self.executables.get((package, target), [])
+        if is_plugin or found and found[0].plugin:
+            return self.cpp_names.node_name(key, None)
+        names = []
+        for other, file, name, place, is_class in self.constructed(found[0]) if found else ():
+            if other != node:
+                continue
+            if isinstance(file, PyFile):
+                here = Place(file, None)
+                names.append(self.python_names.node_name(key, place, here) if is_class else self.python_names.called(place, 0, here))
+            elif is_class:
+                opening = re.compile(r"[^(){};]*(?=[({])").match(file.code, place)
+                given = arguments(file.code, file.source, opening.end()) if opening else None
+                names.append(self.cpp_names.node_name(key, [self.cpp_names.tree(text, CppPlace(file, place, None))
+                                                            for text in (given[0] if given else ())]))
+            else:
+                names.append(self.cpp_names.created(file, place, name))
+        same = names and all(name == names[0] for name in names)
+        return names[0] if same else no_name("the executable gives this node different names", node)
+
+    def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
+        """Return the nodes that an executable constructs, with the place, or the reason why none is known."""
+        variable = next((path.name for path in item.sources if "${" in path.name), None)
+        if not self.read_sources(item):
+            if variable:
+                return {}, f"the source files of this executable depend on {variable}, which the map does not know"
+            return {}, "no source file of this executable was read"
+        nodes: dict[str, dict[str, object]] = {}
+        for node, file, _, place, _ in self.constructed(item):
+            nodes.setdefault(node, evidence(file.path, self.root, place.lineno if isinstance(file, PyFile) else find_line(file.code, place)))
         return nodes, None if nodes else "no recognized node is constructed where this executable starts"
 
     def executable(self, package: str, name: str) -> tuple[list[str], list, str | None]:
@@ -269,19 +305,21 @@ class Implementations:
 
     def link(self, instance: dict[str, object]) -> None:
         """Add the implementations of a node instance, or the reason why none is known."""
-        package = (instance["package"] or {}).get("value")
-        target = (instance["plugin"] or instance["executable"] or {}).get("value")
-        if not isinstance(package, str) or not isinstance(target, str):
-            found = [], [], "the package or executable name is not resolved"
-        elif package not in self.packages:
-            found = [], [], f"package {package} is not in the source boundary"
-        else:
-            found = self.component(package, target) if instance["plugin"] else self.executable(package, target)
+        found = self.find((instance["package"] or {}).get("value"), (instance["plugin"] or instance["executable"] or {}).get("value"),
+                          bool(instance["plugin"]))
         instance.update(zip(("implementations", "implementation_evidence", "implementation_note"), found))
+
+    def find(self, package: object, target: object, is_plugin: bool) -> tuple[list[str], list, str | None]:
+        """Return the nodes that an executable or component runs, the evidence, and the reason when none is known."""
+        if not isinstance(package, str) or not isinstance(target, str):
+            return [], [], "the package or executable name is not resolved"
+        if package not in self.packages:
+            return [], [], f"package {package} is not in the source boundary"
+        return self.component(package, target) if is_plugin else self.executable(package, target)
 
 
 def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
-    """Return (name, line, is a class) for what main() constructs, also through functions of the same file."""
+    """Return (name, position, is a class) for what main() constructs, also through functions of the same file."""
     functions = [(start, end, function.name) for _, start, end, function in file.functions
                  if not any(first <= start < last for _, first, last, _ in file.classes)]
     reached = [item for item in functions if item[2] == "main"]
@@ -290,12 +328,12 @@ def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
         reached.extend(item for item in functions if item[2] in called and item not in reached)
     found = [(next(filter(None, match.groups())), match.start(), True) for match in CPP_CONSTRUCTED.finditer(file.code)]
     found += [(name, position, False) for name, position in file.created]
-    return [(name.removeprefix("::"), find_line(file.code, position), is_class) for name, position, is_class in found
+    return [(name.removeprefix("::"), position, is_class) for name, position, is_class in found
             if any(start <= position < end for start, end, _ in reached)]
 
 
-def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, int, bool]]:
-    """Return (name, line, is a class) for the calls that run when a function, or the module itself, starts."""
+def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, ast.Call, bool]]:
+    """Return (name, call, is a class) for the calls that run when a function, or the module itself, starts."""
     functions = {item.name: item for item in file.tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
     pending = [functions[function]] if function in functions else [
         item for item in file.tree.body if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
@@ -309,7 +347,7 @@ def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, in
                 seen.add(name)
                 pending.append(functions[name])
             elif node := created_node(file, item):
-                found.append((node, item.lineno, False))
+                found.append((node, item, False))
             else:
-                found.append((name, item.lineno, True))
+                found.append((name, item, True))
     return found

@@ -13,6 +13,8 @@ from collections import Counter
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from connections import connect
+from cpp_names import CppNames
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
 from executables import Implementations
@@ -20,10 +22,13 @@ from external_source import ExternalPackages, ExternalSourceError, Tree, read_so
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile, without_trees
-from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
+from launch_values import literal
+from launch_views import launch_views
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
+from python_names import PyNames
 from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
-from qos import SETTINGS, compare, unknown
+from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, map_evidence, read_source
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
@@ -32,7 +37,6 @@ from symbol_index import SymbolIndex, describe, reusable, undescribed
 
 SOURCE_SUFFIXES = CPP_SUFFIXES | {".py"}
 MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
-DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
 
 
 def package_for(path: Path, root: Path) -> str:
@@ -108,39 +112,15 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
     return sorted(found, key=lambda file: str(file.record["id"]))
 
 
-def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
-    findings = [interface_finding(source, target)]
-    if source["kind"] == "topic":
-        findings.append(compare(source["qos"]["settings"], target["qos"]["settings"]))
-    return [finding for finding in findings if finding]
-
-
-def connect(endpoints: list[dict[str, object]]) -> list[dict[str, object]]:
-    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for endpoint in endpoints:
-        # A private name depends on the runtime node name, which is not known here.
-        if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
-            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
-    connections = []
-    for (kind, name), group in sorted(groups.items()):
-        source_role, target_role = DIRECTIONS[kind]
-        for source in (e for e in group if e["role"] == source_role):
-            for target in (e for e in group if e["role"] == target_role):
-                if source["node"] != target["node"]:
-                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
-                                        "source": source["id"], "target": target["id"],
-                                        "findings": connection_findings(source, target)})
-    return connections
-
-
 def extract(root: Path, external: Path | None = None) -> dict[str, object]:
     """Return the graph of the selected source, with the external packages whose files are in `external`."""
     sources = read_sources(external, root.resolve()) if external else []
     selected = read_tree(root)
-    ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources])
+    trees = ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources]).trees
     graph = selected.graph
     graph["connections"] = connect(graph["endpoints"])
-    graph.update({key: without_trees(graph[key]) for key in ("launch_files", "instances")})
+    graph["launch_views"] = launch_views(trees)
+    graph.update({key: without_trees(graph[key]) for key in ("launch_files", "instances", "endpoints", "unattributed")})
     graph["nodes"].sort(key=lambda n: str(n["id"]))
     graph["endpoints"].sort(key=lambda e: str(e["id"]))
     graph["unattributed"].sort(key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))
@@ -218,7 +198,9 @@ def read_tree(root: Path) -> Tree:
     launch = read_launch_files(root, python, folders, markup, unreadable)
     instances = [instance for file in launch for instance in file.instances]
     symbols = SymbolIndex(root, python, cpp)
-    implementations = Implementations(root, folders, python, cpp, symbols, node_ids)
+    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
+    cpp_names, python_names = CppNames(cpp, graph, cpp_qos, root), PyNames(python, python_graph, root)
+    implementations = Implementations(root, folders, python, cpp, symbols, node_ids, cpp_names, python_names)
     instance_ids: Counter[str] = Counter()
     for instance in instances:
         implementations.link(instance)
@@ -226,8 +208,6 @@ def read_tree(root: Path) -> Tree:
         if instance_ids[instance["id"]] > 1:
             instance["id"] += f"#{instance_ids[instance['id']]}"
 
-
-    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
@@ -240,6 +220,8 @@ def read_tree(root: Path) -> Tree:
             interfaces.setdefault(interface_type, [])
         endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
                     "interface": interface and interface.source,
+                    "tree": literal(item.name) if item.name is not None else python_names.topic(*item.call) if item.call
+                    else cpp_names.topic(item),
                     "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
         if item.kind == "topic":
             read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read

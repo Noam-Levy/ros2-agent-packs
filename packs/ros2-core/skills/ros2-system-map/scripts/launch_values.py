@@ -20,11 +20,17 @@ class Known(NamedTuple):
     """What is known about a text. `symbol` is equal for two texts only when their values are equal."""
     value: object
     symbol: str
+    tail: str = ""  # when the value is not known: the known text at its end
 
     @property
     def shown(self) -> str:
         """Return the value, or the expression that the source has for it."""
         return re.sub("\0[^\0]*\0", "", self.symbol)
+
+    @property
+    def is_open(self) -> bool:
+        """Tell whether not even the start of the text is known."""
+        return self.value is None and self.symbol.startswith(("\0", "$("))
 
 
 def literal(value: object) -> Tree:
@@ -33,6 +39,19 @@ def literal(value: object) -> Tree:
 
 def unresolved_argument(name: str) -> Known:
     return Known(None, f"$(var {name})")
+
+
+def hidden(mark: object) -> str:
+    """Return a part of a symbol that is not shown. It keeps texts apart that look equal and can have different values."""
+    return "\0" + str(mark).replace("\0", "\1") + "\0"
+
+
+def joined(*parts: Known) -> Known:
+    symbol = "".join(part.symbol for part in parts)
+    tail = ""
+    for part in parts:
+        tail = tail + str(part.value) if part.value is not None else part.tail
+    return Known(symbol if all(part.value is not None for part in parts) else None, symbol, tail)
 
 
 def python_value(source: str) -> str | None:
@@ -73,7 +92,6 @@ def negated(value: str) -> str | None:
 
 
 OPERATIONS: dict[str, Callable[..., object]] = {
-    "join": lambda *parts: "".join(parts),
     "path": lambda *parts: posixpath.join(*parts),
     "share": lambda package: f"$(find-pkg-share {package})",
     "python": lambda *parts: python_value("".join(parts)),
@@ -88,18 +106,20 @@ def evaluate(tree: Tree, look_up: Callable[[str, "Known | None"], Known]) -> Kno
     if kind == "text":
         return Known(tree[1], str(tree[1]))
     if kind == "unknown":
-        return Known(None, f"\0{tree[2]}\0{tree[1]}")
+        return Known(None, hidden(tree[2]) + tree[1])
     parts = [evaluate(part, look_up) for part in tree[1:] if part is not None]
     if kind == "argument":
         if not isinstance(parts[0].value, str):
             return unresolved_argument(parts[0].symbol)
         return look_up(parts[0].value, parts[1] if len(parts) > 1 else None)
+    if kind == "join" and all(part.value is None or isinstance(part.value, str) for part in parts):
+        return joined(*parts)
     value = OPERATIONS[kind](*(part.value for part in parts)) if parts and all(isinstance(part.value, str) for part in parts) else None
     if value is not None:
         return Known(value, str(value))
     symbols = [part.symbol for part in parts]
     if kind in {"join", "python", "path"}:
-        return Known(None, ("/" if kind == "path" else "").join(symbols))
+        return Known(None, hidden(kind) + ("/" if kind == "path" else "").join(symbols))
     return Known(None, f"not {symbols[0]}" if kind == "not" else f"$({kind} {' '.join(symbols)})")
 
 
