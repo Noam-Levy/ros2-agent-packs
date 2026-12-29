@@ -30,11 +30,13 @@ A topic name is resolved when it is a string literal or a constant that has one 
 ## Read and report the result
 
 - Open the generated HTML directly in a browser; it embeds graph data and all styling and interaction code.
-- Select a node to see its package, implementation evidence, and recognized topic endpoints. Select a directional edge to see the topic, publisher, subscriber, interface types, and source evidence.
+- The canvas draws each shared topic, service or action once, between its endpoints, so many publishers and subscribers do not hide each other. Nodes without connections are below, grouped by package.
+- Select a node to see its package, implementation evidence, and endpoints. Select a topic to see all its endpoints and connections. Select a line, or a connection in the panel, to see its two endpoints, interface types, and source evidence.
+- Search finds nodes, packages, topics, services and actions by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.
-- Report unresolved topics and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved topics on each node, and lists unattributed endpoints in the details panel.
+- Report unresolved topics and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved topics on each node, and a button above the details panel lists the endpoints without a known node.
 - Report unsupported or unresolved constructs as unknown. Do not infer topic names, endpoints, or node identity to fill gaps.
 - The generated graph is also available as JSON in the page's `graph-data` script element.
 
