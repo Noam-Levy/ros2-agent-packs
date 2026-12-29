@@ -172,6 +172,8 @@ class EndpointNameTests(unittest.TestCase):
           <node pkg="p" exec="talk"><remap from="go/_action/status" to="run/_action/status"/></node>""", **{"p/talk.cpp": action})
         self.assertEqual([[name for name in topics(view, node) if name in {"/go", "/run", None}] for node in range(3)],
                          [["/go"], ["/run"], [None]])
+        step, = next(item for item in view["endpoints"] if item["name"] == "/go")["steps"]
+        self.assertIsNone(step["applies"])
 
 
 class ParameterTests(unittest.TestCase):

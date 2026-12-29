@@ -33,7 +33,7 @@ header {
 }
 h1 { margin: 0; font-size: 16px; white-space: nowrap; }
 main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; grid-template-rows: minmax(0, 1fr); min-height: 0; }
-button, input { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { color: var(--muted); cursor: default; opacity: .6; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
@@ -41,6 +41,11 @@ button:disabled { color: var(--muted); cursor: default; opacity: .6; }
 .skip { position: absolute; right: 16px; transform: translateY(-200%); padding: 6px 10px; background: var(--surface); }
 .skip:focus { transform: none; }
 
+.view { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; font-size: 13px; color: var(--muted); }
+#view {
+  width: 320px; max-width: 100%; min-width: 0; min-height: 36px; padding: 6px 8px; border: 1px solid var(--node-border); border-radius: 8px;
+  color: var(--text); background: var(--page); text-overflow: ellipsis;
+}
 .search { position: relative; flex: 0 1 460px; min-width: 0; }
 #search {
   width: 100%; padding: 8px 12px; border: 1px solid var(--node-border); border-radius: 8px; background: var(--page);
@@ -68,6 +73,10 @@ section { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-ro
 #canvas .node .sub { font-size: 11px; font-weight: 400; fill: var(--muted); }
 #canvas .node .warn { font-size: 11px; fill: var(--warn); font-weight: 600; }
 .node.external rect { stroke-dasharray: 5 3; }
+.node.conditional rect { stroke: var(--warn); }
+.node.off rect { fill: var(--frame); }
+#canvas .node.off text { fill: var(--muted); }
+.line.conditional .edge { stroke-opacity: .5; }
 .package rect { fill: var(--frame); stroke: var(--border); }
 #canvas .package text { font-weight: 600; fill: var(--muted); }
 .channel rect { fill: var(--kind-fill); stroke: var(--kind); stroke-width: 1.25; }
@@ -98,6 +107,7 @@ marker path { fill: var(--kind); }
   background: var(--surface);
 }
 .controls button:hover:enabled, nav button:hover, #help summary:hover { border-color: var(--text); }
+.arrows { position: absolute; width: 0; height: 0; }
 #legend { flex: 1; display: flex; flex-wrap: wrap; gap: 4px 20px; }
 #legend li { display: flex; align-items: center; gap: 8px; }
 #legend svg { width: 44px; height: 16px; flex: none; }
@@ -153,7 +163,9 @@ pre { margin: 6px 0; padding: 8px; overflow: auto; font: 12px/1.5 var(--mono); b
   #help { margin-left: auto; }
 }
 @media (max-width: 850px) and (orientation: portrait), (max-width: 480px) {
-  header { gap: 12px; padding: 8px; }
+  header { flex-wrap: wrap; gap: 8px 12px; padding: 8px; }
+  .view { order: 1; flex: 1 0 100%; }
+  #view { flex: 1; width: auto; }
   .search { flex: 1; position: static; }
   #results { left: 8px; right: 8px; }
   main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 38%); }

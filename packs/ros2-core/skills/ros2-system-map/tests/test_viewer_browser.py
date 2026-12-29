@@ -32,6 +32,7 @@ const type = text => { one('#search').value = text; one('#search').dispatchEvent
 const text = selector => one(selector).textContent.replace(/\\s+/g, ' ');
 const on = () => [...document.querySelectorAll('#canvas [role=button].on')].map(e => e.dataset.key).sort();
 const box = () => one('#canvas').getAttribute('viewBox').split(' ').map(Number);
+const openView = id => { one('#view').value = id; one('#view').dispatchEvent(new Event('change', {bubbles: true})); };
 const settle = () => new Promise(done => setTimeout(done, 500));
 const inside = element => { const a = element.getBoundingClientRect(), b = one('#stage').getBoundingClientRect();
   return a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom; };

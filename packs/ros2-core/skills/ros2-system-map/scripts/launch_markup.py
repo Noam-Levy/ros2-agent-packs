@@ -239,7 +239,7 @@ def read_markup(file: LaunchFile, root: Element) -> None:
             elif tag == "group":
                 is_scoped, forwarding = (child.attributes.get(key, "true").lower() in {"true", "1"} for key in ("scoped", "forwarding"))
                 if not is_scoped:
-                    file.unresolved("this group also changes later actions, which the map does not follow",
+                    file.unresolved("this group also changes later actions, which only the launch views apply",
                                     f"group scoped={child.attributes['scoped']}", child.line)
                 step = replace(step, groups=(*step.groups, Group(step.position, is_scoped, forwarding)))
                 for kept in (item for item in child.children if item.tag == "keep"):

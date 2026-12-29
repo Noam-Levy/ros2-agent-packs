@@ -11,7 +11,7 @@ from pathlib import Path
 from layout import CHANNEL, NODE, Box, Item, groups, layered, page_width, shelves
 
 
-RENDERER_VERSION = "2.3.0"
+RENDERER_VERSION = "2.4.0"
 # The kinds with their own style in viewer.css, and the roles at the two ends of a connection.
 KINDS = {"topic": "publisher → subscriber", "service": "client → server", "action": "client → server"}
 MARGIN, HEADING, FRAME_PADDING = 32, 44, 14
@@ -46,6 +46,24 @@ def control(kind: str, key: object, label: str, classes: str, content: str) -> s
             f'aria-label="{quote(label)}"><title>{quote(label)}</title>{content}</g>')
 
 
+def launched(view: dict[str, object], graph: dict[str, object]) -> dict[str, object]:
+    """Return a launch view as a graph to draw: a box for each node that the launch file starts."""
+    known = {node["id"]: node for node in graph["nodes"]}
+    nodes = []
+    for item in view["nodes"]:
+        implementation = known.get(item["implementation"])
+        texts = [str((item[key] or {}).get("expression", "?")) for key in ("package", "target")]
+        package = implementation["package"] if implementation else texts[0]
+        state = {True: "", False: "not started by default", None: "conditional"}[item["starts"]]
+        nodes.append({"id": item["id"], "name": item["name"] or item["expression"], "package": package, "kind": "launched",
+                      "runs": item["implementation"] or "/".join(texts), "starts": item["starts"],
+                      "external": implementation.get("external") if implementation else package not in graph["packages"],
+                      "notes": list(filter(None, [state, "" if item["name"] else "name unresolved",
+                                                  "" if implementation else "no known implementation"]))})
+    return {"nodes": sorted(nodes, key=lambda node: (node["name"], node["id"])), "endpoints": view["endpoints"],
+            "connections": view["connections"]}
+
+
 def rectangle(box: Box, radius: float) -> str:
     return f'<rect x="{box.x:g}" y="{box.y:g}" width="{box.width:g}" height="{box.height:g}" rx="{radius:g}"/>'
 
@@ -68,7 +86,8 @@ class Canvas:
     """Collect the drawing of one graph."""
 
     def __init__(self, graph: dict[str, object]) -> None:
-        self.nodes = {str(node["id"]): node for node in sorted(graph["nodes"], key=lambda n: str(n["id"]))}
+        self.nodes = {str(node["id"]): node for node in graph["nodes"]}
+        self.conditional = [bool(connection.get("conditional")) for connection in graph["connections"]]
         self.unresolved = Counter(str(e["node"]) for e in graph["endpoints"] if e["name"] is None)
         self.endpoints = Counter(str(e["node"]) for e in graph["endpoints"])
         owner = {str(e["id"]): str(e["node"]) for e in graph["endpoints"]}
@@ -91,7 +110,7 @@ class Canvas:
 
     def note(self, node_id: str) -> str:
         missing = self.unresolved[node_id]
-        return f"{missing} unresolved" if missing else ""
+        return ", ".join([*self.nodes[node_id].get("notes", ()), *([f"{missing} unresolved"] if missing else [])])
 
     def finding_note(self, channel: Item) -> str:
         counts = self.findings[channel]
@@ -99,6 +118,8 @@ class Canvas:
 
     def subtitle(self, node_id: str, connected: bool) -> str:
         node = self.nodes[node_id]
+        if "runs" in node:
+            return str(node["runs"])
         text = str(node["package"]) if connected else counted(self.endpoints[node_id], "endpoint")
         return " · ".join([text, *(["external"] if node.get("external") else []), *([str(node["file"])] if node.get("file") else [])])
 
@@ -112,9 +133,10 @@ class Canvas:
     def node(self, node_id: str, box: Box, connected: bool) -> str:
         node, note = self.nodes[node_id], self.note(node_id)
         warning = f'<tspan class="warn"> · {note}</tspan>' if note else ""
-        label = ", ".join(filter(None, (f"Node {node['name']}", node.get("file"), f"package {node['package']}",
+        label = ", ".join(filter(None, (f"Node {node['name']}", node.get("file"), node.get("runs") or f"package {node['package']}",
                                         "external" if node.get("external") else "", note)))
-        return control("node", node_id, label, "node external" if node.get("external") else "node", rectangle(box, 8)
+        classes = ["node", *(["external"] if node.get("external") else []), *{None: ["conditional"], False: ["off"]}.get(node.get("starts", True), [])]
+        return control(node.get("kind", "node"), node_id, label, " ".join(classes), rectangle(box, 8)
                        + f'<text x="{box.x + 14:g}" y="{box.y + 22:g}">{quote(shorten(str(node["name"])))}</text>'
                        f'<text class="sub" x="{box.x + 14:g}" y="{box.y + 40:g}">'
                        f'{quote(shorten(self.subtitle(node_id, connected)))}{warning}</text>')
@@ -135,7 +157,8 @@ class Canvas:
         # A line that several connections share selects their topic, service or action.
         select, key = ("connection", numbers[0]) if len(numbers) == 1 else ("channel", f"{kind} {name}")
         data = path_data(points)
-        return (f'<g class="line kind-{style(kind)}"><path class="hit" d="{data}" data-select="{select}" '
+        classes = f"line kind-{style(kind)}" + (" conditional" if all(self.conditional[number] for number in numbers) else "")
+        return (f'<g class="{classes}"><path class="hit" d="{data}" data-select="{select}" '
                 f'data-key="{quote(key)}"/><path class="edge" data-connections="{" ".join(map(str, numbers))}" d="{data}" '
                 f'marker-end="url(#arrow-{style(kind)})"/></g>')
 
@@ -146,14 +169,12 @@ class Canvas:
         drawings = [layered(group, {item: self.size(item) for link in group for item in link})
                     for group in groups(list(self.links))]
         connected = {item[1] for link in self.links for item in link if item[0] == NODE}
-        members: dict[str, list[str]] = {}
-        for node_id, node in self.nodes.items():
-            if node_id not in connected:
-                members.setdefault(str(node["package"]), []).append(node_id)
-        frames = sorted((self.frame(package, ids) for package, ids in members.items()),
-                        key=lambda frame: (-frame[1][1], frame[0]))
+        alone = [node_id for node_id in self.nodes if node_id not in connected]
+        off = [node_id for node_id in alone if self.nodes[node_id].get("starts") is False]
+        sections = [("Nodes without connections", self.frames([node_id for node_id in alone if node_id not in off])),
+                    ("Nodes that the default arguments do not start", self.frames(off))]
         sizes = [(drawing.width, drawing.height) for drawing in drawings]
-        width = page_width([*sizes, *(size for _, size, _ in frames)])
+        width = page_width([*sizes, *(size for _, frames in sections for _, size, _ in frames)])
         y = float(MARGIN)
         if drawings:
             self.heading(f"Connected nodes ({len(connected)})", y)
@@ -161,11 +182,14 @@ class Canvas:
             for drawing, position in zip(drawings, shelves(sizes, width, 72)):
                 self.add(drawing, position[0] + MARGIN, position[1] + y)
             y = self.height + 40
-        if frames:
-            self.heading(f"Nodes without connections ({len(self.nodes) - len(connected)}), by package", y)
+        for text, frames in sections:
+            if not frames:
+                continue
+            self.heading(f"{text} ({sum(len(boxes) for *_, boxes in frames)}), by package", y)
             y += HEADING
             for (package, size, boxes), position in zip(frames, shelves([size for _, size, _ in frames], width, 20)):
                 self.add_frame(package, Box(position[0] + MARGIN, position[1] + y, *size), boxes)
+            y = self.height + 40
         self.width, self.height = max(self.width, 480) + MARGIN, max(self.height, 160) + MARGIN
 
     def grow(self, box: Box) -> None:
@@ -178,6 +202,12 @@ class Canvas:
             box = box.moved(x, y)
             self.items.append(self.node(item[1], box, True) if item[0] == NODE else self.channel(*item[1:], box))
             self.grow(box)
+
+    def frames(self, node_ids: list[str]) -> list[tuple[str, tuple[float, float], dict[str, Box]]]:
+        members: dict[str, list[str]] = {}
+        for node_id in node_ids:
+            members.setdefault(str(self.nodes[node_id]["package"]), []).append(node_id)
+        return sorted((self.frame(package, ids) for package, ids in members.items()), key=lambda frame: (-frame[1][1], frame[0]))
 
     def frame(self, package: str, ids: list[str]) -> tuple[str, tuple[float, float], dict[str, Box]]:
         """Place the nodes of one package in a grid that is not much higher than wide."""
@@ -195,32 +225,60 @@ class Canvas:
         self.items.extend(self.node(node_id, box.moved(frame.x, frame.y), False) for node_id, box in boxes.items())
         self.grow(frame)
 
-    def svg(self) -> str:
-        arrows = "".join(f'<marker id="arrow-{name}" class="kind-{name}" markerUnits="userSpaceOnUse" markerWidth="9" '
-                         'markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 z"/></marker>'
-                         for name in dict.fromkeys(map(style, self.kinds)))
-        return (f'<svg id="canvas" tabindex="0" role="group" aria-label="ROS 2 graph, arrow keys pan" viewBox="0 0 {math.ceil(self.width)} '
-                f'{math.ceil(self.height)}"><defs>{arrows}</defs>{"".join(self.lines)}{"".join(self.items)}</svg>')
+    def svg(self, attributes: str) -> str:
+        return (f'<svg {attributes} viewBox="0 0 {math.ceil(self.width)} {math.ceil(self.height)}">'
+                f'{"".join(self.lines)}{"".join(self.items)}</svg>')
 
-    def legend(self) -> str:
-        rows = ['<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="node"><rect x="8" y="1" width="28" height="14" '
-                'rx="4"/></g></svg>Node</li>']
-        rows += [f'<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="line kind-{style(kind)}"><path class="edge" '
-                 f'd="M 0 8 L 44 8" marker-end="url(#arrow-{style(kind)})"/></g></svg>{quote(title(kind))}: '
-                 f'{KINDS.get(kind, "source → target")}</li>' for kind in self.kinds]
-        if self.unresolved:
-            rows.append('<li><span class="warn">unresolved</span>name not known from source</li>')
-        return "".join(rows)
+
+def arrows(kinds: list[str]) -> str:
+    """Return the arrow ends that the legend and every drawing use."""
+    markers = "".join(f'<marker id="arrow-{name}" class="kind-{name}" markerUnits="userSpaceOnUse" markerWidth="9" '
+                      'markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 z"/></marker>'
+                      for name in dict.fromkeys(map(style, kinds)))
+    return f'<svg class="arrows" aria-hidden="true"><defs>{markers}</defs></svg>'
+
+
+def legend(canvases: list[Canvas], kinds: list[str]) -> str:
+    rows = ['<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="node"><rect x="8" y="1" width="28" height="14" '
+            'rx="4"/></g></svg>Node</li>']
+    rows += [f'<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="line kind-{style(kind)}"><path class="edge" '
+             f'd="M 0 8 L 44 8" marker-end="url(#arrow-{style(kind)})"/></g></svg>{quote(title(kind))}: '
+             f'{KINDS.get(kind, "source → target")}</li>' for kind in kinds]
+    if any(canvas.unresolved for canvas in canvases):
+        rows.append('<li><span class="warn">unresolved</span>name not known from source</li>')
+    return "".join(rows)
+
+
+def view_switch(graph: dict[str, object]) -> str:
+    """Return the control that switches between the source view and the launch views."""
+    if not graph.get("launch_views"):
+        return ""
+    packages = {file["id"]: str(file["package"]) for file in graph["launch_files"]}
+    options: dict[str, list[str]] = {}
+    for view in graph["launch_views"]:
+        package, name = packages[view["id"]], str(view["id"]).rsplit("/", 1)[-1]
+        if sum(packages[other["id"]] == package and str(other["id"]).endswith(f"/{name}") for other in graph["launch_views"]) > 1:
+            name = str(view["id"])
+        options.setdefault(package, []).append(
+            f'<option value="{quote(view["id"])}">{quote(name)} ({counted(sum(node["starts"] is not False for node in view["nodes"]), "node")})</option>')
+    grouped = "".join(f'<optgroup label="{quote(package)}">{"".join(found)}</optgroup>' for package, found in sorted(options.items()))
+    return ('<label class="view">View <select id="view"><option value="">Source: all node implementations</option>'
+            f'{grouped}</select></label>\n')
 
 
 def render(graph: dict[str, object]) -> str:
-    canvas = Canvas(graph)
+    canvas = Canvas({**graph, "nodes": sorted(graph["nodes"], key=lambda node: str(node["id"]))})
+    views = {str(view["id"]): Canvas(launched(view, graph)) for view in graph.get("launch_views", ())}
+    canvases = [canvas, *views.values()]
+    kinds = sorted({kind for item in canvases for kind in item.kinds},
+                   key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
+    drawings = "".join(item.svg(f'data-view="{quote(name)}"') for name, item in views.items())
     assets = Path(__file__).parent
     css, script = ((assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "viewer.js"))
     missing = len(graph["unattributed"])
     unattributed = (f'<button type="button" data-select="unattributed" data-key="">{counted(missing, "endpoint")} '
                     'without a known node</button>') if missing else ""
-    views = "".join(f'<button type="button" data-select="{view}" data-key="">{label}</button>'
+    tabs = "".join(f'<button type="button" data-select="{view}" data-key="">{label}</button>'
                     for view, key, label in (("launch", "launch_files", "Launch files"), ("code", "symbols", "Code"),
                                              ("external", "external_packages", "External packages"))
                     if graph.get(key))
@@ -233,7 +291,7 @@ def render(graph: dict[str, object]) -> str:
 <body>
 <header>
 <h1>ROS 2 system map</h1>
-<div class="search" role="search">
+{view_switch(graph)}<div class="search" role="search">
 <input id="search" type="search" placeholder="Search nodes, topics, launch files, code" aria-label="Search nodes, packages, topics, services, actions, launch files, functions and classes" autocomplete="off" spellcheck="false" aria-controls="results">
 <div id="results" hidden></div>
 </div>
@@ -241,7 +299,7 @@ def render(graph: dict[str, object]) -> str:
 </header>
 <main>
 <section aria-label="Graph canvas">
-<div id="stage">{canvas.svg()}</div>
+<div id="stage">{canvas.svg('id="canvas" tabindex="0" role="group" aria-label="ROS 2 graph, arrow keys pan"')}</div>
 <div class="bar">
 <div class="controls" role="group" aria-label="View">
 <button type="button" id="zoom-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
@@ -249,17 +307,18 @@ def render(graph: dict[str, object]) -> str:
 <button type="button" id="fit" title="Show the whole graph (0)">Fit</button>
 <button type="button" id="focus" title="Show the selection (F)" disabled>Focus</button>
 </div>
-<ul id="legend" aria-label="Legend">{canvas.legend()}</ul>
+{arrows(kinds)}<ul id="legend" aria-label="Legend">{legend(canvases, kinds)}</ul>
 <details id="help"><summary>Help</summary><div><p>Drag to pan. Scroll or pinch to zoom.</p>
 <p>On the canvas: <kbd>Tab</kbd> next box, <kbd>Enter</kbd> select, arrows pan, <kbd>+</kbd> <kbd>−</kbd> zoom, <kbd>0</kbd> fit, <kbd>F</kbd> focus on the selection, <kbd>D</kbd> details, <kbd>Esc</kbd> clear.</p></div></details>
 </div>
 </section>
 <aside aria-label="Details">
-<nav aria-label="Details views"><button type="button" data-select="overview" data-key="">Overview</button>{views}{unattributed}</nav>
+<nav aria-label="Details views"><button type="button" data-select="overview" data-key="">Overview</button>{tabs}{unattributed}</nav>
 <div id="details" tabindex="-1"></div>
 </aside>
 </main>
 <p id="status" role="status"></p>
+<template id="drawings">{drawings}</template>
 <script id="graph-data" type="application/json">{graph_json}</script>
 <script>
 {script}</script>

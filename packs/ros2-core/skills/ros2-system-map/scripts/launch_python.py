@@ -209,7 +209,7 @@ class PythonLaunch:
                 found, unknown = list(self.reach(content)), list(self.unknown(content))
                 scoped = python_argument(item, KEYWORD_ONLY, "scoped")
                 if name == "GroupAction" and scoped and self.values.resolve(scoped)[0] is not True:
-                    self.file.unresolved("this group can also change later actions, which the map does not follow",
+                    self.file.unresolved("this group can also change later actions, which only the launch views apply",
                                          ast.unparse(item), item.lineno)
                 assigned = self.values.parent[item]
                 target = assigned.targets[0] if isinstance(assigned, ast.Assign) else getattr(assigned, "target", None)

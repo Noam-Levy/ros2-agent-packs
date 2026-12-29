@@ -82,14 +82,14 @@ class Workspace:
 
     def __init__(self, trees: list[Tree]) -> None:
         self.trees = trees
-        self.files = {file["location"]: file for tree in trees for file in tree.graph["launch_files"]}
+        graph = trees[0].graph  # it also holds what was read from external packages
+        self.files = {file["location"]: file for file in graph["launch_files"]}
         self.instances: dict[str, list[dict[str, object]]] = {}
         self.endpoints: dict[str, list[dict[str, object]]] = {}
-        for tree in trees:
-            for item in tree.graph["instances"]:
-                self.instances.setdefault(item["launch_file"], []).append(item)
-            for item in tree.graph["endpoints"]:
-                self.endpoints.setdefault(item["node"], []).append(item)
+        for item in graph["instances"]:
+            self.instances.setdefault(item["launch_file"], []).append(item)
+        for item in graph["endpoints"]:
+            self.endpoints.setdefault(item["node"], []).append(item)
         self.names: dict[tuple, NodeName] = {}
 
     def tree(self, package: object) -> Tree | None:
@@ -378,7 +378,7 @@ class LaunchView:
         for node in nodes or [None]:
             number += 1
             code = self.workspace.node_name(package.value, target.value, is_plugin, node) if node else None
-            identity, record, doubt = self.identify(unit, code)
+            identity, record, doubt = self.identify(unit, code, target.shown if target else "this node")
             record = {"id": f"n{number}", "instance": item["id"], "implementation": node, "package": shown(package), "target": shown(target),
                       **record, "note": note, "starts": starts, "conditions": self.described(), "loops": list(loops)}
             self.nodes.append(record)
@@ -387,7 +387,7 @@ class LaunchView:
                 self.endpoints.append({"id": f"n{number}.{index}", "node": record["id"], "source": endpoint["id"],
                                        **self.final_name(endpoint, identity, unit, doubt)})
 
-    def identify(self, unit: Unit, code: NodeName | None) -> tuple[NodeIdentity, dict[str, object], str | None]:
+    def identify(self, unit: Unit, code: NodeName | None, label: str) -> tuple[NodeIdentity, dict[str, object], str | None]:
         """Return the final name of a node, and how it comes about."""
         doubt, reason, origin = unit.uncertain, None, "launch file"
         if code and code.has_own_arguments:
@@ -396,13 +396,12 @@ class LaunchView:
         if name is None:
             origin = "code"
             name = self.in_code(code.name, None, None) if code else None
-            reason = code and code.note
+            reason = code.note if code else "the launch file gives no name, and the code of the node is not known"
+        if reason:
+            name = Known(None, hidden(unit.instance["id"]) + f"<name of {label}>")
         if namespace is None and code and code.namespace:
             namespace = self.in_code(code.namespace, None, None)
-        if name is None:
-            name = Known(None, hidden(unit.instance["id"]) + "?")
-            reason = "the launch file gives no name, and the code of the node is not known"
-        elif name.value is not None and not re.fullmatch(r"[A-Za-z_]\w*", str(name.value)):
+        if name.value is not None and not re.fullmatch(r"[A-Za-z_]\w*", str(name.value)):
             name, reason = Known(None, str(name.value)), "this is not a valid node name"
         namespace = nested(None, namespace) or ROOT
         if doubt:
@@ -442,6 +441,8 @@ class LaunchView:
         final, rule = identity.remap_action(name, unit.rules) if kind == "action" else identity.remap(name, kind, unit.rules)
         if rule and (final.value is not None or name.value is not None):
             steps.append({"kind": "remapping", "expression": rule.expression, "applies": final.value is not None, "evidence": rule.evidence})
+        elif kind == "action" and (unused := identity.remap(name, kind, unit.rules)[1]):
+            steps.append({"kind": "remapping", "expression": unused.expression, "applies": None, "evidence": unused.evidence})
         reason = None
         if doubt:
             final, reason = Known(None, final.symbol), doubt
@@ -470,7 +471,7 @@ class LaunchView:
 def launch_views(trees: list[Tree]) -> list[dict[str, object]]:
     """Return a view for each launch file of the selected source that no other launch file includes."""
     workspace = Workspace(trees)
-    views = {file["id"]: LaunchView(workspace, file).record() for file in trees[0].graph["launch_files"]}
+    views = {file["id"]: LaunchView(workspace, file).record() for file in workspace.files.values() if not file.get("external")}
     included = {name for view in views.values() for name in view["files"][1:]}
     found = {name: view for name, view in views.items() if name not in included}
     # Files that include each other have no first file.
