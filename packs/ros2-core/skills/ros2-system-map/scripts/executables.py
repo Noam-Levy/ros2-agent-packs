@@ -175,24 +175,27 @@ class Implementations:
     """Links a package executable or component to the node implementations it runs, with the evidence."""
 
     def __init__(self, root: Path, packages: dict[str, list[Path]], python: list[PyFile], cpp: list[CppFile],
-                 symbols: SymbolIndex, node_ids: set[str]) -> None:
+                 symbols: SymbolIndex, node_ids: dict[tuple, str]) -> None:
         self.root, self.packages, self.symbols, self.node_ids = root, packages, symbols, node_ids
         self.sources: dict[Path, PyFile | CppFile] = {file.path: file for file in [*python, *cpp]}
         self.executables: dict[tuple[str, str], list[Executable]] = {}
-        self.components: dict[tuple[str, str], tuple[Path, int]] = {}
+        self.components: dict[tuple[str, str], list[tuple[Path, int]]] = {}
         for package, folders in packages.items():
             for folder in folders:
                 self.read_package(package, folder)
         for file in cpp:
             for match in CPP_REGISTERED.finditer(file.code):
-                self.components[file.package, match.group(1).removeprefix("::")] = file.path, find_line(file.code, match.start())
+                registered = self.components.setdefault((file.package, match.group(1).removeprefix("::")), [])
+                # The registration in C++ is closer to the class than the one in CMakeLists.txt.
+                registered[:] = [item for item in registered if item[0] in self.sources]
+                registered.append((file.path, find_line(file.code, match.start())))
 
     def read_package(self, package: str, folder: Path) -> None:
         def executable(name: str, item: Executable) -> None:
             self.executables.setdefault((package, name), []).append(item)
 
         def component(plugin: str, path: Path, line: int) -> None:
-            self.components[package, plugin] = path, line
+            self.components[package, plugin] = [(path, line)]
 
         CMakePackage(folder, executable, component)
         setup = self.sources.get(folder / "setup.py")
@@ -212,17 +215,23 @@ class Implementations:
                                 function=match.group(3)))
 
     def class_node(self, symbol: Symbol | None) -> str | None:
-        node = f"{symbol.file.package}/{symbol.name}" if symbol and symbol.kind == "class" else None
-        return node if node in self.node_ids else None
+        return self.node_ids.get((symbol.file.path, symbol.name)) if symbol and symbol.kind == "class" else None
 
     def component(self, package: str, plugin: str) -> tuple[list[str], list, str | None]:
         plugin = plugin.removeprefix("::")
         registered = self.components.get((package, plugin))
         if not registered:
             return [], [], f"no registration of component {plugin} was found in package {package}"
-        chain = [evidence(registered[0], self.root, registered[1])]
-        nodes = {self.class_node(symbol) for symbol in self.symbols.named.get(plugin.split("::")[-1], ())
-                 if symbol.qualified == plugin and symbol.file.package == package} - {None}
+        chain = [evidence(path, self.root, line) for path, line in registered]
+        named = [symbol for symbol in self.symbols.named.get(plugin.split("::")[-1], ()) if symbol.kind == "class"
+                 and isinstance(symbol.file, CppFile) and symbol.qualified == plugin and symbol.file.package == package]
+        classes = {}
+        for path, _ in registered:
+            only = self.symbols.only(named, self.sources[path], True) if path in self.sources else None
+            classes.update({symbol.id: symbol for symbol in ([only] if only else named)})
+        nodes = {self.class_node(symbol) for symbol in classes.values()} - {None}
+        if len(nodes) > 1:
+            return [], chain, f"package {package} has more than one class {plugin}"
         return (sorted(nodes), chain, None) if nodes else ([], chain, f"the class of component {plugin} is not a recognized node")
 
     def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
@@ -240,7 +249,7 @@ class Implementations:
                 if is_class:
                     node = self.class_node(self.symbols.python_name(file, name) if is_python else self.symbols.cpp_class(file, name))
                 else:
-                    node = f"{file.package}/{name}" if f"{file.package}/{name}" in self.node_ids else None
+                    node = self.node_ids.get((file.path, name))
                 if node:
                     nodes.setdefault(node, evidence(file.path, self.root, line))
         return nodes, None if nodes else "no recognized node is constructed where this executable starts"

@@ -49,6 +49,14 @@ class PyFile:
                 for alias in item.names:
                     self.add_import(alias.asname or alias.name.split(".")[0], alias.name if alias.asname else alias.name.split(".")[0])
 
+    def sees(self, other: PyFile, text: str) -> bool:
+        """Tell whether `module.Class` in this file can name something in the other file."""
+        # `from . import base` gives the text `None.base`.
+        module = text.rpartition(".")[0].removeprefix("None.")
+        path = other.path.with_suffix("").as_posix().removesuffix("/__init__")
+        return bool(module) and path.endswith("/" + module.replace(".", "/")) \
+            and ("." in module or other.path.parent == self.path.parent)
+
     def add_import(self, name: str, full_name: str) -> None:
         if self.imports.get(name, full_name) != full_name:
             self.ambiguous.add(name)
@@ -137,7 +145,7 @@ def unpacked_arguments(call: ast.Call) -> str | None:
     return next((f"**{ast.unparse(item.value)}" for item in call.keywords if item.arg is None), None)
 
 
-def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
+def python_endpoints(calls: list[PyCall], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
     found: list[tuple[Endpoint, PyCall, ast.expr | None]] = []
     constants: dict[Path, dict[str, str]] = {}
 
@@ -161,7 +169,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
 
     def owner(use: PyCall, reference: str) -> str | None:
         name = use.cls if reference in SELF else use.variables.get(reference)
-        return f"{use.file.package}/{name}" if f"{use.file.package}/{name}" in node_ids else None
+        return node_ids.get((use.file.path, name))
 
     def add(use: PyCall, kind: str, role: str, interface: Expression | None, topic: ast.expr | None,
             node: str | None, qos: Expression | None = None) -> None:
@@ -208,7 +216,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                       for item in ast.walk(function))
         if topic.id not in parameters + keywords or changed:
             continue
-        key = (use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
+        key = (use.file.path if use.cls else use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
                endpoint.interface and endpoint.interface.source, written_by(endpoint.qos),
                # One variable can have different settings at two places.
                endpoint.position if endpoint.qos and isinstance(endpoint.qos.text, ast.Name) else None)
@@ -238,7 +246,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
             if use.cls:
                 if not (isinstance(target, ast.Attribute) and target.attr == function.name
                         and dotted(target.value) in SELF
-                        and graph.descends((other.file.package, other.cls), (use.file.package, use.cls))):
+                        and graph.descends((other.file.path, other.cls), (use.file.path, use.cls))):
                     missed = missed or (isinstance(target, ast.Attribute) and target.attr == function.name
                                         and dotted(target.value) not in SELF)
                     continue

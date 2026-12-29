@@ -165,11 +165,13 @@ class SymbolIndex:
                       for symbol in self.symbols if symbol.kind == "class"}
 
     def only(self, found: list[Symbol], file: PyFile | CppFile, qualified: bool) -> Symbol | None:
-        """Return the one candidate; the same file wins over the package, and the package over the workspace.
+        """Return the one candidate; the same file wins, then the included files, the package, and the workspace.
 
         A name without its namespace or package says nothing about other packages.
         """
-        for group in ([s for s in found if s.file is file], [s for s in found if s.file.package == file.package],
+        package = [s for s in found if s.file.package == file.package]
+        included = [s for s in package if isinstance(file, CppFile) and file.sees(s.file)]
+        for group in ([s for s in found if s.file is file], included, package,
                       found if qualified else []):
             if group:
                 return group[0] if len(group) == 1 else None
@@ -280,7 +282,7 @@ class SymbolIndex:
                     self.only([s for s in candidates if s.kind == "function"], symbol.file, False)
             yield name, line, found
 
-    def records(self, node_ids: set[str]) -> list[dict[str, object]]:
+    def records(self, node_ids: dict[tuple, str]) -> list[dict[str, object]]:
         records = []
         for symbol in self.symbols:
             calls: set[str] = set()
@@ -292,11 +294,10 @@ class SymbolIndex:
                         calls.add(found.id)
                     elif name in self.named:
                         unresolved[name] = min(line, unresolved.get(name, line))
-            node = f"{symbol.file.package}/{symbol.name}"
             records.append({
                 "id": symbol.id, "name": symbol.qualified, "kind": symbol.kind, "package": symbol.file.package,
                 "parent": symbol.parent.id if symbol.parent else None,
-                "node": node if symbol.kind == "class" and node in node_ids else None,
+                "node": node_ids.get((symbol.file.path, symbol.name)) if symbol.kind == "class" else None,
                 "bases": [{"name": name, "symbol": found.id if found else None}
                           for name, found in zip(symbol.bases, self.bases.get(symbol.id, ()))],
                 "calls": sorted(calls), "description": None,

@@ -67,29 +67,53 @@ class Endpoint:
 
 
 class ClassGraph:
-    """Classes by (package, name), with the names of their bases."""
+    """Classes by the file that declares them and their name, with the names of their bases."""
 
-    def __init__(self, classes: list[tuple[str, str, list[str]]]) -> None:
-        self.bases: dict[tuple[str, str], set[str]] = {}
-        self.packages: dict[str, set[str]] = {}
-        for package, name, bases in classes:
-            self.bases.setdefault((package, name), set()).update(bases)
-            self.packages.setdefault(name, set()).add(package)
+    def __init__(self, classes: list[tuple[CppFile | PyFile, str, list[str]]]) -> None:
+        self.bases: dict[tuple, set[str]] = {}
+        self.files: dict[str, dict[Path, CppFile | PyFile]] = {}
+        self.known: dict[tuple, list[tuple]] = {}
+        for file, name, bases in classes:
+            self.bases.setdefault((file.path, name), set()).update(bases)
+            self.files.setdefault(name, {})[file.path] = file
 
-    def parents(self, key: tuple[str, str]) -> list[tuple[str, str]]:
-        """Return the workspace classes a class inherits from; its own package wins over others."""
-        names = [re.split(r"::|\.", base)[-1] for base in self.bases.get(key, ())]
-        return [(package, name) for name in names for package in
-                ([key[0]] if (key[0], name) in self.bases else self.packages.get(name, ()))]
+    def nearest(self, file: CppFile | PyFile, text: str, files: list[CppFile | PyFile]) -> list[CppFile | PyFile]:
+        """Return the files that `text` in `file` can mean: what it includes or imports wins, then its package."""
+        package = [item for item in files if item.package == file.package]
+        return [item for item in package if file.sees(item, text)] or [item for item in files if file.sees(item, text)] \
+            or package or files
 
-    def nodes(self, roots: set[str]) -> set[tuple[str, str]]:
+    def key(self, file: CppFile | PyFile, name: str | None) -> tuple:
+        """Identify the class that code in `file` belongs to. A class outside the source has a key without bases."""
+        declared = self.files.get(name, {})
+        if file.path in declared:
+            return file.path, name
+        # Another file can hold the members of a class only when it includes the declaration.
+        found = self.nearest(file, str(name), [item for item in declared.values() if item.package == file.package
+                                               and (item.path.suffix in {".h", ".hpp"} or file.sees(item, str(name)))])
+        if len(found) == 1:
+            return found[0].path, name
+        return (file.path if found else file.package), name
+
+    def parents(self, key: tuple) -> list[tuple]:
+        """Return the workspace classes a class inherits from."""
+        if key not in self.known:
+            self.known[key] = []
+            for base in sorted(self.bases.get(key, ())):
+                file, name = self.files[key[1]][key[0]], re.split(r"::|\.", base)[-1]
+                declared = {path: item for path, item in self.files.get(name, {}).items() if (path, name) != key}
+                found = [file] if file.path in declared else self.nearest(file, base, list(declared.values()))
+                self.known[key] += [(item.path, name) for item in found]
+        return self.known[key]
+
+    def nodes(self, roots: set[str]) -> set[tuple]:
         """Return classes that reach a ROS node base, directly or through other workspace classes."""
         found = {key for key, bases in self.bases.items() if bases & roots}
         while more := {key for key in self.bases if key not in found and found.intersection(self.parents(key))}:
             found |= more
         return found
 
-    def descends(self, key: tuple[str, str], ancestor: tuple[str, str]) -> bool:
+    def descends(self, key: tuple, ancestor: tuple) -> bool:
         pending, seen = [key], set()
         while pending:
             current = pending.pop()

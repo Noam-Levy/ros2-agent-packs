@@ -60,6 +60,9 @@ function source({path, line}) {
   return `<a class="source" href="${href}#L${line}">${breakable(path)}:${line}</a>`;
 }
 
+// The graph names the file of a node only when its package has more nodes with that name.
+const nodeName = node => node.file ? `${node.name} (${node.file})` : node.name;
+
 function endpointName(item) {
   if (item.name === null) return `<span class="warn">unresolved</span> ${code(item.name_expression)}`;
   return select('channel', channelKey(item), item.name);
@@ -94,7 +97,7 @@ const views = {
   },
   node: {
     find: id => nodes.get(id),
-    title: node => ['Node', node.name],
+    title: node => ['Node', nodeName(node)],
     sections: [nodeDescription, nodeImplementation, nodeEndpoints, nodeInstances, nodeCode],
   },
   launch: {
@@ -157,7 +160,7 @@ function unattributedEndpoints() {
 
 function packageNodes(name) {
   const members = graph.nodes.filter(node => node.package === name);
-  return section('Nodes', members.map(node => select('node', node.id, node.name))) || '<p>No nodes found in this package.</p>';
+  return section('Nodes', members.map(node => select('node', node.id, nodeName(node)))) || '<p>No nodes found in this package.</p>';
 }
 
 function nodeImplementation(node) {
@@ -539,7 +542,7 @@ function runSearch() {
   results.innerHTML = `<p>${count}</p>`
     + section('Topics, services and actions', foundChannels.map(([key, channel]) =>
       `${select('channel', key, channel.name)} <small>${escape(channel.kind)}</small>`))
-    + section('Nodes', foundNodes.map(node => `${select('node', node.id, node.name)} <small>${escape(node.package)}</small>`))
+    + section('Nodes', foundNodes.map(node => `${select('node', node.id, nodeName(node))} <small>${escape(node.package)}</small>`))
     + section('Unresolved names', unresolved.map(item =>
       `${select(item.node ? 'node' : 'unattributed', item.node ?? '', item.name_expression)} <small>${escape(item.node ?? 'no known node')}</small>`))
     + section('Packages', foundPackages.map(name => select('package', name, name)))

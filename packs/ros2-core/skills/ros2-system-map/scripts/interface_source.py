@@ -52,14 +52,15 @@ def cpp_interface(expression: Expression, aliases: dict[str, list[Alias]], graph
             return None
         known = aliases.get(text, [])
         cls = file.at(file.classes, position)
+        owner = graph.key(file, cls)
         local = [item for item in known if item.file is file and item.scope and item.scope[0] <= position < item.scope[1]]
         smallest = min((item.scope[1] - item.scope[0] for item in local), default=0)
         same_package = [item for item in known if item.file.package == file.package
                         and (item.file is file or item.file.path.suffix in {".h", ".hpp"})]
         for level in ([item for item in local if item.scope[1] - item.scope[0] == smallest],
-                      [item for item in same_package if cls and item.owner == cls],
+                      [item for item in same_package if cls and item.owner == cls and graph.key(item.file, cls) == owner],
                       [item for item in known if cls and item.owner
-                       and graph.descends((file.package, cls), (item.file.package, item.owner))],
+                       and graph.descends(owner, graph.key(item.file, item.owner))],
                       [item for item in same_package if item.file is file and not item.scope],
                       [item for item in same_package if not item.scope]):
             if level:

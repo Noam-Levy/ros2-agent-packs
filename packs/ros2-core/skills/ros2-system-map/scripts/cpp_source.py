@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ CPP_CONSTANT = re.compile(
     r'\bconst(?:expr)?\b[^;={}()"]*?\b(\w+)\s*(?:\[\s*\])?\s*'
     r'(?:=\s*"([^"\\]*)"|\{\s*"([^"\\]*)"\s*\}|\(\s*"([^"\\]*)"\s*\))\s*;'
     r'|#[ \t]*define[ \t]+(\w+)[ \t]+"([^"\\]*)"[ \t]*(?=\n|$)')
+CPP_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\s*[\"<]([^\">]+)[\">]", re.MULTILINE)
 CPP_DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.MULTILINE)
 # A quote after a hex digit is a C++ digit separator (1'000), not a character literal.
 CPP_COMMENT_OR_LITERAL = re.compile(
@@ -153,6 +155,7 @@ class CppFile:
     classes: list[tuple[int, int, int, str]] = field(default_factory=list)
     functions: list[tuple[int, int, int, CppFunction]] = field(default_factory=list)
     variables: list[tuple[int, int, int, str, str]] = field(default_factory=list)
+    included: set[Path] = field(default_factory=set)  # source files that this file includes, also through others
 
     def __post_init__(self) -> None:
         self.blocks = cpp_blocks(self.code)
@@ -176,6 +179,10 @@ class CppFile:
                 scope = min(((end - start, start, end) for _, start, end, _ in self.blocks
                              if start <= match.start() < end), default=scope)
             self.variables.append((*scope, assigned or constructed, name))
+
+    def sees(self, other: CppFile, text: str = "") -> bool:
+        """Tell whether this file includes the other one, or is a header that the other one includes."""
+        return other.path in self.included or self.path.suffix in {".h", ".hpp"} and self.path in other.included
 
     def function(self, start: int, end: int) -> CppFunction | None:
         """Parse the function signature in the block header code[start:end]."""
@@ -254,6 +261,29 @@ class CppFile:
             yield match.group(1), "?" if rest.endswith((".", "->")) else text, template, parsed[0], match.start()
 
 
+def link_includes(files: list[CppFile]) -> None:
+    """Set the files that each file includes, directly or through other files."""
+    paths = {os.path.normpath(file.path): file for file in files}
+    named: dict[str, list[CppFile]] = {}
+    for file in files:
+        named.setdefault(file.path.name, []).append(file)
+    direct: dict[Path, list[CppFile]] = {}
+    for file in files:
+        direct[file.path] = []
+        for name in CPP_INCLUDE.findall(file.source):
+            beside = paths.get(os.path.normpath(file.path.parent / name))
+            found = [beside] if beside else [item for item in named.get(name.split("/")[-1], ())
+                                             if item.path.as_posix().endswith("/" + name)]
+            direct[file.path] += [item for item in found if item.package == file.package] or found
+    for file in files:
+        pending = list(direct[file.path])
+        while pending:
+            item = pending.pop()
+            if item.path not in file.included:
+                file.included.add(item.path)
+                pending.extend(direct[item.path])
+
+
 def cpp_reference(text: str) -> str:
     """Reduce `this->node_.get()`, `*node_` or `node_->` to the variable that names the node."""
     text = re.sub(r"\s|^[&*]+|(?:\.|->)$|\.get\(\)$|(?:->|\.)?get_node_base_interface\(\)$", "", text)
@@ -278,7 +308,7 @@ def redeclared(name: str, source: str) -> bool:
     return any(match.group(1) != "return" for match in re.finditer(pattern, CPP_CONSTANT.sub("", source)))
 
 
-def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
+def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
     headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
     all_constants = cpp_constants(headers)
     found: list[Endpoint] = []
@@ -300,8 +330,9 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         return None
 
     def owner(file: CppFile, position: int, reference: str) -> str | None:
-        name = file.at(file.classes, position) if reference in SELF else file.node_variable(reference, position)
-        return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
+        if reference in SELF:
+            return node_ids.get(graph.key(file, file.at(file.classes, position)))
+        return node_ids.get((file.path, file.node_variable(reference, position)))
 
     def add(file: CppFile, position: int, kind: str, role: str, interface: str | Expression | None,
             expression: str, node: str | None, qos: str | Expression | None = None) -> None:
@@ -401,10 +432,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
     direct_calls = list(found)
     free_functions = {(file.package, item[3].name) for file in files for item in file.functions
                       if not file.at(file.classes, item[1] + 1)}
-    overloads: dict[tuple[str, str | None, str], set[int]] = {}
+    overloads: dict[tuple, set[int]] = {}
     for file in files:
         for _, start, _, function in file.functions:
-            overloads.setdefault((file.package, file.at(file.classes, start + 1), function.name), set()).add(len(function.parameters))
+            overloads.setdefault((graph.key(file, file.at(file.classes, start + 1)), function.name), set()).add(len(function.parameters))
     for endpoint in found:
         file = endpoint.file
         function = file.at(file.functions, endpoint.position)
@@ -413,7 +444,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 or endpoint.expression in function.changed:
             continue
         index = function.parameters.index(endpoint.expression)
-        key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role,
+        owned = graph.key(file, cls)
+        key = (owned, function.name, index, endpoint.kind, endpoint.role,
                endpoint.interface and endpoint.interface.text, written_by(endpoint.qos),
                # One variable can have different settings at two places.
                endpoint.position if endpoint.qos and re.fullmatch(r"[A-Za-z_]\w*", str(endpoint.qos.text)) else None)
@@ -433,7 +465,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
                 caller = other.at(other.classes, position)
                 if cls and not (cpp_reference(qualifier) in SELF
-                                and graph.descends((other.package, caller), (file.package, cls))):
+                                and graph.descends(graph.key(other, caller), owned)):
                     missed = missed or qualifier.endswith((".", "->", "?"))
                     continue
                 inside = other.at(other.functions, position)
@@ -442,7 +474,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 if not cls and (cpp_reference(qualifier) or other.package != file.package
                                 and (other.package, function.name) in free_functions):
                     continue
-                if len(args) != len(function.parameters) and len(args) in overloads.get((file.package, cls, function.name), ()):
+                if len(args) != len(function.parameters) and len(args) in overloads.get((owned, function.name), ()):
                     continue
                 interface = endpoint.interface
                 if interface and interface.text in function.template:

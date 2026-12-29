@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from cpp_qos import CppQos
-from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
+from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line, link_includes
 from executables import Implementations
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
@@ -44,14 +44,35 @@ def package_name(manifest: Path) -> str | None:
         return None
 
 
-def package_for(path: Path, root: Path) -> str:
+def package_folder(path: Path, root: Path) -> tuple[str, Path]:
     for parent in path.parents:
         manifest = parent / "package.xml"
         if manifest.is_file() and (name := package_name(manifest)):
-            return name
+            return name, parent
         if parent == root:
             break
-    return "(unpackaged)"
+    return "(unpackaged)", root
+
+
+def package_for(path: Path, root: Path) -> str:
+    return package_folder(path, root)[0]
+
+
+def node_records(declared: dict[tuple, tuple[CppFile | PyFile, int]], root: Path) -> dict[tuple, dict[str, object]]:
+    """Return the nodes. The id of a node names its file only when the package has more nodes with that name."""
+    alike: dict[tuple[str, str], list[CppFile | PyFile]] = {}
+    for (_, name), (file, _) in declared.items():
+        alike.setdefault((file.package, name), []).append(file)
+    records = {}
+    for (path, name), (file, line) in declared.items():
+        files, label = alike[file.package, name], None
+        if len(files) > 1:
+            labels = {item.path: item.path.relative_to(package_folder(item.path, root)[1]).as_posix() for item in files}
+            # Two packages can have the same name and the same layout.
+            label = labels[path] if len(set(labels.values())) == len(files) else path.relative_to(root).as_posix()
+        records[path, name] = {"id": f"{file.package}/{name}" + (f"@{label}" if label else ""), "name": name,
+                               "package": file.package, "file": label, "evidence": evidence(path, root, line)}
+    return records
 
 
 def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES | INTERFACE_SUFFIXES) -> list[Path]:
@@ -128,7 +149,6 @@ def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
 
 
 def extract(root: Path) -> dict[str, object]:
-    nodes: dict[str, dict[str, object]] = {}
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
@@ -156,36 +176,31 @@ def extract(root: Path) -> dict[str, object]:
             code = CPP_COMMENT_OR_LITERAL.sub(lambda m: blank(m.group()), source)
             cpp.append(CppFile(path, package, uncommented, CPP_DIRECTIVE.sub(lambda m: blank(m.group()), code)))
 
-    def add_node(file: CppFile | PyFile, name: str, line: int) -> None:
-        node_id = f"{file.package}/{name}"
-        nodes[node_id] = {"id": node_id, "name": name, "package": file.package,
-                          "evidence": evidence(file.path, root, line)}
-
-    graph = ClassGraph([(file.package, item.name, [file.full_name(base) for base in item.bases]) for file in python
-                        for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)])
-    keys = graph.nodes(PY_NODE_BASES)
+    link_includes(cpp)
+    # Node class or literal node name, by the file that declares it.
+    declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
+    python_graph = ClassGraph([(file, item.name, [file.full_name(base) for base in item.bases]) for file in python
+                               for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)])
+    keys = python_graph.nodes(PY_NODE_BASES)
     calls: list[PyCall] = []
     for file in python:
-        declared, used = python_scan(file, {name for package, name in keys if package == file.package})
+        found, used = python_scan(file, {name for path, name in keys if path == file.path})
         calls.extend(used)
-        for name, line in declared:
-            add_node(file, name, line)
-    found = python_endpoints(calls, set(nodes), graph)
+        declared.update({(file.path, name): (file, line) for name, line in found})
 
-    declarations = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or "")) for file in cpp
-                    for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
-    graph = ClassGraph([(file.package, name, bases) for file, _, name, bases in declarations])
+    classes = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or "")) for file in cpp
+               for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
+    graph = ClassGraph([(file, name, bases) for file, _, name, bases in classes])
     keys = graph.nodes(CPP_NODE_BASES)
-    cpp_ids = set()
-    for file, position, name, _ in declarations:
-        if (file.package, name) in keys:
-            add_node(file, name, find_line(file.source, position))
-            cpp_ids.add(f"{file.package}/{name}")
+    for file, position, name, _ in classes:
+        if (file.path, name) in keys:
+            declared[file.path, name] = file, find_line(file.source, position)
     for file in cpp:
         for match in CPP_NODE_VARIABLE.finditer(file.source):
-            add_node(file, match.group(4), find_line(file.source, match.start()))
-            cpp_ids.add(f"{file.package}/{match.group(4)}")
-    found.extend(cpp_endpoints(cpp, cpp_ids, graph))
+            declared[file.path, match.group(4)] = file, find_line(file.source, match.start())
+    nodes = node_records(declared, root)
+    node_ids = {key: str(node["id"]) for key, node in nodes.items()}
+    endpoints_found = python_endpoints(calls, node_ids, python_graph) + cpp_endpoints(cpp, node_ids, graph)
 
     markup = source_files(root, MARKUP_SUFFIXES)
     folders: dict[str, list[Path]] = {}
@@ -195,7 +210,7 @@ def extract(root: Path) -> dict[str, object]:
     launch = read_launch_files(root, python, folders, markup, unreadable)
     instances = [instance for file in launch for instance in file.instances]
     symbols = SymbolIndex(root, python, cpp)
-    implementations = Implementations(root, folders, python, cpp, symbols, set(nodes))
+    implementations = Implementations(root, folders, python, cpp, symbols, node_ids)
     instance_ids: Counter[str] = Counter()
     for instance in instances:
         implementations.link(instance)
@@ -208,7 +223,7 @@ def extract(root: Path) -> dict[str, object]:
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
-    for item in found:
+    for item in endpoints_found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
         interface = item.interface
         interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
@@ -255,7 +270,7 @@ def extract(root: Path) -> dict[str, object]:
             "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
                            for name, definitions in sorted(interfaces.items())],
             "launch_files": [file.record for file in launch], "instances": instances,
-            "symbols": symbols.records(set(nodes)),
+            "symbols": symbols.records(node_ids),
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
 
 
