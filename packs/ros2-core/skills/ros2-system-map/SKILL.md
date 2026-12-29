@@ -158,7 +158,7 @@ A job of the user, for example after each merge, can make the map with the same 
 
 - **Inputs:** the source root, the output path, `--environment <name>`, and `--earlier <page>` when there is one. `--external-sources` is optional, as in an interactive run.
 - **Outputs:** the HTML page, and with `--undescribed <file>` the list of symbols without a description. Warnings go to standard error and do not change the exit status.
-- `--require-descriptions` makes a missing description a failure. The message gives the number and the file with the list. No page is written then, and a page that is already at the output path is not changed. The files of `--undescribed` and `--external-uses` are still written.
+- `--require-descriptions` makes a missing description a failure. The message gives the number, and the file with the list or the option that writes it. No page is written then, and a page that is already at the output path is not changed. The files of `--undescribed` and `--external-uses` are still written.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -186,7 +186,7 @@ cp map.html earlier.html                                              # 5. keep 
 - Step 2 follows [Describe the symbols](#describe-the-symbols). When `todo.json` is `[]`, the model has nothing to do.
 - Step 1 also writes `map.html`, which can be incomplete. Publish only after step 3 succeeds.
 - Keep `earlier.html` where the next run can get it. If it is lost, the next run describes all symbols again and shows no changes.
-- A shallow checkout and a detached HEAD are enough: the map records the commit that is checked out. When git gives no commit, the command warns and the page shows `no known commit`. The usual cause is a checkout that belongs to another user, which git refuses to read. Run the job as the owner, or let the job add the folder to git's `safe.directory`; the command does not change the git configuration.
+- A shallow checkout and a detached HEAD are enough: the map records the commit that is checked out. When git gives no commit, the command warns and the page shows `no known commit`. The usual cause is a checkout that belongs to another user, which git refuses to read. Run the job as the owner, or let the job run `git config --global --add safe.directory <folder>` in its own environment. The command does not change the git configuration, and it ignores settings in `GIT_` variables.
 - Source links are relative to the page, not links to a hosting site. They work only when the source tree is published at the same place relative to the page. All other parts of the page work alone.
 
 ## Launch configuration
