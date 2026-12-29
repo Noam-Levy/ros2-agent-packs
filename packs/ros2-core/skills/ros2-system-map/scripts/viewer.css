@@ -67,6 +67,7 @@ section { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-ro
 #canvas .node text { font-weight: 600; }
 #canvas .node .sub { font-size: 11px; font-weight: 400; fill: var(--muted); }
 #canvas .node .warn { font-size: 11px; fill: var(--warn); font-weight: 600; }
+.node.external rect { stroke-dasharray: 5 3; }
 .package rect { fill: var(--frame); stroke: var(--border); }
 #canvas .package text { font-weight: 600; fill: var(--muted); }
 .channel rect { fill: var(--kind-fill); stroke: var(--kind); stroke-width: 1.25; }
@@ -132,6 +133,7 @@ code, .source { font: 12px var(--mono); }
 a, .link { color: var(--link); }
 .link { padding: 2px 0; border: 0; background: none; font: 13px var(--mono); text-align: left; overflow-wrap: anywhere; }
 .link:hover { text-decoration: underline; }
+span.external { padding: 0 6px; border: 1px dashed var(--node-border); border-radius: 4px; font-size: 12px; color: var(--muted); }
 .chip { padding: 1px 7px; border-radius: 4px; font-size: 12px; color: var(--kind); background: var(--kind-fill); white-space: nowrap; }
 .warn { font-size: 13px; color: var(--warn); font-weight: 600; }
 

@@ -1,6 +1,6 @@
 ---
 name: ros2-system-map
-description: Build and explore an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, and code symbols in selected source trees.
+description: Build and explore an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, code symbols, and used external packages in selected source trees.
 ---
 
 # ROS 2 system map
@@ -37,7 +37,7 @@ The static extractor recognizes:
 
 Each node implementation is one node. A node id is `package/Name`. When a package declares the same name in more than one file, each id also has the file, relative to the package: `package/Name@src/file.cpp`, and `file` holds that path. Adding or removing such a file can therefore change the id of the other node. Members that a source file implements belong to the class in the header that it includes; if two classes are possible, the endpoints are in `unattributed`.
 
-A topic, service, or action name is resolved when it is a string literal or a constant that has one value in the source. For every other expression, `name` is `null` and `name_expression` holds the source text. Endpoints are associated with their containing class or node variable when the source structure supports that relationship. Other endpoints, such as a plugin that uses its parent's node, are listed in `unattributed`. An interface name is normalised to a form such as `std_msgs/msg/String` in `interface_type` when the source states it in full, imports it, or gives it one `using` or `typedef` alias. Otherwise `interface_type` is `null` and `interface` holds the source text. The top-level `interfaces` list holds the text of each definition in the source root; an interface without a definition there is `external`.
+A topic, service, or action name is resolved when it is a string literal or a constant that has one value in the source. For every other expression, `name` is `null` and `name_expression` holds the source text. Endpoints are associated with their containing class or node variable when the source structure supports that relationship. Other endpoints, such as a plugin that uses its parent's node, are listed in `unattributed`. An interface name is normalised to a form such as `std_msgs/msg/String` in `interface_type` when the source states it in full, imports it, or gives it one `using` or `typedef` alias. Otherwise `interface_type` is `null` and `interface` holds the source text. The top-level `interfaces` list holds the text of each definition in the source root; an interface without a definition there is `external`. An external interface has a definition only when you supply its file; see [External packages](#external-packages).
 
 Each topic endpoint has `qos.settings`. Each setting has a value, its source text and location, and a provenance:
 
@@ -49,6 +49,68 @@ Each topic endpoint has `qos.settings`. Each setting has a value, its source tex
 
 The embedded graph records both a schema version and renderer version.
 
+## External packages
+
+A package is external when the selected source uses it but does not contain it. The command makes no network request. You read the used files on the hosting site, and the command adds them to the map. Do this before you describe the symbols.
+
+1. Write the report:
+
+   ```bash
+   python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --external-uses uses.json
+   ```
+
+   - `packages[].uses`: each interface, executable, component, launch file, parameter file, or package folder that is used, with its `places`. For an interface, `places` has one place in each file. `interface header` means that the source includes the header but does not write the type name.
+   - `packages[].versions`: candidates from `package.xml`, `find_package`, `.repos` files, `.gitmodules`, and CMake `FetchContent` or `ExternalProject`. `conflict` is true when two of them cannot hold together; declarations with different `condition` attributes are not compared. Only files in the source root are read.
+   - `repositories`: every repository in a dependency file. One repository can hold several packages, so match the other packages by hand. A submodule has its commit in git: `git -C <repository> ls-tree HEAD <path>`.
+   - `unresolved`: uses whose package name depends on a launch argument or expression.
+2. Ask the user which packages to read, and confirm the repository and the revision of each one. Show all candidates with their files, and name each conflict. If there is no candidate, propose the branch of the target ROS distribution and say that it is your proposal. Never select a revision silently. Do not send names from a private workspace to a hosting site or a search engine; request only the confirmed repository.
+3. Resolve the revision to a full commit hash:
+
+   ```bash
+   gh api "repos/<owner>/<repo>/commits/<revision>" --jq .sha
+   git ls-remote <url> <revision> "<revision>^{}"   # other hosts; for an annotated tag, use the ^{} line
+   ```
+
+4. Read single files at that commit. Do not clone. List the files, then fetch only what the report names:
+
+   ```bash
+   gh api "repos/<owner>/<repo>/git/trees/<commit>?recursive=1" --jq '.tree[].path'
+   gh api -H "Accept: application/vnd.github.raw" "repos/<owner>/<repo>/contents/<path>?ref=<commit>" > <file>
+   curl -fsSL "https://raw.githubusercontent.com/<owner>/<repo>/<commit>/<path>" -o <file>   # public, without gh
+   ```
+
+   - Always: the `package.xml` of the package.
+   - For an interface: its `.msg`, `.srv`, or `.action` file.
+   - For an executable or component: `CMakeLists.txt` or `setup.py`, and the source and header files of that node.
+   - For a launch file or parameter file: that file.
+5. Save the files in a new temporary directory outside the source root, one folder for each package, with the same paths as in the package. Add `sources.json`:
+
+   ```json
+   {
+     "geometry_msgs": {
+       "url": "https://github.com/ros2/common_interfaces",
+       "commit": "<full commit hash>",
+       "package_url": "https://github.com/ros2/common_interfaces/blob/<full commit hash>/geometry_msgs"
+     }
+   }
+   ```
+
+   `package_url` is the web page of the package folder at that commit. The command makes each link from it: `<package_url>/<path>#L<line>`. On GitHub, use `/blob/` as shown.
+6. Run the command with `--external-sources <directory>`, and add this option to every later command for this map. The command refuses bad input with the reason. With `--external-uses`, the new report shows what is still not read. A use whose places all have a `url` is in an external file, such as `Vector3` in `Twist.msg`. Read these only when the user wants to go deeper.
+7. Delete the temporary directory after the last run. The page does not need it.
+
+**Temporary copy.** If single files cannot be read, or the user wants the full package, ask the user before you clone. State the repository, the commit, and the temporary location. After consent, make the copy outside the source root, treat it as read-only, and do not build or run anything in it:
+
+```bash
+git init -q <copy> && git -C <copy> fetch -q --depth 1 <url> <commit> && git -C <copy> checkout -q FETCH_HEAD
+```
+
+Copy the package folder from it to the directory of step 5, without `.git`. Delete the copy and the directory after the map is made, also when a step fails.
+
+**No consent or no access.** Do nothing for that package. The map shows it as external and not read, with its uses. Report it like that; do not describe its content from memory.
+
+In the map, everything from an external file is marked external, its path starts with `external:<package>/`, and its links go to the hosting site at the commit. The test code rule also applies to external files. `packages` holds only the packages of the source root, and `external_packages` holds the others. External nodes are joined to the source root by launch files, topics, services, and actions only. A class in the source root that inherits from an external node class is still not recognized as a node.
+
 ## Describe the symbols
 
 The script does not call a model. You, the agent that runs this skill, write one concise description for each function and class. A map is complete only when the command reports `0 of N symbols have no description`.
@@ -59,7 +121,7 @@ The script does not call a model. You, the agent that runs this skill, write one
    python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --undescribed todo.json
    ```
 
-   Each entry has `id`, `kind`, `name`, `path` (relative to the source root), `line`, and `end_line`.
+   Each entry has `id`, `kind`, `name`, `path` (relative to the source root), `line`, and `end_line`. A path that starts with `external:<package>/` is in the folder of that package in the `--external-sources` directory. The symbols of external files that you supplied need a description too.
 2. Take a batch of about 50 entries from `todo.json`, and keep the entries of one file together. Read the source lines of each entry. Write one sentence that says what the symbol does, from the source and not from its name alone. Save the batch as a JSON object in a new file: `{"<id>": "<description>"}`. Use plain text; the page shows markup as text.
 3. Run the command again with all batches so far. `todo.json` then holds only the remaining symbols:
 
@@ -90,8 +152,8 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 - The canvas draws each shared topic, service or action once, between its endpoints, so many publishers and subscribers do not hide each other. Nodes without connections are below, grouped by package.
 - Select a node to see its description, package, implementation evidence, endpoints, node instances from launch files, and code. Select a topic to see all its endpoints and connections. Select a line, or a connection in the panel, to see its two endpoints, findings, interface definition, QoS settings, and source evidence. Service and action lines go from client to server.
 - The overview lists each connection that has an error or a warning, and its topic shows the number on the canvas.
-- The Launch files and Code buttons above the details panel list all launch files and all functions and classes.
-- Search finds nodes, packages, topics, services, actions, launch files, node instances, functions and classes by name, also those without a connection. The Help button lists the mouse and keyboard controls.
+- The Launch files, Code, and External packages buttons above the details panel list all launch files, all functions and classes, and all external packages with their uses, version candidates, and origin.
+- Search finds nodes, packages, the used parts of external packages, topics, services, actions, launch files, node instances, functions and classes by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Two endpoints of the same node are listed on the node but not connected. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - Each connection has `findings`. An `error` means that the endpoints cannot communicate: incompatible QoS by the DDS request/offered rules, or different interface types with the same name. A `warning` means compatible QoS with unequal settings, which includes a different history depth. An `incomplete` finding names the facts that are missing; do not report it as an error or as compatible.

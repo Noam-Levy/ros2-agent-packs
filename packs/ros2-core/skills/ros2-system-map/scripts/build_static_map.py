@@ -16,6 +16,7 @@ from xml.parsers.expat import ExpatError
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
 from executables import Implementations
+from external_source import ExternalPackages, ExternalSourceError, Tree, read_sources
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile
@@ -24,7 +25,7 @@ from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph, evidence, read_source
+from ros_source import ClassGraph, evidence, map_evidence, read_source
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, reusable, undescribed
 
@@ -114,7 +115,38 @@ def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
     return [finding for finding in findings if finding]
 
 
-def extract(root: Path) -> dict[str, object]:
+def connect(endpoints: list[dict[str, object]]) -> list[dict[str, object]]:
+    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for endpoint in endpoints:
+        # A private name depends on the runtime node name, which is not known here.
+        if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
+            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
+    connections = []
+    for (kind, name), group in sorted(groups.items()):
+        source_role, target_role = DIRECTIONS[kind]
+        for source in (e for e in group if e["role"] == source_role):
+            for target in (e for e in group if e["role"] == target_role):
+                if source["node"] != target["node"]:
+                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
+                                        "source": source["id"], "target": target["id"],
+                                        "findings": connection_findings(source, target)})
+    return connections
+
+
+def extract(root: Path, external: Path | None = None) -> dict[str, object]:
+    """Return the graph of the selected source, with the external packages whose files are in `external`."""
+    sources = read_sources(external, root.resolve()) if external else []
+    selected = read_tree(root)
+    ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources])
+    graph = selected.graph
+    graph["connections"] = connect(graph["endpoints"])
+    graph["nodes"].sort(key=lambda n: str(n["id"]))
+    graph["endpoints"].sort(key=lambda e: str(e["id"]))
+    graph["unattributed"].sort(key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))
+    return graph
+
+
+def read_tree(root: Path) -> Tree:
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
@@ -225,28 +257,14 @@ def extract(root: Path) -> dict[str, object]:
         else:
             unattributed.append(endpoint)
 
-    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for endpoint in endpoints:
-        # A private name depends on the runtime node name, which is not known here.
-        if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
-            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
-    connections = []
-    for (kind, name), group in sorted(groups.items()):
-        source_role, target_role = DIRECTIONS[kind]
-        for source in (e for e in group if e["role"] == source_role):
-            for target in (e for e in group if e["role"] == target_role):
-                if source["node"] != target["node"]:
-                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
-                                        "source": source["id"], "target": target["id"],
-                                        "findings": connection_findings(source, target)})
-    return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
-            "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
-            "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
-            "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
-                           for name, definitions in sorted(interfaces.items())],
-            "launch_files": [file.record for file in launch], "instances": instances,
-            "symbols": symbols.records(node_ids),
-            "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
+    graph = {"schema_version": 3, "renderer_version": RENDERER_VERSION,
+             "packages": sorted(packages), "nodes": list(nodes.values()), "endpoints": endpoints,
+             "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
+                            for name, definitions in sorted(interfaces.items())],
+             "launch_files": [file.record for file in launch], "instances": instances,
+             "symbols": symbols.records(node_ids), "unattributed": unattributed}
+    known = {*folders, *(name for path in tests if path.name == "package.xml" and (name := package_name(path)))}
+    return Tree(root, graph, implementations, python, cpp, known)
 
 
 def read_descriptions(paths: list[Path]) -> dict[str, str]:
@@ -286,13 +304,12 @@ def read_earlier(path: Path) -> list[dict[str, object]]:
 
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
     """Return the graph with every evidence path made relative to the folder of the page."""
-    if isinstance(item, list):
-        return [relative_to_page(value, root, folder) for value in item]
-    if not isinstance(item, dict):
-        return item
-    if item.keys() == {"path", "line"}:
-        return {"path": Path(os.path.relpath(root / str(item["path"]), folder)).as_posix(), "line": item["line"]}
-    return {key: relative_to_page(value, root, folder) for key, value in item.items()}
+    return map_evidence(item, lambda place: {
+        **place, "path": Path(os.path.relpath(root / str(place["path"]), folder)).as_posix()})
+
+
+def write_json(path: Path, content: object) -> None:
+    path.write_text(json.dumps(content, indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
 
 
 def main() -> None:
@@ -305,6 +322,10 @@ def main() -> None:
                         help="earlier page of this source tree; the descriptions of unchanged symbols are reused")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
+    parser.add_argument("--external-uses", type=Path, metavar="JSON",
+                        help="write the external packages that the source uses, with version candidates, to this file")
+    parser.add_argument("--external-sources", type=Path, metavar="DIR",
+                        help="fetched files of external packages, one folder for each package, with their sources.json")
     args = parser.parse_args()
     root = args.source.resolve()
     if not root.is_dir():
@@ -314,15 +335,21 @@ def main() -> None:
         earlier = read_earlier(args.earlier) if args.earlier else []
     except ValueError as error:
         parser.error(str(error))
-    graph = extract(root)
+    try:
+        graph = extract(root, args.external_sources)
+    except ExternalSourceError as error:
+        parser.error(str(error))
     symbols, instances = graph["symbols"], graph["instances"]
     reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
     for symbol_id in describe(symbols, {**reused, **descriptions}):
         print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
+    packages = graph["external_packages"]
+    if args.external_uses:
+        write_json(args.external_uses, {"packages": packages, "unresolved": graph["external_unresolved"],
+                                        "repositories": graph["dependency_repositories"]})
     if args.undescribed:
-        args.undescribed.write_text(json.dumps(missing, indent=1, ensure_ascii=False), encoding="utf-8",
-                                    errors="backslashreplace")
+        write_json(args.undescribed, missing)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8",
@@ -330,6 +357,7 @@ def main() -> None:
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
+    print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
     if args.earlier:
         print(f"{len(reused)} descriptions reused from {args.earlier}")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")

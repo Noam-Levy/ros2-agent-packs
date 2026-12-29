@@ -107,7 +107,7 @@ def is_test_root(root: Path) -> bool:
 
 
 def source_files(root: Path, suffixes: set[str]) -> tuple[list[Path], list[Path]]:
-    """Return the files to read and the test code, in a stable order.
+    """Return the files to read and the test code, in a stable order. A full file name can stand for a suffix.
 
     Directory links are followed, and each directory is read once.
     """
@@ -120,7 +120,7 @@ def source_files(root: Path, suffixes: set[str]) -> tuple[list[Path], list[Path]
             continue
         seen.add(real)
         children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in suffixes)
+        files.extend(Path(directory, name) for name in names if name in suffixes or Path(name).suffix in suffixes)
     files = sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
     if is_test_root(root):
         return files, []

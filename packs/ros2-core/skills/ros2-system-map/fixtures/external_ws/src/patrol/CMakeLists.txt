@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.8)
+project(patrol)
+find_package(ament_cmake REQUIRED)
+find_package(geometry_msgs 4.0 REQUIRED)
+add_executable(patrol src/patrol.cpp)
+ament_package()
