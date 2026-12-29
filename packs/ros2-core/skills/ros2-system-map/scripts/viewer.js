@@ -65,7 +65,7 @@ const views = {
   overview: {
     find: () => graph,
     title: () => ['Map', 'Overview'],
-    sections: [overviewCounts, overviewPackages],
+    sections: [overviewCounts, overviewFindings, overviewPackages],
   },
   unattributed: {
     find: () => graph,
@@ -90,7 +90,7 @@ const views = {
   connection: {
     find: index => links[index],
     title: link => [`${title(link.kind)} connection`, link.name],
-    sections: [connectionEnds],
+    sections: [connectionFindings, connectionEnds, connectionInterface, connectionQos],
   },
 };
 
@@ -138,12 +138,69 @@ function channelEndpoints(channel) {
 
 function channelConnections(channel) {
   return section('Connections', channel.links.map(link =>
-    select('connection', link.index, `${link.from.node}:${link.from.evidence.line} → ${link.to.node}:${link.to.evidence.line}`)));
+    select('connection', link.index, `${link.from.node}:${link.from.evidence.line} → ${link.to.node}:${link.to.evidence.line}`)
+    + findingsOf(link).map(item => ` ${levelLabel(item.level)}`).join('')));
 }
 
 function connectionEnds(link) {
   return `<p>${select('channel', channelKey(link), `All endpoints of ${link.name}`)}</p>`
     + list([link.from, link.to].map(item => endpointItem(item, endpointNode)));
+}
+
+// Findings, interfaces and QoS of a connection
+
+const levels = {error: ['error', 'Error'], warning: ['warn', 'Warning'], incomplete: ['meta', 'Not established']};
+const findingsOf = link => link.findings ?? [];
+const levelLabel = level => `<span class="${(levels[level] ?? levels.incomplete)[0]}">${escape((levels[level] ?? ['', level])[1])}</span>`;
+
+function overviewFindings() {
+  const entries = level => links.flatMap(link => findingsOf(link).filter(item => item.level === level).map(item =>
+    `${select('connection', link.index, link.name)} <small>${escape(link.from.node)} → ${escape(link.to.node)}</small>
+    <div class="meta">${escape(item.message)}</div>`));
+  const folded = (items, text) => items.length ? `<details><summary>${items.length} ${text}</summary>${list(items)}</details>` : '';
+  return section('Errors: these cannot communicate', entries('error'))
+    + folded(entries('warning'), 'with a warning: compatible, but the QoS is not equal')
+    + folded(entries('incomplete'), 'not established from source');
+}
+
+function connectionFindings(link) {
+  return findingsOf(link).map(item =>
+    `<div class="finding ${(levels[item.level] ?? levels.incomplete)[0]}">${levelLabel(item.level)}<br>${escape(item.message)}</div>`).join('');
+}
+
+function interfaceDefinition(item) {
+  if (!item.interface_type) return `<p>${code(item.interface ?? 'unknown type')}: the source does not establish this ${escape(item.role)} type.</p>`;
+  const found = (graph.interfaces ?? []).find(entry => entry.name === item.interface_type);
+  if (!found || found.external) return `<p>${code(item.interface_type)}: external. Its definition is not in the selected source.</p>`;
+  return found.definitions.map(entry => `<p>${code(found.name)}</p><pre>${escape(entry.content)}</pre>${source(entry.evidence)}`).join('');
+}
+
+function connectionInterface({from, to}) {
+  const same = from.interface_type && from.interface_type === to.interface_type;
+  return '<h3>Interface</h3>' + (same ? [from] : [from, to]).map(interfaceDefinition).join('');
+}
+
+const provenance = {explicit: 'written in source', profile: 'from a named profile', default: 'ROS default',
+  unknown: 'not established', 'not used': 'not used with keep_all'};
+
+function qosSettings(item) {
+  const rows = Object.entries(item.qos.settings).map(([name, setting]) => {
+    const value = setting.value === null ? (setting.provenance === 'unknown' ? 'unknown' : '–')
+      : typeof setting.value === 'number' && name !== 'depth' ? `${setting.value} s` : setting.value;
+    const {source: written, evidence, provenance: origin} = setting;
+    // The endpoint already links its own line and shows its own expression.
+    const text = origin === 'default' || written === item.qos.expression ? '' : `: ${code(written || 'no QoS argument')}`;
+    const place = origin === 'default' || evidence.path === item.evidence.path && evidence.line === item.evidence.line
+      ? '' : `<br>${source(evidence)}`;
+    return `<tr><th scope="row">${escape(name.replaceAll('_', ' '))}</th><td>${code(value)}<div class="meta">
+      ${escape(provenance[origin] ?? origin)}${text}${place}</div></td></tr>`;
+  });
+  return `<h3>${escape(title(item.role))} QoS</h3><p>${item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
+    <table class="settings">${rows.join('')}</table>`;
+}
+
+function connectionQos({from, to}) {
+  return [from, to].filter(item => item.qos).map(qosSettings).join('');
 }
 
 // Selection and highlight

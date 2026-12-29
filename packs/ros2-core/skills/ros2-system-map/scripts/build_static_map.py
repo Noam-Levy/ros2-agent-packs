@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a small, deterministic, offline ROS 2 topic map from source files."""
+"""Build a small, deterministic, offline ROS 2 map from source files."""
 
 from __future__ import annotations
 
@@ -10,15 +10,21 @@ import sys
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 from xml.etree import ElementTree
 
+from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
+from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
+from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph
 
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
+DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
 
 
 @lru_cache(maxsize=None)
@@ -51,7 +57,7 @@ def source_files(root: Path) -> list[Path]:
             continue
         seen.add(real)
         children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES)
+        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES | INTERFACE_SUFFIXES)
     return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
@@ -59,16 +65,27 @@ def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
     return {"path": path.relative_to(root).as_posix(), "line": line}
 
 
+def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
+    findings = [interface_finding(source, target)]
+    if source["kind"] == "topic":
+        findings.append(compare(source["qos"]["settings"], target["qos"]["settings"]))
+    return [finding for finding in findings if finding]
+
+
 def extract(root: Path) -> dict[str, object]:
     nodes: dict[str, dict[str, object]] = {}
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
+    interfaces: dict[str, list[dict[str, object]]] = {}
     for path in source_files(root):
         source = path.read_text(errors="replace")
         package = package_for(path, root)
         packages.add(package)
-        if path.suffix == ".py":
+        if path.suffix in INTERFACE_SUFFIXES:
+            interfaces.setdefault(interface_name(path, package), []).append(
+                {"content": source, "evidence": evidence(path, root, 1)})
+        elif path.suffix == ".py":
             try:
                 file = PyFile(path, package, ast.parse(source))
                 python_scan(file, set())
@@ -112,15 +129,30 @@ def extract(root: Path) -> dict[str, object]:
             cpp_ids.add(f"{file.package}/{match.group(4)}")
     found.extend(cpp_endpoints(cpp, cpp_ids, graph))
 
+    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
     for item in found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
-        endpoint = {"kind": "topic", "role": item.role, "name": item.topic, "name_expression": item.expression,
-                    "interface": item.interface, "evidence": evidence(item.file.path, root, line)}
+        interface = item.interface
+        interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
+                                        else cpp_interface(interface, aliases, graph))
+        if interface_type:
+            interfaces.setdefault(interface_type, [])
+        endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
+                    "interface": interface and interface.source,
+                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
+        if item.kind == "topic":
+            read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
+            settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
+            endpoint["qos"] = {"expression": item.qos.source or None if item.qos else None, "settings": {
+                key: {"value": settings[key].value, "provenance": settings[key].provenance, "source": settings[key].source,
+                      "evidence": evidence(settings[key].file.path, root, settings[key].line)} for key in SETTINGS}}
+            if settings["history"].value == "keep_all":
+                endpoint["qos"]["settings"]["depth"].update(value=None, provenance="not used")
         if item.node:
-            endpoint_id = f"{item.node}:{item.role}:{item.topic or item.expression}:{line}"
+            endpoint_id = f"{item.node}:{item.role}:{item.name or item.expression}:{line}"
             used_ids[endpoint_id] += 1
             if used_ids[endpoint_id] > 1:
                 endpoint_id += f"#{used_ids[endpoint_id]}"
@@ -128,24 +160,36 @@ def extract(root: Path) -> dict[str, object]:
         else:
             unattributed.append(endpoint)
 
-    topics: dict[str, list[dict[str, object]]] = {}
+    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
     for endpoint in endpoints:
         # A private name depends on the runtime node name, which is not known here.
         if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
-            topics.setdefault("/" + str(endpoint["name"]).lstrip("/"), []).append(endpoint)
+            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
     connections = []
-    for topic, topic_endpoints in sorted(topics.items()):
-        pubs = [e for e in topic_endpoints if e["role"] == "publisher"]
-        subs = [e for e in topic_endpoints if e["role"] == "subscriber"]
-        for pub in pubs:
-            for sub in subs:
-                if pub["node"] != sub["node"]:
-                    connections.append({"id": f"{pub['id']}->{sub['id']}", "kind": "topic", "name": topic,
-                                        "source": pub["id"], "target": sub["id"]})
+    for (kind, name), group in sorted(groups.items()):
+        source_role, target_role = DIRECTIONS[kind]
+        for source in (e for e in group if e["role"] == source_role):
+            for target in (e for e in group if e["role"] == target_role):
+                if source["node"] != target["node"]:
+                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
+                                        "source": source["id"], "target": target["id"],
+                                        "findings": connection_findings(source, target)})
     return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
+            "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
+                           for name, definitions in sorted(interfaces.items())],
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
+
+
+def relocate(item: object, move: Callable[[str], str]) -> None:
+    """Change the path of each evidence record in the graph, at any depth."""
+    children = item.items() if isinstance(item, dict) else enumerate(item) if isinstance(item, list) else ()
+    for key, child in children:
+        if key == "evidence":
+            item[key] = {**child, "path": move(child["path"])}
+        else:
+            relocate(child, move)
 
 
 def main() -> None:
@@ -159,11 +203,9 @@ def main() -> None:
     graph = extract(root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     output_parent = args.output.parent.resolve()
-    for item in [*graph["nodes"], *graph["endpoints"], *graph["unattributed"]]:
-        source_file = root / str(item["evidence"]["path"])
-        item["evidence"]["path"] = Path(os.path.relpath(source_file, output_parent)).as_posix()
+    relocate(graph, lambda path: Path(os.path.relpath(root / path, output_parent)).as_posix())
     args.output.write_text(render(graph), encoding="utf-8")
-    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} topic connections)")
+    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
 
 
 if __name__ == "__main__":

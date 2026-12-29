@@ -4,7 +4,7 @@
   --node: #ffffff; --node-border: #7b8698; --frame: #eaedf2;
   --topic: #1f5fbf; --topic-fill: #e5eefb; --service: #14724a; --service-fill: #e0f3e9;
   --action: #8a3ab0; --action-fill: #f4e8fa; --other: #596273; --other-fill: #eceff3;
-  --warn: #9a4300; --focus: #c2410c; --link: #1f5fbf;
+  --warn: #9a4300; --error: #b3261e; --focus: #c2410c; --link: #1f5fbf;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -13,7 +13,7 @@
     --node: #232935; --node-border: #7f8aa0; --frame: #191d25;
     --topic: #86b4ff; --topic-fill: #1c2f4d; --service: #6fd3a2; --service-fill: #17382a;
     --action: #d9a2f2; --action-fill: #3b2347; --other: #a3acbb; --other-fill: #2b313c;
-    --warn: #ffb169; --focus: #ffa04d; --link: #86b4ff;
+    --warn: #ffb169; --error: #ffb4ab; --focus: #ffa04d; --link: #86b4ff;
   }
 }
 .kind-topic { --kind: var(--topic); --kind-fill: var(--topic-fill); --dash: none; }
@@ -71,6 +71,8 @@ section { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-ro
 #canvas .package text { font-weight: 600; fill: var(--muted); }
 .channel rect { fill: var(--kind-fill); stroke: var(--kind); stroke-width: 1.25; }
 #canvas .channel text { font-size: 12px; }
+#canvas .channel .warn { fill: var(--warn); font-weight: 700; }
+#canvas .channel .error { fill: var(--error); font-weight: 700; }
 #canvas .channel .tag { font-weight: 700; fill: var(--kind); }
 .edge { fill: none; stroke: var(--kind); stroke-width: 1.5; stroke-dasharray: var(--dash); pointer-events: none; }
 .hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
@@ -132,6 +134,15 @@ a, .link { color: var(--link); }
 .link:hover { text-decoration: underline; }
 .chip { padding: 1px 7px; border-radius: 4px; font-size: 12px; color: var(--kind); background: var(--kind-fill); white-space: nowrap; }
 .warn { font-size: 13px; color: var(--warn); font-weight: 600; }
+
+.error { font-size: 13px; color: var(--error); font-weight: 600; }
+.finding { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid currentColor; font-size: 13px; }
+.settings { width: 100%; border-collapse: collapse; font-size: 13px; }
+.settings :is(th, td) { padding: 4px 6px 4px 0; border-top: 1px solid var(--border); text-align: left; vertical-align: top; font-weight: 400; }
+.settings th { width: 90px; overflow-wrap: normal; }
+details summary { cursor: pointer; }
+#details details { margin-top: 12px; }
+pre { margin: 6px 0; padding: 8px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--page); border-radius: 6px; }
 
 @media (max-width: 850px) {
   main { grid-template-columns: minmax(0, 1fr) 280px; }
