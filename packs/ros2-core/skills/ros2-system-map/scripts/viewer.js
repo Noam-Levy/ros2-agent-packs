@@ -157,10 +157,10 @@ function overviewFindings() {
   const entries = level => links.flatMap(link => findingsOf(link).filter(item => item.level === level).map(item =>
     `${select('connection', link.index, link.name)} <small>${escape(link.from.node)} → ${escape(link.to.node)}</small>
     <div class="meta">${escape(item.message)}</div>`));
-  const open = entries('incomplete');
+  const folded = (items, text) => items.length ? `<details><summary>${items.length} ${text}</summary>${list(items)}</details>` : '';
   return section('Errors: these cannot communicate', entries('error'))
-    + section('Warnings: these work, but their QoS is not equal', entries('warning'))
-    + (open.length ? `<details><summary>${counted(open.length, 'check')} not established from source</summary>${list(open)}</details>` : '');
+    + folded(entries('warning'), 'with a warning: compatible, but the QoS is not equal')
+    + folded(entries('incomplete'), 'not established from source');
 }
 
 function connectionFindings(link) {
@@ -187,9 +187,13 @@ function qosSettings(item) {
   const rows = Object.entries(item.qos.settings).map(([name, setting]) => {
     const value = setting.value === null ? (setting.provenance === 'unknown' ? 'unknown' : '–')
       : typeof setting.value === 'number' && name !== 'depth' ? `${setting.value} s` : setting.value;
+    const {source: written, evidence, provenance: origin} = setting;
+    // The endpoint already links its own line and shows its own expression.
+    const text = origin === 'default' || written === item.qos.expression ? '' : `: ${code(written || 'no QoS argument')}`;
+    const place = origin === 'default' || evidence.path === item.evidence.path && evidence.line === item.evidence.line
+      ? '' : `<br>${source(evidence)}`;
     return `<tr><th scope="row">${escape(name.replaceAll('_', ' '))}</th><td>${code(value)}<div class="meta">
-      ${escape(provenance[setting.provenance] ?? setting.provenance)}${setting.provenance === 'default' ? ''
-        : `: ${code(setting.source || 'no QoS argument')}<br>${source(setting.evidence)}`}</div></td></tr>`;
+      ${escape(provenance[origin] ?? origin)}${text}${place}</div></td></tr>`;
   });
   return `<h3>${escape(title(item.role))} QoS</h3><p>${item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
     <table class="settings">${rows.join('')}</table>`;

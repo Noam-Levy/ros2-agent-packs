@@ -546,8 +546,8 @@ class ContractBrowserTests(unittest.TestCase):
             click([...document.querySelectorAll('#details [data-select=connection]')].find(e => e.textContent === '/battery'));
             return {overview, details: text('#details'), tables: document.querySelectorAll('#details table').length};""")
         self.assertIn("Errors: these cannot communicate 2", result["overview"])
-        self.assertIn("Warnings: these work, but their QoS is not equal 1", result["overview"])
-        self.assertIn("1 check not established", result["overview"])
+        self.assertIn("1 with a warning", result["overview"])
+        self.assertIn("1 not established from source", result["overview"])
         for part in ("Incompatible QoS. reliability: offered best_effort, requested reliable", "float32 volts",
                      "robot_msgs/msg/Battery.msg:1", "Publisher QoS", "from a named profile: rclcpp::SensorDataQoS",
                      "Subscriber QoS", "written in source: ReliabilityPolicy.RELIABLE", "ROS default"):

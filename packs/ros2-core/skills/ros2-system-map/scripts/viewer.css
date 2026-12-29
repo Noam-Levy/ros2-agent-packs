@@ -139,6 +139,9 @@ a, .link { color: var(--link); }
 .finding { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid currentColor; font-size: 13px; }
 .settings { width: 100%; border-collapse: collapse; font-size: 13px; }
 .settings :is(th, td) { padding: 4px 6px 4px 0; border-top: 1px solid var(--border); text-align: left; vertical-align: top; font-weight: 400; }
+.settings th { width: 90px; overflow-wrap: normal; }
+details summary { cursor: pointer; }
+#details details { margin-top: 12px; }
 pre { margin: 6px 0; padding: 8px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--page); border-radius: 6px; }
 
 @media (max-width: 850px) {
