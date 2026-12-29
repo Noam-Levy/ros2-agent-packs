@@ -36,13 +36,13 @@ PROFILES = {
 @dataclass(frozen=True)
 class Setting:
     value: object
-    provenance: str  # explicit, profile, default or unknown
+    provenance: str
     source: str
     file: CppFile | PyFile
     line: int
 
 
-State = dict  # setting name -> Setting
+State = dict
 
 
 def profile(name: str, provenance: str, source: str, file: CppFile | PyFile, line: int) -> State:

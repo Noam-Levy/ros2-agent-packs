@@ -5,21 +5,25 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from cpp_source import CppFile, arguments, find_line
-from qos import DURATIONS, SETTINGS, SYSTEM_DEFAULT, Setting, State, join, policy, profile, seconds, unknown
+from cpp_source import CppFile, CppFunction, arguments, find_line
+from qos import DURATIONS, PROFILES, SETTINGS, SYSTEM_DEFAULT, Setting, State, join, policy, profile, seconds, unknown
 from ros_source import Expression
 
 
 CLASSES = {"SensorDataQoS": "sensor_data", "ParametersQoS": "parameters", "ServicesQoS": "services_default",
            "ParameterEventsQoS": "parameter_events", "RosoutQoS": "rosout_default",
            "SystemDefaultsQoS": "system_default", "ClockQoS": "sensor_data"}
-RMW_PROFILE = re.compile(r"(?:rmw|rcl|rcl_action)_qos_profile_(\w+)|rcl_action_qos_profile_(status_default)")
+RMW_PROFILE = re.compile(r"(?:rmw|rcl|rcl_(?=action_qos_profile_status))_?(?:(action)_)?qos_profile_(\w+)")
 FIXED = {"reliable": ("reliability", "reliable"), "best_effort": ("reliability", "best_effort"),
          "durability_volatile": ("durability", "volatile"), "transient_local": ("durability", "transient_local"),
          "keep_all": ("history", "keep_all")}
 INTEGER = r"(?:unsigned|int|long|(?:std::)?size_t|(?:std::)?u?int\d+_t)"
 UNITS = {"nanoseconds": 1e-9, "ns": 1e-9, "microseconds": 1e-6, "us": 1e-6, "milliseconds": 1e-3, "ms": 1e-3,
          "seconds": 1, "s": 1, "minutes": 60, "min": 60, "hours": 3600, "h": 3600}
+# Calls that do not change an argument. Other calls count as a change unless the source shows the function.
+READERS = re.compile(r"if|while|for|switch|return|create_\w+|advertise\w*|subscribe\w*|make_(?:shared|unique)|\w*QoS|QoSInitialization"
+                     r"|from_rmw|KeepLast|Subscriber|SubscriberFilter|static_cast|move|min|max|to_string|sizeof|RCLCPP_\w+"
+                     r"|declare_parameter|set_parameter|\w*Duration|(?:nano|micro|milli)?seconds|push_back|emplace_back|bind")
 NOT_TYPES = {"return", "else", "throw", "new", "delete", "case", "goto", "co_return", "co_yield", "co_await"}
 
 
@@ -50,6 +54,11 @@ def line_of(expression: Expression) -> int:
 
 class CppQos:
     def __init__(self, files: list[CppFile]) -> None:
+        self.known: dict[tuple, tuple[Expression, State | None]] = {}
+        self.functions: dict[str, list[CppFunction]] = {}
+        for file in files:
+            for *_, function in file.functions:
+                self.functions.setdefault(function.name, []).append(function)
         self.headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
 
     def visible(self, file: CppFile) -> list[CppFile]:
@@ -63,7 +72,7 @@ class CppQos:
         if level > 12:
             return nothing
         if kind == "qos" and not text:
-            return profile("default", "default", "rmw_qos_profile_default", file, line)
+            return self.defaults(file, line)
         if kind != "qos" and (value := self.literal(text, kind)) is not None:
             return {kind: Setting(value, "explicit", text, file, line)}
         if kind in {"qos", "depth"} and re.fullmatch(r"\d+[uUlLzZ]*", text):
@@ -83,9 +92,8 @@ class CppQos:
             end = parsed[1] + 1
         else:
             match = RMW_PROFILE.fullmatch(name)
-            known = match and (match.group(1) or f"action_{match.group(2)}")
-            if kind == "qos" and known in {"default", "sensor_data", "parameters", "services_default", "parameter_events",
-                                           "system_default", "rosout_default", "action_status_default"}:
+            known = match and "_".join(filter(None, match.groups()))
+            if kind == "qos" and known in PROFILES:
                 state = profile(known, "profile", name, file, line)
             else:
                 state = self.name(expression, name, kind, level) or nothing
@@ -216,6 +224,13 @@ class CppQos:
         return ""
 
     def name(self, expression: Expression, name: str, kind: str, level: int) -> State | None:
+        # The entry keeps the expression, because the key uses the identity of its bindings.
+        key = (id(expression.file), expression.position, name, kind, id(expression.bindings))
+        if key not in self.known:
+            self.known[key] = expression, self.look_up(expression, name, kind, level)
+        return self.known[key][1]
+
+    def look_up(self, expression: Expression, name: str, kind: str, level: int) -> State | None:
         file, position = expression.file, expression.position
         function = min((item for item in file.functions if item[1] <= position < item[2]), default=None, key=lambda i: i[0])
         if function and name in function[3].parameters:
@@ -227,51 +242,115 @@ class CppQos:
             return state
         visible = self.visible(file)
         for files in ([file], visible[1:], [item for item in self.headers if item not in visible]):
-            if values := self.constants(files, name.split("::")[-1]):
+            if values := self.constants(files, name, file.at(file.classes, position)):
                 return self.read(values[0], kind, level + 1) if len({value.text for value in values}) == 1 else None
         return None
 
-    def constants(self, files: list[CppFile], name: str) -> list[Expression]:
+    def constants(self, files: list[CppFile], name: str, cls: str | None) -> list[Expression]:
+        """Return the values of a constant that `cls` can use: its own, or one outside of all classes."""
+        *scope, name = name.split("::")
         found = []
         for file in files:
             for match in re.finditer(rf"\b{re.escape(name)}\b", file.code):
-                if not file.at(file.functions, match.start()):
-                    declared = self.declaration(file, match.start(), match.end())
-                    if declared and declared[1]:
-                        found.append(Expression(declared[0], file, match.start()))
+                owner = file.scope(match.start())[1]
+                prefix = re.split(r"[;{}]", file.code[max(0, match.start() - 300):match.start()])[-1]
+                if file.at(file.functions, match.start()) or prefix.count("(") > prefix.count(")") \
+                        or owner and owner != (scope[-1] if scope else cls):
+                    continue
+                if declared := self.declaration(file, match.start(), match.end()):
+                    # A constructor can give a constant member another value.
+                    fixed = declared[1] and (not owner or re.search(r"\b(?:static|constexpr)\b", prefix) or not any(
+                        re.search(rf"[:,]\s*{re.escape(name)}\s*[({{]", item.code) for item in self.visible(file)))
+                    found.append(Expression(declared[0] if fixed else f"{name}?", file, match.start()))
             for match in re.finditer(rf"#[ \t]*define[ \t]+{re.escape(name)}[ \t]+([^\n\\]+)", file.source):
                 found.append(Expression(match.group(1).strip(), file, match.start(1)))
         return found
+
+    def is_loop(self, code: str, brace: int) -> bool:
+        """Tell whether the braces that open at `brace` are the body of a loop."""
+        before = code[max(0, brace - 600):brace].rstrip()
+        depth = 0
+        for i in range(len(before) - 1, -1, -1):
+            depth += (before[i] == ")") - (before[i] == "(")
+            if not depth:
+                return bool(re.search(r"\b(?:for|while)\s*$" if before[i] == "(" else r"\bdo$", before[:i] if before[i] == "(" else before))
+        return False
+
+    def other_branch(self, file: CppFile, start: int, end: int) -> bool:
+        """Tell whether the preprocessor can keep code at `end` without the code at `start`."""
+        depth = 0
+        for match in re.finditer(r"^[ \t]*#[ \t]*(if|el|endif)", file.source[start:end], re.MULTILINE):
+            depth += {"if": 1, "endif": -1}.get(match.group(1), 0)
+            if depth < 0 or match.group(1) == "el" and not depth:
+                return True
+        return False
+
+    def can_change(self, file: CppFile, start: int, end: int) -> bool:
+        """Tell whether the use of a variable at code[start:end] lets other code change it."""
+        before, after = file.code[max(0, start - 600):start].rstrip(), file.code[end:end + 200]
+        if re.match(r"\s*(?:\+\+|--|[-+*/%|&^]=)", after) or re.search(r"(?:\+\+|--|>>|[(,]\s*&)$", before) \
+                or re.search(r"(?<!const )(?:auto|\b\w*QoS|\bint|\bsize_t)\s*&\s*\w+\s*=$", before) and not re.search(
+                    r"\bconst\s+[\w:]+\s*&\s*\w+\s*=$", before):
+            return True
+        if not re.match(r"\s*[,)]", after):
+            return False
+        index = depth = 0
+        for i in range(len(before) - 1, -1, -1):
+            char = before[i]
+            depth += (char in ")]}") - (char in "([{")
+            index += char == "," and depth == 0
+            if depth < 0 or char == ";":
+                break
+        called = re.search(r"(\w+)\s*(?:<[^<>;]*(?:<[^<>;]*>)?[^<>;]*>)?\s*$", before[:i]) if depth < 0 and before[i] == "(" else None
+        if not called or READERS.fullmatch(called.group(1)):
+            return False
+        # A declaration such as `rclcpp::QoS copy(qos)` also has this form.
+        if re.search(r"(?:QoS|auto|qos_profile_t|\bint|size_t)\s*$", before[:called.start()]):
+            return False
+        functions = [item for item in self.functions.get(called.group(1), []) if index < len(item.parameters)]
+        return not functions or any(index in item.writable for item in functions)
 
     def local(self, expression: Expression, name: str, kind: str, start: int, level: int,
               state: State | None = None) -> State | None:
         """Follow a parameter or a local variable to the place where the expression uses it. None: not declared here."""
         file, position = expression.file, expression.position
-        for match in re.finditer(rf"(?<![\w.:])(?<!->){re.escape(name)}\b", file.code[start:position]):
+        loops = [(begin + len(header), end) for header, begin, end, _ in file.blocks
+                 if start <= begin and begin + len(header) < position < end and self.is_loop(file.code, begin + len(header))]
+        declared_at = start
+        for match in re.finditer(rf"(?<![\w.:])(?<!->){re.escape(name)}\b", file.code[start:max([position, *(end for _, end in loops)])]):
             at, end = start + match.start(), start + match.end()
             here = replace(expression, position=at)
             nothing = unknown(kind, name, file, find_line(file.source, at))
             prefix = re.split(r"[;{}]", file.code[start:at])[-1]
             body = file.scope(at)[0]
-            always = (not body or body[0] <= position < body[1]) \
-                and not re.search(r"\b(?:if|else|for|while|do|case|default)\b", prefix)
+            if at >= position and not any(declared_at < begin and at < finish for begin, finish in loops):
+                continue
+            always = at < position and (not body or body[0] <= position < body[1]) \
+                and not re.search(r"\b(?:if|else|for|while|do|case|default)\b|\?", prefix) \
+                and prefix.count("(") >= prefix.count(")") \
+                and not self.other_branch(file, at, position)
             if declared := self.declaration(file, at, end):
-                if body and body[0] <= position < body[1]:
-                    state = self.read(replace(here, text=declared[0]), kind, level + 1) if always else nothing
+                if at < position and body and body[0] <= position < body[1]:
+                    declared_at = at
+                    new = self.read(replace(here, text=declared[0]), kind, level + 1)
+                    state = new if always else join(state, new)
+                continue
+            # A lambda parameter, or the variable of a range loop, hides the outer variable.
+            typed = re.search(r"([\w>])[\s&*]+$|\bauto\s*&*\s*\[[^\]]*$", prefix)
+            word = re.search(r"(\w+)\s*$", prefix)
+            if typed and not (word and word.group(1) in NOT_TYPES) and re.match(r"\s*(?:[,)\]]|:(?!:))", file.code[end:]):
+                state = nothing
                 continue
             if state is None:
                 continue
             after = file.source[end:]
-            called = re.search(r"(\w+)\s*(?:<[^<>]*>)?\s*\([^()]*$", prefix)
             if re.match(r"\s*=(?!=)", after):
                 value = self.value(file, end + after.index("=") + 1)
                 new = self.read(replace(here, text=value), kind, level + 1)
             elif kind == "qos" and re.match(r"\s*\.", after):
                 changed = self.change(state, self.value(file, end), here, level)
                 new = changed[0] if changed else nothing
-            # ROS parameter functions write their result to an argument; `&name` lets a call do the same.
-            elif re.match(r"\s*(?:\+\+|--|[-+*/%|&^]=)", after) or re.search(r"[(,]\s*&\s*$|(?:\+\+|--)\s*$", prefix) \
-                    or called and "param" in called.group(1).lower():
+            elif self.can_change(file, at, end):
                 new = nothing
             else:
                 continue

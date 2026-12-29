@@ -20,7 +20,7 @@ from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph, Expression
+from ros_source import ClassGraph
 
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
@@ -63,13 +63,6 @@ def source_files(root: Path) -> list[Path]:
 
 def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
     return {"path": path.relative_to(root).as_posix(), "line": line}
-
-
-def written(expression: Expression | None) -> str | None:
-    """Return the source text of an expression."""
-    if expression is None:
-        return None
-    return expression.text if isinstance(expression.text, str) else ast.unparse(expression.text)
 
 
 def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
@@ -144,16 +137,16 @@ def extract(root: Path) -> dict[str, object]:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
         interface = item.interface
         interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
-                                        else cpp_interface(interface, aliases))
+                                        else cpp_interface(interface, aliases, graph))
         if interface_type:
             interfaces.setdefault(interface_type, [])
         endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
-                    "interface": written(interface),
+                    "interface": interface and interface.source,
                     "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
         if item.kind == "topic":
             read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
             settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
-            endpoint["qos"] = {"expression": written(item.qos) or None, "settings": {
+            endpoint["qos"] = {"expression": item.qos.source or None if item.qos else None, "settings": {
                 key: {"value": settings[key].value, "provenance": settings[key].provenance, "source": settings[key].source,
                       "evidence": evidence(settings[key].file.path, root, settings[key].line)} for key in SETTINGS}}
             if settings["history"].value == "keep_all":

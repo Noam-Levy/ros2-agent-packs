@@ -48,6 +48,9 @@ Observed names, namespaces, endpoint roles, interface types, and QoS from a runn
 **QoS finding**:
 An incompatible publisher/subscriber QoS pairing is an error; a compatible pairing with unequal QoS settings is a warning. Each endpoint's settings retain their evidence source.
 
+**Setting provenance**:
+How a QoS setting got its value: written in source, taken from a named profile, or left at the ROS default. A setting that source does not establish is unknown.
+
 ## Code structure
 
 **Workspace symbol index**:

@@ -43,7 +43,7 @@ IMAGE_METHODS = {"advertise": "publisher", "advertiseCamera": "publisher",
                  "subscribe": "subscriber", "subscribeCamera": "subscriber"}
 
 
-# Position of the name in the free functions of rclcpp.
+# These functions of rclcpp take node interfaces before the name.
 FREE_NAME = {"create_publisher": 1, "create_subscription": 1, "create_service": 2, "create_client": 3}
 # rclcpp_action takes one node, or four node interfaces; the number of arguments shows which.
 ACTIONS = {"create_server": ("server", 8), "create_client": ("client", 5)}
@@ -140,6 +140,7 @@ class CppFunction:
     template: list[str]
     defaults: dict[str, str]  # parameter -> default argument
     changed: set[str] = field(default_factory=set)  # parameters that the body assigns
+    writable: set[int] = field(default_factory=set)  # positions of parameters that give the body access to the argument
 
 
 @dataclass
@@ -201,7 +202,9 @@ class CppFile:
                 # An annotation macro can follow the parameters; a registration macro can precede the function.
                 if name.group(1) not in CPP_SPECIFIERS and not (found and name.group(1).isupper()):
                     found = CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template,
-                                        {parameter_name(item): item.split("=", 1)[1].strip() for item in parsed[0] if "=" in item})
+                                        {parameter_name(item): item.split("=", 1)[1].strip() for item in parsed[0] if "=" in item},
+                                        writable={i for i, item in enumerate(parsed[0]) if re.search(r"[&*]", item.split("=")[0])
+                                                  and not re.search(r"\bconst\b", item)})
                 i = parsed[1]
             i += 1
         return found
@@ -313,7 +316,15 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         # Nearest declaration first: this file, then the headers it includes, then the rest of its package.
         visible = sorted((h for h in {id(f): f for f in [file, *headers]}.values() if h.package == file.package),
                          key=lambda h: (h is not file, h.path.name not in included))
+        actions = {name for name in ACTIONS
+                   if re.search(rf"\busing\s+(?:namespace\s+rclcpp_action|rclcpp_action::{name})\s*;", file.code)}
+        short_names = {f"{name}::" for name in re.findall(r"\bnamespace\s+(\w+)\s*=\s*rclcpp_action\s*;", file.code)}
         for name, qualifier, template, args, position in file.calls("|".join({**ROLES, **IMAGE_FUNCTIONS, **ACTIONS})):
+            # A client method takes the name first; the function of rclcpp_action takes the node first.
+            if qualifier in short_names or not qualifier and name in actions and len(args) > 1 and (
+                    name == "create_server" or args[1].startswith('"') or owner(file, position, cpp_reference(args[0]))
+                    or args[0] in {"this", "shared_from_this()"}):
+                qualifier = "rclcpp_action::"
             if qualifier == "image_transport::" and name in IMAGE_FUNCTIONS and len(args) > 1:
                 add(file, position, "topic", IMAGE_FUNCTIONS[name], IMAGE, args[1],
                     owner(file, position, cpp_reference(args[0])), argument(args, IMAGE_QOS[name]) or "")
@@ -390,6 +401,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
     direct_calls = list(found)
     free_functions = {(file.package, item[3].name) for file in files for item in file.functions
                       if not file.at(file.classes, item[1] + 1)}
+    overloads: dict[tuple[str, str | None, str], set[int]] = {}
+    for file in files:
+        for _, start, _, function in file.functions:
+            overloads.setdefault((file.package, file.at(file.classes, start + 1), function.name), set()).add(len(function.parameters))
     for endpoint in found:
         file = endpoint.file
         function = file.at(file.functions, endpoint.position)
@@ -399,7 +414,9 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             continue
         index = function.parameters.index(endpoint.expression)
         key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role,
-               endpoint.interface and endpoint.interface.text, written_by(endpoint.qos))
+               endpoint.interface and endpoint.interface.text, written_by(endpoint.qos),
+               # One variable can have different settings at two places.
+               endpoint.position if endpoint.qos and re.fullmatch(r"[A-Za-z_]\w*", str(endpoint.qos.text)) else None)
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -424,6 +441,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                     continue
                 if not cls and (cpp_reference(qualifier) or other.package != file.package
                                 and (other.package, function.name) in free_functions):
+                    continue
+                if len(args) != len(function.parameters) and len(args) in overloads.get((file.package, cls, function.name), ()):
                     continue
                 interface = endpoint.interface
                 if interface and interface.text in function.template:

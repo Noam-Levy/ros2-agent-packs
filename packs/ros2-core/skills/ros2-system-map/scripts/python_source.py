@@ -36,6 +36,7 @@ class PyFile:
     package: str
     tree: ast.Module
     imports: dict[str, str] = field(default_factory=dict)  # local name -> full name
+    ambiguous: set[str] = field(default_factory=set)  # names that two imports give a different meaning
 
     def __post_init__(self) -> None:
         for item in ast.walk(self.tree):
@@ -43,10 +44,15 @@ class PyFile:
                 for alias in item.names:
                     if alias.name == "*" and item.module == "rclpy.node":
                         self.imports["Node"] = "rclpy.node.Node"
-                    self.imports[alias.asname or alias.name] = f"{item.module}.{alias.name}"
+                    self.add_import(alias.asname or alias.name, f"{item.module}.{alias.name}")
             elif isinstance(item, ast.Import):
                 for alias in item.names:
-                    self.imports[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+                    self.add_import(alias.asname or alias.name.split(".")[0], alias.name if alias.asname else alias.name.split(".")[0])
+
+    def add_import(self, name: str, full_name: str) -> None:
+        if self.imports.get(name, full_name) != full_name:
+            self.ambiguous.add(name)
+        self.imports[name] = full_name
 
     def full_name(self, expression: ast.expr) -> str:
         """Return the imported name an expression refers to; rclpy node classes become `rclpy.<class>`."""
@@ -160,7 +166,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                                ast.unparse(topic) if topic else unpacked_arguments(use.call) or "<default argument>", node,
                                literal_name(use.file, topic), qos), use, topic))
 
-    def written(use: PyCall, expression: ast.expr | None) -> Expression | None:
+    def expression_at(use: PyCall, expression: ast.expr | None) -> Expression | None:
         return Expression(expression, use.file, use) if expression else None
 
     for use in calls:
@@ -171,18 +177,18 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
             topic = python_argument(call, 1, "topic" if kind == "topic" else "srv_name")
             # Other libraries have a create_client that takes text, for example boto3.
             if (topic or unpacked_arguments(call)) and not isinstance(interface, ast.Constant):
-                add(use, kind, role, written(use, interface), topic, owner(use, dotted(call.func.value)),
-                    written(use, python_argument(call, 2 if role == "publisher" else 3, "qos_profile")) if kind == "topic" else None)
+                add(use, kind, role, expression_at(use, interface), topic, owner(use, dotted(call.func.value)),
+                    expression_at(use, python_argument(call, 2 if role == "publisher" else 3, "qos_profile")) if kind == "topic" else None)
         elif use.file.full_name(call.func) == "message_filters.Subscriber":
             node, topic = python_argument(call, 0, "node"), python_argument(call, 2, "topic")
             if topic or unpacked_arguments(call):
-                add(use, "topic", "subscriber", written(use, python_argument(call, 1, "msg_type")), topic,
+                add(use, "topic", "subscriber", expression_at(use, python_argument(call, 1, "msg_type")), topic,
                     owner(use, dotted(node) if node else "?"),
-                    written(use, python_argument(call, 3, "qos_profile")) or Expression("", use.file, use))
+                    expression_at(use, python_argument(call, 3, "qos_profile")) or Expression("", use.file, use))
         elif role := PY_ACTIONS.get(use.file.full_name(call.func)):
             node, name = python_argument(call, 0, "node"), python_argument(call, 2, "action_name")
             if name or unpacked_arguments(call):
-                add(use, "action", role, written(use, python_argument(call, 1, "action_type")), name,
+                add(use, "action", role, expression_at(use, python_argument(call, 1, "action_type")), name,
                     owner(use, dotted(node) if node else "?"))
 
     seen: set[tuple] = set()
@@ -200,7 +206,9 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
         if topic.id not in parameters + keywords or changed:
             continue
         key = (use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
-               endpoint.interface and ast.unparse(endpoint.interface.text), written_by(endpoint.qos))
+               endpoint.interface and endpoint.interface.source, written_by(endpoint.qos),
+               # One variable can have different settings at two places.
+               endpoint.position if endpoint.qos and isinstance(endpoint.qos.text, ast.Name) else None)
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -215,10 +223,10 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
 
         def value(other: PyCall, name: str) -> Expression | None:
             if given := passed(other.call, name):
-                return written(other, given)
+                return expression_at(other, given)
             if name not in defaults or unpacked_arguments(other.call):
                 return None
-            return written(replace(use, call=defaults[name], cls=None, function=None), defaults[name])
+            return expression_at(replace(use, call=defaults[name], cls=None, function=None), defaults[name])
 
         for other in calls:
             target = other.call.func
@@ -241,7 +249,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                 references = [dotted(arg) for arg in [*other.call.args, *(k.value for k in other.call.keywords)]]
             given = endpoint.interface
             if given and isinstance(given.text, ast.Name) and given.text.id in parameters + keywords:
-                given = written(other, passed(other.call, given.text.id))
+                given = expression_at(other, passed(other.call, given.text.id))
             node = next(filter(None, (owner(other, item) for item in references)), None)
             # A wrapper with the same name as the ROS method replaces the direct reading of this call.
             for direct, direct_use, _ in direct_calls:

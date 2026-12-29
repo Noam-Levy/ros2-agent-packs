@@ -494,6 +494,147 @@ class B(Node):
         self.assertEqual([f["type"] for f in graph["connections"][0]["findings"]], ["interface"])
 
 
+class UncertainSourceTests(unittest.TestCase):
+    """Source that can change a value in a way that the reader does not follow must not give a certain value."""
+
+    def assert_unknown(self, found, *settings):
+        for setting in settings:
+            self.assertEqual(found[setting], (None, "unknown"), setting)
+
+    def test_cpp_variables_that_a_call_or_an_alias_can_change(self):
+        for before in ("configure(qos);", "tune(qos);", "auto & q = qos; q.best_effort();", "stream >> qos;",
+                       'config_->get("reliability", qos);', 'get_parameter(std::string(get_name()) + ".qos", qos);',
+                       "for (auto & qos : list) { use(qos); }", "for (auto & [t, qos] : list) { use(t); }"):
+            with self.subTest(before):
+                graph = extract_sources({"a.cpp": "void configure(rclcpp::QoS & q) { q.best_effort(); }\n" + CPP % (
+                    'A() { rclcpp::QoS qos(1); %s create_publisher<M>("x", qos); }' % before)})
+                self.assert_unknown(qos(graph), "reliability")
+
+    def test_cpp_calls_that_only_read_keep_the_value(self):
+        for before in ("show(qos);", 'RCLCPP_INFO(get_logger(), "%zu", qos.depth());', "auto copy = qos;", 'create_publisher<M>(t, qos);'):
+            with self.subTest(before):
+                graph = extract_sources({"a.cpp": "void show(const rclcpp::QoS & q) { print(q); }\n" + CPP % (
+                    'A() { rclcpp::QoS qos(1); %s create_publisher<M>("x", qos); }' % before)})
+                self.assertEqual(qos(graph, "x")["reliability"], ("reliable", "default"))
+
+    def test_cpp_lambda_parameters_and_loops(self):
+        self.assert_unknown(cpp_qos("qos", "rclcpp::QoS qos(1); auto f = [this](rclcpp::QoS qos) { g(qos); };"), "reliability")
+        graph = extract_sources({"a.cpp": CPP % """A() {
+    rclcpp::QoS qos(1); for (int i = 0; i < 2; ++i) { create_publisher<M>("x", qos); qos.best_effort(); } }"""})
+        self.assert_unknown(qos(graph), "reliability")
+        self.assertEqual(qos(graph)["depth"], (1, "explicit"))
+
+    def test_cpp_preprocessor_branches_and_conditional_expressions(self):
+        found = cpp_qos("qos", "rclcpp::QoS qos(1);\n#ifdef X\nqos.best_effort();\n#else\nqos.transient_local();\n#endif\n")
+        self.assert_unknown(found, "reliability", "durability")
+        found = cpp_qos("qos", "\n#ifdef X\nrclcpp::QoS qos(1);\n#else\nrclcpp::QoS qos(2);\n#endif\n")
+        self.assert_unknown(found, "depth")
+        self.assertEqual(found["reliability"], ("reliable", "default"))
+        self.assert_unknown(cpp_qos("qos", "rclcpp::QoS qos(1); sim ? qos.reliable() : qos.best_effort();"), "reliability")
+
+    def test_cpp_constants_belong_to_their_class(self):
+        for body in ('A() : qos_(rclcpp::SensorDataQoS()) { create_publisher<M>("x", qos_); } const rclcpp::QoS qos_ = rclcpp::QoS(1);',
+                     'A() { for (auto & [t, qos] : list) { create_publisher<M>("x", qos); } }\n'
+                     "void f(const rclcpp::QoS & qos = rclcpp::QoS(5));"):
+            with self.subTest(body):
+                self.assert_unknown(qos(extract_sources({"a.cpp": CPP % body})), "reliability", "depth")
+        graph = extract_sources({"a.cpp": 'class B { const int depth_ = 1; };\n'
+                                          + CPP % 'A() { create_publisher<M>("x", depth_); } int depth_;'})
+        self.assert_unknown(qos(graph), "depth")
+        graph = extract_sources({"a.cpp": CPP % 'A() { create_publisher<M>("x", kDepth); } static constexpr int kDepth = 4;'})
+        self.assertEqual(qos(graph)["depth"], (4, "explicit"))
+
+    def test_many_reassignments_finish(self):
+        found = cpp_qos("rclcpp::QoS(depth)", "int depth = 1; " + "depth = depth * 2; " * 40)
+        self.assert_unknown(found, "depth")
+
+    def test_action_status_profile(self):
+        self.assertEqual(cpp_qos("rcl_action_qos_profile_status_default")["durability"], ("transient_local", "profile"))
+
+    def test_one_helper_with_a_changed_variable_in_each_branch_keeps_both(self):
+        graph = extract_sources({
+            "a.cpp": CPP % """A() { add("/x"); }
+  void add(const std::string & t) {
+    rclcpp::QoS qos(10);
+    if (be) { qos.best_effort(); create_publisher<M>(t, qos); } else { create_publisher<M>(t, qos); } }""",
+            "b.py": NODE + """
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+class B(Node):
+  def f(self): self.add('/y')
+  def add(self, t):
+    qos = QoSProfile(depth=10)
+    if be:
+      qos.reliability = ReliabilityPolicy.BEST_EFFORT
+      self.create_publisher(M, t, qos)
+    else: self.create_publisher(M, t, qos)
+"""})
+        found = {name: [e["qos"]["settings"]["reliability"]["value"] for e in graph["endpoints"] if e["name"] == name]
+                 for name in ("/x", "/y")}
+        # The C++ reader does not compare the two branches of an `if`, so the second value is unknown.
+        self.assertEqual(found, {"/x": ["best_effort", None], "/y": ["best_effort", "reliable"]})
+
+    def test_overloaded_helpers_use_the_one_with_the_same_number_of_arguments(self):
+        graph = extract_sources({"a.cpp": CPP % """A() { add("/x"); add("/y", rclcpp::QoS(1)); }
+  void add(const std::string & t) { create_publisher<M>(t, 10); }
+  void add(const std::string & t, const rclcpp::QoS & qos) { create_publisher<M>(t, qos); }"""})
+        self.assertEqual(sorted((e["name"], e["qos"]["settings"]["depth"]["value"]) for e in graph["endpoints"]), [("/x", 10), ("/y", 1)])
+
+    def test_python_objects_that_a_call_or_an_alias_can_change(self):
+        change = "reliability = QoSReliabilityPolicy.BEST_EFFORT"
+        for before in ("self.tune(qos)", f"other = qos; other.{change}", "setattr(qos, 'reliability', given)",
+                       "\n    for qos in given: pass", "\n    with given as qos: pass", "\n    if (qos := given): pass"):
+            with self.subTest(before):
+                self.assert_unknown(python_qos("qos", f"qos = QoSProfile(depth=1); {before}"), "reliability")
+        for after in ("self.tune(self.qos)", f"other = self.qos; other.{change}"):
+            self.assert_unknown(python_qos("self.qos", f"self.qos = QoSProfile(depth=1); {after}"), "reliability")
+        self.assert_unknown(python_qos("QOS", module=f"QOS = QoSProfile(depth=1)\ndef g(): QOS.{change}"), "reliability")
+        self.assertEqual(python_qos("qos", "qos = QoSProfile(depth=1); self.qos = qos; print(qos); "
+                                    "self.get_logger().info(str(qos))")["reliability"], ("reliable", "default"))
+
+    def test_python_names_from_an_inner_or_outer_scope(self):
+        source = NODE + """
+from rclpy.qos import QoSProfile
+qos = QoSProfile(depth=1)
+class A(Node):
+  def f(self, given):
+    %s
+"""
+        for body in ("g = lambda qos: self.create_publisher(M, 'x', qos)",
+                     "[self.create_publisher(M, 'x', qos) for qos in given]",
+                     "qos = given\n    def g(): self.create_publisher(M, 'x', qos)"):
+            with self.subTest(body):
+                self.assert_unknown(qos(extract_sources({"n.py": source % body})), "depth")
+
+    def test_python_names_with_two_imports_are_unknown(self):
+        graph = extract_sources({"n.py": NODE + """
+from rclpy.qos import QoSProfile
+try: from a_msgs.msg import Det
+except ImportError: from b_msgs.msg import Det
+try: from cfg import QOS
+except ImportError: QOS = QoSProfile(depth=10)
+class A(Node):
+  def f(self): self.create_publisher(Det, 'x', QOS)
+"""})
+        self.assertIsNone(graph["endpoints"][0]["interface_type"])
+        self.assert_unknown(qos(graph), "depth")
+
+    def test_actions_without_the_full_namespace(self):
+        for using, prefix in (("using namespace rclcpp_action;", ""), ("namespace ra = rclcpp_action;", "ra::"),
+                              ("using rclcpp_action::create_client; using rclcpp_action::create_server;", "")):
+            with self.subTest(using):
+                graph = extract_sources({"a.cpp": using + CPP % f"""A() {{
+    {prefix}create_client<F>(this, "f"); {prefix}create_server<F>(this, "g", a, b, c); create_client<S>("s"); }}"""})
+                self.assertEqual({item[:3] for item in endpoints(graph)},
+                                 {("action", "client", "f"), ("action", "server", "g"), ("service", "client", "s")})
+
+    def test_alias_of_a_base_class_comes_before_a_global_alias(self):
+        graph = extract_sources({
+            "p/package.xml": package("p"), "p/other.hpp": "using Msg = std_msgs::msg::Bool;",
+            "p/base.hpp": "class Base : public rclcpp::Node { protected: using Msg = std_msgs::msg::String; };",
+            "p/a.cpp": 'class A : public Base { A() { create_publisher<Msg>("x", 1); } };'})
+        self.assertEqual(interface_types(graph), {"x": "std_msgs/msg/String"})
+
+
 class PageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

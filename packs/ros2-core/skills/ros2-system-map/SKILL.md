@@ -33,7 +33,7 @@ Each topic endpoint has `qos.settings`. Each setting has a value, its source tex
 - `explicit`: the source writes the value.
 - `profile`: the value comes from a predefined profile that the source names, such as `rclcpp::SensorDataQoS`.
 - `default`: the source does not write the value, so the ROS default applies. The profile values are those of ROS 2 Humble.
-- `unknown`: the source does not establish the value, for example a parameter, a class member, or a value that depends on a branch.
+- `unknown`: the source does not establish the value, for example a node parameter, a C++ class member that is not a constant, a value that differs between branches, or a variable that another function can change.
 - `not used`: the depth of a keep-all history.
 
 The embedded graph records both a schema version and renderer version.
@@ -56,6 +56,6 @@ The embedded graph records both a schema version and renderer version.
 
 ## Scope and limitations
 
-This version covers the static communication graph only. It does not yet resolve launch files, remappings, parameters, runtime snapshots, symbol indexes, or map revision comparisons. Names from parameters, loops, or other expressions stay unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one package become one node. The QoS of services and actions is not read. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
+This version covers the static communication graph only. It does not yet resolve launch files, remappings, parameters, runtime snapshots, symbol indexes, or map revision comparisons. Names from parameters, loops, or other expressions stay unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one package become one node. The QoS of services and actions is not read. A creation method that Python code stores in a variable and calls later is not recognised. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
 
 Use [the feature spec](spec.md) and [glossary](CONTEXT.md) for the planned complete system-map behavior. Follow-up work is tracked in [issues](issues/).

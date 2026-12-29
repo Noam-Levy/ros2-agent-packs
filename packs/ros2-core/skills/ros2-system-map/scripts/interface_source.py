@@ -8,7 +8,7 @@ from pathlib import Path
 
 from cpp_source import CppFile
 from python_source import PyCall, dotted
-from ros_source import Expression
+from ros_source import ClassGraph, Expression
 
 
 INTERFACE_SUFFIXES = {".msg", ".srv", ".action"}
@@ -42,7 +42,7 @@ def cpp_aliases(files: list[CppFile]) -> dict[str, list[Alias]]:
     return found
 
 
-def cpp_interface(expression: Expression, aliases: dict[str, list[Alias]]) -> str | None:
+def cpp_interface(expression: Expression, aliases: dict[str, list[Alias]], graph: ClassGraph) -> str | None:
     """Return the interface that a C++ type names, through aliases with one meaning at that place."""
     text, file, position = str(expression.text), expression.file, expression.position
     for _ in range(8):
@@ -58,6 +58,8 @@ def cpp_interface(expression: Expression, aliases: dict[str, list[Alias]]) -> st
                         and (item.file is file or item.file.path.suffix in {".h", ".hpp"})]
         for level in ([item for item in local if item.scope[1] - item.scope[0] == smallest],
                       [item for item in same_package if cls and item.owner == cls],
+                      [item for item in known if cls and item.owner
+                       and graph.descends((file.package, cls), (item.file.package, item.owner))],
                       [item for item in same_package if item.file is file and not item.scope],
                       [item for item in same_package if not item.scope]):
             if level:
@@ -74,6 +76,8 @@ def python_interface(expression: Expression) -> str | None:
     first = dotted(expression.text).split(".")[0]
     if use.function and first in {arg.arg for arg in [*use.function.args.posonlyargs, *use.function.args.args,
                                                       *use.function.args.kwonlyargs]}:
+        return None
+    if first in use.file.ambiguous:
         return None
     return canonical(use.file.full_name(expression.text))
 

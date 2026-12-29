@@ -26,6 +26,10 @@ class Expression:
     position: int | PyCall
     bindings: dict[str, Expression | None] | None = None  # helper parameters, None when the call omits one
 
+    @property
+    def source(self) -> str:
+        return self.text if isinstance(self.text, str) else ast.unparse(self.text)
+
     def bind(self, values: dict[str, Expression | None]) -> Expression:
         """Return the expression as seen by a caller that passes `values` to the function around it."""
         if self.bindings is None:
@@ -38,8 +42,7 @@ def written_by(expression: Expression | None) -> frozenset[str]:
     if expression is None:
         return frozenset()
     if expression.bindings is None:
-        text = expression.text
-        return frozenset([text if isinstance(text, str) else ast.unparse(text)])
+        return frozenset([expression.source])
     return frozenset().union(*map(written_by, expression.bindings.values()))
 
 
