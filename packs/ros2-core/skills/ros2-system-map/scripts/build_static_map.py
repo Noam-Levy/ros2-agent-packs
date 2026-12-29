@@ -15,10 +15,10 @@ from xml.etree import ElementTree
 
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
-from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
 from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
-from qos import SETTINGS, unknown
+from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, Expression
 
@@ -70,6 +70,13 @@ def written(expression: Expression | None) -> str | None:
     if expression is None:
         return None
     return expression.text if isinstance(expression.text, str) else ast.unparse(expression.text)
+
+
+def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
+    findings = [interface_finding(source, target)]
+    if source["kind"] == "topic":
+        findings.append(compare(source["qos"]["settings"], target["qos"]["settings"]))
+    return [finding for finding in findings if finding]
 
 
 def extract(root: Path) -> dict[str, object]:
@@ -172,7 +179,8 @@ def extract(root: Path) -> dict[str, object]:
             for target in (e for e in group if e["role"] == target_role):
                 if source["node"] != target["node"]:
                     connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
-                                        "source": source["id"], "target": target["id"]})
+                                        "source": source["id"], "target": target["id"],
+                                        "findings": connection_findings(source, target)})
     return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,

@@ -80,3 +80,16 @@ def python_interface(expression: Expression) -> str | None:
 
 def interface_name(path: Path, package: str) -> str:
     return f"{package}/{path.suffix[1:]}/{path.stem}"
+
+
+def interface_finding(source: dict, target: dict) -> dict[str, object] | None:
+    """Return a finding unless both endpoints are known to use one interface."""
+    types = [endpoint["interface_type"] for endpoint in (source, target)]
+    if types[0] and types[0] == types[1]:
+        return None
+    shown = ", ".join(f"{endpoint['role']} uses {endpoint['interface_type'] or endpoint['interface'] or 'an unknown type'}"
+                      for endpoint in (source, target))
+    known = all(types)
+    return {"type": "interface", "level": "error" if known else "incomplete", "compatible": False if known else None,
+            "message": f"{'Different interface types cannot communicate' if known else 'The interface type is not established'}: "
+                       f"{shown}"}

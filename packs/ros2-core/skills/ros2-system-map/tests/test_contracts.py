@@ -380,5 +380,79 @@ class A(Node):
         self.assertEqual(qos(graph, "/default")["depth"], (3, "explicit"))
 
 
+def pair(publisher, subscriber, published="std_msgs::msg::String", subscribed="std_msgs::msg::String"):
+    """Return the findings of one connection between two C++ nodes."""
+    graph = extract_sources({"a.cpp": f"""
+class P : public rclcpp::Node {{ P() {{ create_publisher<{published}>("/t", {publisher}); }} }};
+class S : public rclcpp::Node {{ S() {{ create_subscription<{subscribed}>("/t", {subscriber}, cb); }} }};"""})
+    assert len(graph["connections"]) == 1
+    return graph["connections"][0]["findings"]
+
+
+class FindingTests(unittest.TestCase):
+    def test_equal_and_known_settings_give_no_finding(self):
+        self.assertEqual(pair("10", "rclcpp::QoS(10)"), [])
+
+    def test_incompatible_settings_are_errors(self):
+        # The same pairs give QoSCompatibility.ERROR in rclpy.qos.qos_check_compatible (Humble).
+        for setting, offered, requested in (
+                ("reliability", "best_effort()", "reliable()"),
+                ("durability", "durability_volatile()", "transient_local()"),
+                ("deadline", "deadline(2s)", "deadline(1s)"), ("deadline", "keep_last(5)", "deadline(1s)"),
+                ("liveliness", "liveliness(RMW_QOS_POLICY_LIVELINESS_AUTOMATIC)",
+                 "liveliness(RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC)"),
+                ("liveliness_lease_duration", "liveliness_lease_duration(2s)", "liveliness_lease_duration(1s)")):
+            with self.subTest(setting, offered=offered):
+                finding, = pair(f"rclcpp::QoS(5).{offered}", f"rclcpp::QoS(5).{requested}")
+                self.assertEqual((finding["type"], finding["level"], finding["compatible"], finding["settings"]),
+                                 ("qos", "error", False, [setting]))
+
+    def test_compatible_but_unequal_settings_are_warnings(self):
+        for settings, offered, requested in (
+                (["reliability"], "reliable()", "best_effort()"), (["durability"], "transient_local()", "durability_volatile()"),
+                (["deadline"], "deadline(1s)", "deadline(2s)"), (["deadline"], "deadline(1s)", "reliable()"),
+                (["depth"], "keep_last(1)", "keep_last(9)"), (["history"], "keep_all()", "keep_last(5)"),
+                (["lifespan"], "lifespan(1s)", "reliable()")):
+            with self.subTest(settings, offered=offered):
+                finding, = pair(f"rclcpp::QoS(5).{offered}", f"rclcpp::QoS(5).{requested}")
+                self.assertEqual((finding["level"], finding["compatible"], finding["settings"]), ("warning", True, settings))
+
+    def test_an_unknown_setting_that_decides_the_result_is_incomplete(self):
+        finding, = pair("rclcpp::QoS(5).reliability(chosen_)", "rclcpp::QoS(5).reliable()")
+        self.assertEqual((finding["level"], finding["compatible"], finding["settings"]), ("incomplete", None, ["reliability"]))
+        finding, = pair("qos_", "10")
+        self.assertEqual((finding["level"], finding["compatible"]), ("incomplete", None))
+        finding, = pair("rclcpp::SystemDefaultsQoS()", "10")
+        self.assertEqual((finding["level"], finding["settings"]), ("incomplete", ["reliability"]))
+
+    def test_an_unknown_setting_does_not_hide_a_certain_result(self):
+        finding, = pair("rclcpp::QoS(depth_).best_effort()", "rclcpp::QoS(5).reliable().deadline(period_)")
+        self.assertEqual((finding["level"], finding["settings"]), ("error", ["reliability"]))
+
+    def test_an_unknown_setting_that_cannot_break_the_connection(self):
+        finding, = pair("rclcpp::QoS(5).reliable()", "rclcpp::QoS(5).reliability(chosen_)")
+        self.assertEqual((finding["level"], finding["compatible"]), ("incomplete", True))
+
+    def test_different_interface_types_cannot_communicate(self):
+        finding, = pair("10", "10", subscribed="std_msgs::msg::Bool")
+        self.assertEqual((finding["type"], finding["level"], finding["compatible"]), ("interface", "error", False))
+        self.assertIn("std_msgs/msg/String", finding["message"])
+        self.assertIn("std_msgs/msg/Bool", finding["message"])
+
+    def test_unknown_interface_types_are_not_called_equal(self):
+        finding, = pair("10", "10", subscribed="Text")
+        self.assertEqual((finding["type"], finding["level"], finding["compatible"]), ("interface", "incomplete", None))
+
+    def test_services_are_checked_for_their_interface(self):
+        graph = extract_sources({"n.py": NODE + """
+from a.srv import One, Two
+class A(Node):
+  def f(self): self.create_client(One, 'x')
+class B(Node):
+  def f(self): self.create_service(Two, 'x', cb)
+"""})
+        self.assertEqual([f["type"] for f in graph["connections"][0]["findings"]], ["interface"])
+
+
 if __name__ == "__main__":
     unittest.main()
