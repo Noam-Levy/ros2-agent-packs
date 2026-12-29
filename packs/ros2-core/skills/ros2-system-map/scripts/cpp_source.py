@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,17 +20,23 @@ CPP_CONSTANT = re.compile(
     r'\bconst(?:expr)?\b[^;={}()"]*?\b(\w+)\s*(?:\[\s*\])?\s*'
     r'(?:=\s*"([^"\\]*)"|\{\s*"([^"\\]*)"\s*\}|\(\s*"([^"\\]*)"\s*\))\s*;'
     r'|#[ \t]*define[ \t]+(\w+)[ \t]+"([^"\\]*)"[ \t]*(?=\n|$)')
+CPP_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\s*[\"<]([^\">]+)[\">]", re.MULTILINE)
 CPP_DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.MULTILINE)
 # A quote after a hex digit is a C++ digit separator (1'000), not a character literal.
 CPP_COMMENT_OR_LITERAL = re.compile(
     r"//[^\n]*|/\*.*?\*/|R\"([^\s()\\]{0,16})\(.*?\)\1\"|\"(?:\\.|[^\"\\\n])*\"|(?<![0-9a-fA-F])'(?:\\.|[^'\\\n])*'",
     re.DOTALL,
 )
-CPP_NODE_TYPE = r"(?:rclcpp::Node|rclcpp_lifecycle::LifecycleNode)"
-CPP_NODE_VARIABLE = re.compile(
-    rf"(?:([\w>&*]\s+)?\b(\w+)\s*=\s*(?:{CPP_NODE_TYPE}::make_shared"
-    rf"|std::make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|new\s+{CPP_NODE_TYPE})\s*\(\s*"
-    rf"|\b{CPP_NODE_TYPE}\s+(\w+)\s*[({{]\s*)\"([^\"]+)\"\s*[,)}}]")
+# A type without its namespace needs a `using` for it.
+CPP_NODE_TYPE = r"(?<![\w:])(?:::)?(?:(?:rclcpp::)?Node|(?:rclcpp_lifecycle::)?LifecycleNode)"
+CPP_NODE_CREATED = re.compile(
+    rf"(?:{CPP_NODE_TYPE}::make_shared|(?<![\w:])(?:std::)?make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|\bnew\s+{CPP_NODE_TYPE}"
+    rf"|(?:(?<=[=(,])|(?<=\breturn))\s*{CPP_NODE_TYPE}|{CPP_NODE_TYPE}\s+(\w+))\s*[({{]\s*\"([^\"]+)\"\s*[,)}}]")
+# What can stand before the creation of a node when a variable takes it: an assignment, or a declared pointer.
+CPP_ASSIGNED = re.compile(r"([\w>&*]\s+)?\b(\w+)\s*=\s*$")
+CPP_POINTER = re.compile(rf"{CPP_NODE_TYPE}(?:::(?:SharedPtr|UniquePtr)|\s*>)\s+(\w+)\s*[({{]\s*$")
+CPP_POINTER_TYPE = re.compile(rf"(?:{CPP_NODE_TYPE}::(?:SharedPtr|UniquePtr)|std::(?:shared|unique)_ptr<{CPP_NODE_TYPE}>)")
+CPP_INITIALIZER = re.compile(r"\)[^;]*(?<!:):(?!:)[^;]*[\s,:](\w+)\s*[({]\s*$", re.DOTALL)
 CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
 CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
 CPP_SPECIFIERS = {"decltype", "alignas", "explicit", "noexcept", "throw", "requires", "__attribute__"}
@@ -164,6 +172,17 @@ class CppFunction:
 
 
 @dataclass
+class NodeVariable:
+    """A variable that holds a node with a literal name, in the scope code[start:end]."""
+    name: str
+    node: str
+    start: int
+    end: int
+    cls: str | None  # class that sets it
+    is_member: bool  # set by a constructor initializer; the declaration must show that it is a node
+
+
+@dataclass
 class CppFile:
     path: Path
     package: str
@@ -172,10 +191,21 @@ class CppFile:
     blocks: list[tuple[str, int, int, bool]] = field(default_factory=list)
     classes: list[tuple[int, int, int, str]] = field(default_factory=list)
     functions: list[tuple[int, int, int, CppFunction]] = field(default_factory=list)
-    variables: list[tuple[int, int, int, str, str]] = field(default_factory=list)
+    created: list[tuple[str, int]] = field(default_factory=list)  # nodes with a literal name
+    variables: list[NodeVariable] = field(default_factory=list)
+    namespaces: list[tuple[int, int, str]] = field(default_factory=list)
+    included: dict[Path, CppFile] = field(default_factory=dict)  # source files that this file includes, also through others
+    unread: set[Path] = field(default_factory=set)  # the same for files of test code
+
+    @property
+    def is_header(self) -> bool:
+        return self.path.suffix in {".h", ".hpp"}
 
     def __post_init__(self) -> None:
         self.blocks = cpp_blocks(self.code)
+        for match in re.finditer(r"\bnamespace\s+((?:\w+\s*::\s*)*\w+)[^;{}=]*\{", self.code):
+            end = closing(self.code, match.end() - 1)
+            self.namespaces.append((match.end(), end if end > 0 else len(self.code), re.sub(r"\s", "", match.group(1))))
         for header, start, end, outer in self.blocks:
             size = end - start
             match = CPP_CLASS.search(header.rstrip())
@@ -189,13 +219,97 @@ class CppFile:
                     rf"\b{name}\s*(?:\+?=(?!=)|\.\s*(?:append|insert|replace|erase|assign)\b)",
                     self.code[start + len(header):end])}
                 self.functions.append((size, start, end, function))
-        for match in CPP_NODE_VARIABLE.finditer(self.source):
-            typed, assigned, constructed, name = match.groups()
-            scope = (len(self.code), 0, len(self.code))
-            if typed or constructed:
-                scope = min(((end - start, start, end) for _, start, end, _ in self.blocks
-                             if start <= match.start() < end), default=scope)
-            self.variables.append((*scope, assigned or constructed, name))
+        for match in CPP_NODE_CREATED.finditer(self.source):
+            if ("rclcpp" in match.group() or self.uses_ros_names()) and not self.is_base_initializer(match):
+                self.add_created_node(match.group(2), match.start(), match.group(1))
+
+    def add_created_node(self, name: str, position: int, variable: str | None) -> None:
+        """Record a node with a literal name, and the variable that holds it when source shows one."""
+        before = self.code[max(0, position - 200):position]
+        local, is_member = bool(variable), False
+        if not local and (match := CPP_ASSIGNED.search(before)):
+            variable, local = match.group(2), bool(match.group(1))
+            position -= len(before) - match.start(2)
+        elif not local and (match := CPP_POINTER.search(before)):
+            variable, local = match.group(1), True
+        elif not local:
+            variable, is_member = self.initialized_member(position), True
+        self.created.append((name, position))
+        if not variable:
+            return
+        scope = 0, len(self.code)
+        if local:
+            scope = min(((start, end) for header, start, end, _ in self.blocks
+                         if start + len(header) < position - len(variable) - 1 and position < end),
+                        default=scope, key=lambda item: item[1] - item[0])
+        self.variables.append(NodeVariable(variable, name, *scope, self.at(self.classes, position), is_member))
+
+    def initialized_member(self, position: int) -> str | None:
+        """Return the member that a constructor initializes with the value at `position`."""
+        header = self.header_before(position)
+        match = CPP_INITIALIZER.search(header)
+        # The bracket after the member must be the only open one.
+        return match.group(1) if match and open_brackets(header) == 1 else None
+
+    def header_before(self, position: int) -> str:
+        """Return the part of a function header, with constructor initializers, before `position`."""
+        return next((self.code[start:position] for text, start, end, _ in self.blocks
+                     if start <= position < start + len(text) and self.function(start, start + len(text))), "")
+
+    def is_base_initializer(self, match: re.Match) -> bool:
+        """Tell whether a constructor passes the name to its own base class `Node`."""
+        plain = re.fullmatch(rf"\s*{CPP_NODE_TYPE}\s*[({{].*", match.group(), re.DOTALL)
+        header = self.header_before(match.start()) if plain else ""
+        return bool(header) and open_brackets(header) == 0
+
+    def uses_ros_names(self) -> bool:
+        return bool(re.search(r"\busing\s+(?:namespace\s+rclcpp(?:_lifecycle)?|rclcpp(?:_lifecycle)?::\w+)\s*;", self.code))
+
+    def ros_names(self, name: str) -> list[str]:
+        """Return the scopes in which a `using` gives `name` the meaning of the ROS class."""
+        return [self.scope_names(match.start()) for match in re.finditer(
+            rf"\busing\s+(?:{name}\s*=\s*)?(?:::)?rclcpp(?:_lifecycle)?::{name}\s*;", self.code)]
+
+    def member_types(self, name: str) -> set[str]:
+        """Return the types that declarations here and in the included files give a member."""
+        return {item for file in [self, *self.included.values()]
+                for item in re.findall(rf"([\w:<>]*[\w>])[\s&*]+{name}\s*[;={{]", file.code)} - {"return"}
+
+    def is_node_pointer(self, name: str) -> bool:
+        types = self.member_types(name)
+        return bool(types) and all(CPP_POINTER_TYPE.fullmatch(item) for item in types)
+
+    def add_member_nodes(self) -> None:
+        """Record the members of type `rclcpp::Node` that a constructor initializes with a literal name."""
+        for match in re.finditer(r"[:,]\s*(\w+)\s*[({]\s*\"([^\"]+)\"\s*[,)}]", self.source):
+            header = self.header_before(match.start(1))
+            if not header or open_brackets(header):
+                continue
+            types = self.member_types(match.group(1))
+            if types and all(re.fullmatch(CPP_NODE_TYPE, item) for item in types):
+                self.created.append((match.group(2), match.start(1)))
+                self.variables.append(NodeVariable(match.group(1), match.group(2), 0, len(self.code),
+                                                   self.at(self.classes, match.start(1)), False))
+
+    def is_changed(self, variable: NodeVariable) -> bool:
+        """Tell whether the variable also gets a value that is not a node with a literal name."""
+        for match in re.finditer(rf"(?:(?<![\w.>])|(?<=this->)){variable.name}\s*=(?!=)", self.code[variable.start:variable.end]):
+            position = variable.start + match.end()
+            value = re.compile(r"\s*").match(self.code, position).end()
+            if self.at(self.classes, position) == variable.cls and not re.compile(r"nullptr\b|NULL\b").match(self.code, value) \
+                    and not CPP_NODE_CREATED.match(self.source, position) and not CPP_NODE_CREATED.match(self.source, value):
+                return True
+        return False
+
+    def scope_names(self, start: int) -> str:
+        """Return the namespaces and classes around the block that starts at `start`, such as `robot::Arm`."""
+        around = [(first, name) for first, end, name in self.namespaces if first <= start < end]
+        around += [(first, name) for _, first, end, name in self.classes if first < start < end]
+        return "::".join(name for _, name in sorted(around))
+
+    def sees(self, other: CppFile, text: str = "") -> bool:
+        """Tell whether this file includes the other one, or is a header that the other one includes."""
+        return other.path in self.included or self.is_header and self.path in other.included
 
     def function(self, start: int, end: int) -> CppFunction | None:
         """Parse the function signature in the block header code[start:end]."""
@@ -248,9 +362,14 @@ class CppFile:
                    for header, start, end, _ in self.blocks)
 
     def node_variable(self, name: str, position: int) -> str | None:
-        found = [item for item in self.variables if item[3] == name and item[1] <= position < item[2]]
-        smallest = {item[4] for item in found if item[0] == min(found)[0]}
-        return smallest.pop() if len(smallest) == 1 else None
+        cls = self.at(self.classes, position)
+        # Another class can have its own member with this name. A test macro such as TEST_F hides the class.
+        found = [item for item in self.variables if item.name == name and item.start <= position < item.end
+                 and (cls is None or item.cls in {None, cls}) and (not item.is_member or self.is_node_pointer(name))]
+        nearest = min((item.end - item.start for item in found), default=0)
+        smallest = {item.node for item in found if item.end - item.start == nearest}
+        changed = any(self.is_changed(item) for item in found if item.end - item.start == nearest)
+        return smallest.pop() if len(smallest) == 1 and not changed else None
 
     def calls(self, names: str):
         """Yield (name, qualifier, template arguments, arguments, position) for calls to `names`."""
@@ -272,6 +391,40 @@ class CppFile:
                 continue
             text = re.sub(r"\s", "", qualifier.group()) if qualifier else ""
             yield match.group(1), "?" if rest.endswith((".", "->")) else text, template, parsed[0], match.start()
+
+
+def open_brackets(text: str) -> int:
+    return sum(map(text.count, "([{")) - sum(map(text.count, ")]}"))
+
+
+def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
+    """Set the files that each file includes, directly or through other files. `tests` gives the package of each test file."""
+    paths = {os.path.normpath(file.path): file for file in files}
+    named: dict[str, list[CppFile]] = {}
+    for file in files:
+        named.setdefault(file.path.name, []).append(file)
+    direct: dict[Path, list[CppFile]] = {}
+    for file in files:
+        direct[file.path] = []
+        for name in map(posixpath.normpath, CPP_INCLUDE.findall(file.source)):
+            beside = paths.get(os.path.normpath(file.path.parent / name))
+            found = [beside] if beside else [item for item in named.get(name.split("/")[-1], ())
+                                             if item.path.as_posix().endswith("/" + name)]
+            direct[file.path] += [item for item in found if item.package == file.package] or found
+            if not beside:
+                # An include directory of the package can be a test directory.
+                file.unread |= {path for path, package in tests.items() if (package == file.package or not found)
+                                and path.as_posix().endswith("/" + name.split("../")[-1])}
+    own = {file.path: set(file.unread) for file in files}
+    for file in files:
+        pending = list(direct[file.path])
+        while pending:
+            item = pending.pop()
+            if item.path not in file.included:
+                file.included[item.path] = item
+                file.unread |= own[item.path]
+                pending.extend(direct[item.path])
+        file.add_member_nodes()
 
 
 def cpp_reference(text: str) -> str:
@@ -298,8 +451,8 @@ def redeclared(name: str, source: str) -> bool:
     return any(match.group(1) != "return" for match in re.finditer(pattern, CPP_CONSTANT.sub("", source)))
 
 
-def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
-    headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
+def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
+    headers = [file for file in files if file.is_header]
     all_constants = cpp_constants(headers)
     found: list[Endpoint] = []
 
@@ -314,14 +467,17 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         own = cpp_constants([file])
         for values in (own, cpp_constants(package_headers), all_constants):
             if name in values:
+                if file.unread and values is not own:
+                    return None
                 sources = [file] if values is own else [file, *package_headers]
                 certain = len(values[name]) == 1 and not any(redeclared(name, item.source) for item in sources)
                 return next(iter(values[name])) if certain else None
         return None
 
     def owner(file: CppFile, position: int, reference: str) -> str | None:
-        name = file.at(file.classes, position) if reference in SELF else file.node_variable(reference, position)
-        return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
+        if reference in SELF:
+            return node_ids.get(graph.key(file, file.at(file.classes, position)))
+        return node_ids.get((file.path, file.node_variable(reference, position)))
 
     def add(file: CppFile, position: int, kind: str, role: str, interface: str | Expression | None,
             expression: str, node: str | None, qos: str | Expression | None = None) -> None:
@@ -421,10 +577,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
     direct_calls = list(found)
     free_functions = {(file.package, item[3].name) for file in files for item in file.functions
                       if not file.at(file.classes, item[1] + 1)}
-    overloads: dict[tuple[str, str | None, str], set[int]] = {}
+    overloads: dict[tuple, set[int]] = {}
     for file in files:
         for _, start, _, function in file.functions:
-            overloads.setdefault((file.package, file.at(file.classes, start + 1), function.name), set()).add(len(function.parameters))
+            overloads.setdefault((graph.key(file, file.at(file.classes, start + 1)), function.name), set()).add(len(function.parameters))
     for endpoint in found:
         file = endpoint.file
         function = file.at(file.functions, endpoint.position)
@@ -433,7 +589,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 or endpoint.expression in function.changed:
             continue
         index = function.parameters.index(endpoint.expression)
-        key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role,
+        owned = graph.key(file, cls)
+        key = (owned, function.name, index, endpoint.kind, endpoint.role,
                endpoint.interface and endpoint.interface.text, written_by(endpoint.qos),
                # One variable can have different settings at two places.
                endpoint.position if endpoint.qos and re.fullmatch(r"[A-Za-z_]\w*", str(endpoint.qos.text)) else None)
@@ -453,7 +610,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
                 caller = other.at(other.classes, position)
                 if cls and not (cpp_reference(qualifier) in SELF
-                                and graph.descends((other.package, caller), (file.package, cls))):
+                                and graph.descends(graph.key(other, caller), owned)):
                     missed = missed or qualifier.endswith((".", "->", "?"))
                     continue
                 inside = other.at(other.functions, position)
@@ -462,7 +619,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 if not cls and (cpp_reference(qualifier) or other.package != file.package
                                 and (other.package, function.name) in free_functions):
                     continue
-                if len(args) != len(function.parameters) and len(args) in overloads.get((file.package, cls, function.name), ()):
+                if len(args) != len(function.parameters) and len(args) in overloads.get((owned, function.name), ()):
                     continue
                 interface = endpoint.interface
                 if interface and interface.text in function.template:

@@ -37,6 +37,7 @@ class PyFile:
     tree: ast.Module
     imports: dict[str, str] = field(default_factory=dict)  # local name -> full name
     ambiguous: set[str] = field(default_factory=set)  # names that two imports give a different meaning
+    unread: set[Path] = field(default_factory=set)  # imported files of test code
 
     def __post_init__(self) -> None:
         for item in ast.walk(self.tree):
@@ -48,6 +49,20 @@ class PyFile:
             elif isinstance(item, ast.Import):
                 for alias in item.names:
                     self.add_import(alias.asname or alias.name.split(".")[0], alias.name if alias.asname else alias.name.split(".")[0])
+
+    def sees(self, other: PyFile, text: str) -> bool:
+        """Tell whether `module.Class` in this file can name something in the other file."""
+        return self.is_module(other.path, text.rpartition(".")[0])
+
+    def imports_from(self, path: Path, name: str) -> bool:
+        """Tell whether an imported name is a Python file or something in it."""
+        return path.suffix == ".py" and (self.is_module(path, name) or self.is_module(path, name.rpartition(".")[0]))
+
+    def is_module(self, path: Path, module: str) -> bool:
+        # `from . import base` gives the name `None.base`.
+        module = module.removeprefix("None.")
+        return bool(module) and path.with_suffix("").as_posix().removesuffix("/__init__").endswith(
+            "/" + module.replace(".", "/")) and ("." in module or path.parent == self.path.parent)
 
     def add_import(self, name: str, full_name: str) -> None:
         if self.imports.get(name, full_name) != full_name:
@@ -62,13 +77,21 @@ class PyFile:
         return f"rclpy.{last}" if name.startswith("rclpy.") and f"rclpy.{last}" in PY_NODE_BASES else name
 
 
+def python_bases(file: PyFile) -> list[tuple[PyFile, str, list[str], str]]:
+    """Return (file, class, bases, scope) for each class."""
+    # A class of the module replaces an import with its name, except the import that the class itself extends.
+    own = {item.name for item in file.tree.body if isinstance(item, ast.ClassDef)}
+    return [(file, item.name, [base.id if isinstance(base, ast.Name) and base.id in own - {item.name} else file.full_name(base)
+                               for base in item.bases], "") for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)]
+
+
 @dataclass
 class PyCall:
     file: PyFile
     call: ast.Call
     cls: str | None
     function: ast.FunctionDef | ast.AsyncFunctionDef | None
-    variables: dict[str, str]
+    variables: dict[str, str | None]
 
 
 def own_statements(item: ast.AST):
@@ -79,25 +102,37 @@ def own_statements(item: ast.AST):
             yield from own_statements(child)
 
 
+def created_node(file: PyFile, call: ast.Call) -> str | None:
+    """Return the literal name of the node that a call creates."""
+    name = python_argument(call, 0, "node_name")
+    if file.full_name(call.func) in {"rclpy.create_node", "rclpy.Node"} and isinstance(name, ast.Constant):
+        return name.value if isinstance(name.value, str) else None
+    return None
+
+
 def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, int]], list[PyCall]]:
     """Return (node name, line) declarations and every call with its class, function and node variables."""
     declared: list[tuple[str, int]] = []
     calls: list[PyCall] = []
 
-    def created(items) -> dict[str, str]:
-        variables = {}
+    def created(items) -> dict[str, str | None]:
+        """Return the node that each variable holds, or None when it can also hold something else."""
+        nodes: dict[str, set[str]] = {}
+        known, stored = Counter(), Counter()
         for item in items:
-            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(item.value, ast.Call):
-                continue
-            name = item.value.args[0] if item.value.args else None
-            if file.full_name(item.value.func) in {"rclpy.create_node", "rclpy.Node"} \
-                    and isinstance(name, ast.Constant) and isinstance(name.value, str):
-                declared.append((name.value, item.lineno))
-                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
-                variables.update({ast.unparse(target): name.value for target in targets})
-        return variables
+            if isinstance(item, (ast.Name, ast.Attribute)) and not isinstance(item.ctx, ast.Load):
+                stored[ast.unparse(item)] += 1
+            elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                node = created_node(file, item.value) if isinstance(item.value, ast.Call) else None
+                empty = item.value is None or isinstance(item.value, ast.Constant) and item.value.value is None
+                for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                    known[ast.unparse(target)] += bool(node or empty)
+                    if node:
+                        nodes.setdefault(ast.unparse(target), set()).add(node)
+        return {name: min(nodes[name]) if len(nodes.get(name, ())) == 1 and known[name] == count else None
+                for name, count in stored.items() if name in nodes or known[name] != count}
 
-    def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str]) -> None:
+    def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str | None]) -> None:
         if isinstance(item, ast.ClassDef):
             cls, function = item.name, None
             if cls in class_names:
@@ -111,8 +146,13 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
                 function = item
         if isinstance(item, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
             variables = {**variables, **created(own_statements(item))}
+        if isinstance(item, (ast.With, ast.AsyncWith)):
+            variables = {**variables, **{ast.unparse(each.optional_vars): created_node(file, each.context_expr) for each in item.items
+                                         if each.optional_vars and isinstance(each.context_expr, ast.Call)}}
         if isinstance(item, ast.Call):
             calls.append(PyCall(file, item, cls, function, variables))
+            if name := created_node(file, item):
+                declared.append((name, item.lineno))
         for child in ast.iter_child_nodes(item):
             visit(child, cls, function, variables)
 
@@ -137,7 +177,7 @@ def unpacked_arguments(call: ast.Call) -> str | None:
     return next((f"**{ast.unparse(item.value)}" for item in call.keywords if item.arg is None), None)
 
 
-def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
+def python_endpoints(calls: list[PyCall], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
     found: list[tuple[Endpoint, PyCall, ast.expr | None]] = []
     constants: dict[Path, dict[str, str]] = {}
 
@@ -161,7 +201,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
 
     def owner(use: PyCall, reference: str) -> str | None:
         name = use.cls if reference in SELF else use.variables.get(reference)
-        return f"{use.file.package}/{name}" if f"{use.file.package}/{name}" in node_ids else None
+        return node_ids.get((use.file.path, name))
 
     def add(use: PyCall, kind: str, role: str, interface: Expression | None, topic: ast.expr | None,
             node: str | None, qos: Expression | None = None) -> None:
@@ -208,7 +248,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
                       for item in ast.walk(function))
         if topic.id not in parameters + keywords or changed:
             continue
-        key = (use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
+        key = (use.file.path if use.cls else use.file.package, use.cls, function.name, topic.id, endpoint.kind, endpoint.role,
                endpoint.interface and endpoint.interface.source, written_by(endpoint.qos),
                # One variable can have different settings at two places.
                endpoint.position if endpoint.qos and isinstance(endpoint.qos.text, ast.Name) else None)
@@ -238,7 +278,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph)
             if use.cls:
                 if not (isinstance(target, ast.Attribute) and target.attr == function.name
                         and dotted(target.value) in SELF
-                        and graph.descends((other.file.package, other.cls), (use.file.package, use.cls))):
+                        and graph.descends((other.file.path, other.cls), (use.file.path, use.cls))):
                     missed = missed or (isinstance(target, ast.Attribute) and target.attr == function.name
                                         and dotted(target.value) not in SELF)
                     continue

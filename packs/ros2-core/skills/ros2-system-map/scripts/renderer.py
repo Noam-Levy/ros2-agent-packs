@@ -11,7 +11,7 @@ from pathlib import Path
 from layout import CHANNEL, NODE, Box, Item, groups, layered, page_width, shelves
 
 
-RENDERER_VERSION = "2.1.0"
+RENDERER_VERSION = "2.2.0"
 # The kinds with their own style in viewer.css, and the roles at the two ends of a connection.
 KINDS = {"topic": "publisher → subscriber", "service": "client → server", "action": "client → server"}
 MARGIN, HEADING, FRAME_PADDING = 32, 44, 14
@@ -98,7 +98,9 @@ class Canvas:
         return ", ".join(counted(counts[level], level) for level in ("error", "warning") if counts[level])
 
     def subtitle(self, node_id: str, connected: bool) -> str:
-        return str(self.nodes[node_id]["package"]) if connected else counted(self.endpoints[node_id], "endpoint")
+        node = self.nodes[node_id]
+        text = str(node["package"]) if connected else counted(self.endpoints[node_id], "endpoint")
+        return f"{text} · {node['file']}" if node.get("file") else text
 
     def size(self, item: Item, connected: bool = True) -> tuple[float, float]:
         if item[0] == CHANNEL:
@@ -110,7 +112,7 @@ class Canvas:
     def node(self, node_id: str, box: Box, connected: bool) -> str:
         node, note = self.nodes[node_id], self.note(node_id)
         warning = f'<tspan class="warn"> · {note}</tspan>' if note else ""
-        label = f"Node {node['name']}, package {node['package']}" + (f", {note}" if note else "")
+        label = ", ".join(filter(None, (f"Node {node['name']}", node.get("file"), f"package {node['package']}", note)))
         return control("node", node_id, label, "node", rectangle(box, 8)
                        + f'<text x="{box.x + 14:g}" y="{box.y + 22:g}">{quote(shorten(str(node["name"])))}</text>'
                        f'<text class="sub" x="{box.x + 14:g}" y="{box.y + 40:g}">'

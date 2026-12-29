@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CppFile, blank, closing, cpp_bases, find_line
+from cpp_source import CPP_COMMENT_OR_LITERAL, CppFile, blank, closing, cpp_bases, find_line
 from python_source import PyFile, dotted
 from ros_source import evidence
 
@@ -18,6 +19,10 @@ CPP_OPERATOR = re.compile(r"\boperator\s*(?:\(\s*\)|\[\s*\]|\"\"\s*\w+|[^\s\w(]+
 CPP_SCOPE = r"((?:\w+\s*(?:<[^<>]*>)?\s*::\s*)*)"
 CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?:<[\w:\s,*&]*>)?\s*(?=\()")
 CPP_CREATED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)|\bnew\s+([\w:]+)")
+CPP_LITERAL_OR_SPACE = re.compile(CPP_COMMENT_OR_LITERAL.pattern + r"|(?P<directive>#(?:[^\n]*\\\n)*[^\n]*)"
+                                  r"|(?P<nothing>(?<=[;,(){}\[\]=])\s+|\s+(?=[;,(){}\[\]=]))|(?P<space>\s+)", re.DOTALL)
+CPP_CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b([^\n]*)", re.MULTILINE)
+CPP_CATCH = re.compile(r"\s*catch\s*\([^)]*\)\s*\{")
 CPP_BEFORE_CALL = {"return", "co_return", "co_await", "co_yield", "throw", "else", "do", "case", "new", "and", "or", "not"}
 
 
@@ -34,6 +39,22 @@ class Symbol:
     bases: list[str] = field(default_factory=list)
     body: object = None  # Python syntax tree, or the C++ source range after the name
     id: str = ""
+    span: tuple[int, int] = (0, 0)  # C++ source range of the whole symbol
+
+    def code(self) -> str | None:
+        """Return a hash of the code that ignores comments, layout and position."""
+        if isinstance(self.file, PyFile):
+            try:
+                text = repr(python_code(self.body))
+            except RecursionError:
+                return None
+        else:
+            start, end = (0, len(self.file.code)) if uneven_braces(self.file) else self.span
+            start += len(self.file.code[start:end]) - len(self.file.code[start:end].lstrip())
+            # Spaces can have a meaning in a literal and in a preprocessor directive; elsewhere they only separate words.
+            kept = {"nothing": lambda text: "", "space": lambda text: " ", "directive": lambda text: f"\n{text.rstrip()}\n"}
+            text = CPP_LITERAL_OR_SPACE.sub(lambda m: kept.get(str(m.lastgroup), str)(m.group()), self.file.source[start:end])
+        return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
     def owner(self) -> Symbol | None:
         """Return the class whose members a plain call in this symbol can reach."""
@@ -41,6 +62,39 @@ class Symbol:
         while item and item.kind != "class":
             item = item.parent
         return item
+
+
+def uneven_braces(file: CppFile) -> bool:
+    """Tell whether an `#if` branch opens or closes more braces than it should, so that the end of a symbol is not certain."""
+    nets: list[int] = []
+    ignored: list[bool] = []
+    position = 0
+    for match in CPP_CONDITIONAL.finditer(file.source):
+        word, condition = match.groups()
+        if nets:
+            text = file.code[position:match.start()]
+            nets[-1] += text.count("{") - text.count("}")
+        position = match.end()
+        if word.startswith("if"):
+            nets.append(0)
+            # Only the usual `extern "C" {` depends on this macro.
+            ignored.append("__cplusplus" in condition)
+        elif nets:
+            if nets[-1] and not ignored[-1]:
+                return True
+            nets[-1] = 0
+            if word == "endif":
+                nets.pop()
+                ignored.pop()
+    return False
+
+
+def python_code(item: object) -> object:
+    """Return the content of a syntax tree. Empty fields are left out, because they differ between Python versions."""
+    if isinstance(item, ast.AST):
+        return [type(item).__name__, *([name, python_code(value)] for name, value in ast.iter_fields(item)
+                                       if value is not None and value != [])]
+    return [python_code(value) for value in item] if isinstance(item, list) else repr(item)
 
 
 def python_symbols(file: PyFile) -> list[Symbol]:
@@ -73,10 +127,6 @@ def without_templates(text: str) -> str:
 
 def cpp_symbols(file: CppFile) -> list[Symbol]:
     code = file.code
-    namespaces = []
-    for match in re.finditer(r"\bnamespace\s+((?:\w+\s*::\s*)*\w+)[^;{}=]*\{", code):
-        end = closing(code, match.end() - 1)
-        namespaces.append((match.end(), end if end > 0 else len(code), re.sub(r"\s", "", match.group(1))))
     functions = {(start, end): function for _, start, end, function in file.functions}
     blocks: dict[int, tuple[str, int]] = {}
     for header, start, end, _ in file.blocks:
@@ -91,7 +141,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
         while stack and stack[-1][0] <= start:
             stack.pop()
         outer = stack[-1][1] if stack else None
-        prefix = "".join(name + "::" for first, last, name in namespaces if first <= start < last)
+        prefix = "".join(name + "::" for first, last, name in file.namespaces if first <= start < last)
         if outer:
             prefix = outer.qualified + "::"
         symbol = None
@@ -100,13 +150,16 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             scope, name, bases = declared.groups()
             symbol = Symbol(file, "class", name, prefix + re.sub(r"\s", "", scope) + name,
                             find_line(code, start + declared.start(2)), find_line(code, end - 1), parent=outer,
-                            bases=[base for base in cpp_bases(bases or "") if base])
+                            bases=[base for base in cpp_bases(bases or "") if base], span=(start, end))
             classes.append((start, end, symbol))
         elif not stack or outer and outer.kind == "class":
             function = functions.get((start, end))
             pattern = CPP_OPERATOR.pattern if CPP_OPERATOR.search(header) else \
                 rf"(?:~\s*)?\b{function.name}(?=\s*\()" if function else None
             named = re.search(rf"{CPP_SCOPE}({pattern})", header) if pattern else None
+            while re.search(r"\btry\b", header) and (handler := CPP_CATCH.match(code, end)) \
+                    and (last := closing(code, handler.end() - 1)) > 0:
+                end = last + 1
             if named:
                 name = re.sub(r"\s+", " ", named.group(2)).replace("~ ", "~")
                 if name.isupper():
@@ -116,7 +169,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
                 symbol = Symbol(file, "method" if outer else "function", name,
                                 prefix + (scope + "::" if scope else "") + name,
                                 find_line(code, start + named.start(2)), find_line(code, end - 1), scope=scope,
-                                parent=outer, body=(start + named.end(), end))
+                                parent=outer, body=(start + named.end(), end), span=(start, end))
         if symbol:
             found.append(symbol)
         stack.append((end, symbol))
@@ -136,7 +189,8 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             name = re.sub(r"\s+", " ", named.group(1)).replace("~ ", "~")
             position = begin + named.end(1)
             found.append(Symbol(file, "method", name, f"{outer.qualified}::{name}", find_line(code, position),
-                                find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end())))
+                                find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end()),
+                                span=(begin + 1, match.end())))
     return found
 
 
@@ -165,12 +219,15 @@ class SymbolIndex:
                       for symbol in self.symbols if symbol.kind == "class"}
 
     def only(self, found: list[Symbol], file: PyFile | CppFile, qualified: bool) -> Symbol | None:
-        """Return the one candidate; the same file wins over the package, and the package over the workspace.
+        """Return the one candidate; the same file wins, then the included files, the package, and the workspace.
 
         A name without its namespace or package says nothing about other packages.
         """
-        for group in ([s for s in found if s.file is file], [s for s in found if s.file.package == file.package],
-                      found if qualified else []):
+        package = [s for s in found if s.file.package == file.package]
+        included = [s for s in package if isinstance(file, CppFile) and file.sees(s.file)]
+        # The definition can be in test code, which is not read.
+        others = [] if isinstance(file, CppFile) and file.unread else [package, found if qualified else []]
+        for group in ([s for s in found if s.file is file], included, *others):
             if group:
                 return group[0] if len(group) == 1 else None
         return None
@@ -280,7 +337,7 @@ class SymbolIndex:
                     self.only([s for s in candidates if s.kind == "function"], symbol.file, False)
             yield name, line, found
 
-    def records(self, node_ids: set[str]) -> list[dict[str, object]]:
+    def records(self, node_ids: dict[tuple, str]) -> list[dict[str, object]]:
         records = []
         for symbol in self.symbols:
             calls: set[str] = set()
@@ -292,17 +349,16 @@ class SymbolIndex:
                         calls.add(found.id)
                     elif name in self.named:
                         unresolved[name] = min(line, unresolved.get(name, line))
-            node = f"{symbol.file.package}/{symbol.name}"
             records.append({
                 "id": symbol.id, "name": symbol.qualified, "kind": symbol.kind, "package": symbol.file.package,
                 "parent": symbol.parent.id if symbol.parent else None,
-                "node": node if symbol.kind == "class" and node in node_ids else None,
+                "node": node_ids.get((symbol.file.path, symbol.name)) if symbol.kind == "class" else None,
                 "bases": [{"name": name, "symbol": found.id if found else None}
                           for name, found in zip(symbol.bases, self.bases.get(symbol.id, ()))],
                 "calls": sorted(calls), "description": None,
                 "unresolved_calls": [{"name": name, "evidence": evidence(symbol.file.path, self.root, line)}
                                      for name, line in sorted(unresolved.items())],
-                "end_line": symbol.end_line, "evidence": evidence(symbol.file.path, self.root, symbol.line)})
+                "end_line": symbol.end_line, "code": symbol.code(), "evidence": evidence(symbol.file.path, self.root, symbol.line)})
         return records
 
 
@@ -313,6 +369,16 @@ def describe(symbols: list[dict[str, object]], descriptions: dict[str, str]) -> 
         if text := descriptions.get(str(symbol["id"])):
             symbol["description"] = {"text": text, "provenance": "model inferred"}
     return sorted(set(descriptions) - known)
+
+
+def reusable(symbols: list[dict[str, object]], earlier: list[dict[str, object]]) -> dict[str, str]:
+    """Return the descriptions of an earlier map, by id, for the symbols whose code is the same."""
+    def key(symbol: dict[str, object]) -> tuple[str, object]:
+        # The number of an overload depends on the code before it.
+        return re.sub(r"#\d+$", "", str(symbol["id"])), symbol["code"]
+
+    texts = {key(symbol): symbol["description"]["text"] for symbol in earlier if symbol["description"] and symbol["code"]}
+    return {str(symbol["id"]): texts[key(symbol)] for symbol in symbols if key(symbol) in texts}
 
 
 def undescribed(symbols: list[dict[str, object]]) -> list[dict[str, object]]:

@@ -10,65 +10,49 @@ import os
 import re
 import sys
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
-from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from cpp_qos import CppQos
-from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line
+from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
 from executables import Implementations
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
 from python_qos import python_qos
-from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
+from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, read_source
-from symbol_index import SymbolIndex, describe, undescribed
+from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
+from symbol_index import SymbolIndex, describe, reusable, undescribed
 
 
-SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
+SOURCE_SUFFIXES = CPP_SUFFIXES | {".py"}
 MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
 DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
 
 
-@lru_cache(maxsize=None)
-def package_name(manifest: Path) -> str | None:
-    try:
-        # The parser cannot decode every encoding that a manifest can declare; it ignores the declaration of a string.
-        text = read_source(manifest)
-        return None if text is None else (ElementTree.fromstring(text).findtext("name") or "").strip() or None
-    except ElementTree.ParseError as error:
-        print(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
-        return None
-
-
 def package_for(path: Path, root: Path) -> str:
-    for parent in path.parents:
-        manifest = parent / "package.xml"
-        if manifest.is_file() and (name := package_name(manifest)):
-            return name
-        if parent == root:
-            break
-    return "(unpackaged)"
+    return package_folder(path, root)[0]
 
 
-def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES | INTERFACE_SUFFIXES) -> list[Path]:
-    """Return source files in a stable order. Directory links are followed, and each directory is read once."""
-    files, seen = [], set()
-    for directory, children, names in os.walk(root, followlinks=True):
-        real = os.path.realpath(directory)
-        # colcon marks its build, install and log directories with COLCON_IGNORE.
-        if real in seen or "COLCON_IGNORE" in names and Path(directory) != root:
-            children.clear()
-            continue
-        seen.add(real)
-        children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in suffixes)
-    return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
+def node_records(declared: dict[tuple, tuple[CppFile | PyFile, int]], root: Path) -> dict[tuple, dict[str, object]]:
+    """Return the nodes. The id of a node names its file only when the package has more nodes with that name."""
+    alike: dict[tuple[str, str], list[CppFile | PyFile]] = {}
+    for (_, name), (file, _) in declared.items():
+        alike.setdefault((file.package, name), []).append(file)
+    records = {}
+    for (path, name), (file, line) in declared.items():
+        files, label = alike[file.package, name], None
+        if len(files) > 1:
+            labels = {item.path: item.path.relative_to(package_folder(item.path, root)[1]).as_posix() for item in files}
+            # Two packages can have the same name and the same layout.
+            label = labels[path] if len(set(labels.values())) == len(files) else path.relative_to(root).as_posix()
+        records[path, name] = {"id": f"{file.package}/{name}" + (f"@{label}" if label else ""), "name": name,
+                               "package": file.package, "file": label, "evidence": evidence(path, root, line)}
+    return records
 
 
 def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list[Path]], markup: list[Path],
@@ -131,13 +115,14 @@ def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
 
 
 def extract(root: Path) -> dict[str, object]:
-    nodes: dict[str, dict[str, object]] = {}
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
     unreadable: list[tuple[Path, Exception]] = []
     interfaces: dict[str, list[dict[str, object]]] = {}
-    for path in source_files(root):
+    files, tests = source_files(root, SOURCE_SUFFIXES | INTERFACE_SUFFIXES | MARKUP_SUFFIXES)
+    markup = [path for path in files if path.suffix in MARKUP_SUFFIXES]
+    for path in (path for path in files if path.suffix not in MARKUP_SUFFIXES):
         if (source := read_source(path)) is None:
             continue
         package = package_for(path, root)
@@ -163,38 +148,36 @@ def extract(root: Path) -> dict[str, object]:
                 code = code[:start] + blank(code[start:end]) + code[end:]
             cpp.append(CppFile(path, package, uncommented, CPP_DIRECTIVE.sub(lambda m: blank(m.group()), code)))
 
-    def add_node(file: CppFile | PyFile, name: str, line: int) -> None:
-        node_id = f"{file.package}/{name}"
-        nodes[node_id] = {"id": node_id, "name": name, "package": file.package,
-                          "evidence": evidence(file.path, root, line)}
-
-    graph = ClassGraph([(file.package, item.name, [file.full_name(base) for base in item.bases]) for file in python
-                        for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)])
-    keys = graph.nodes(PY_NODE_BASES)
+    link_includes(cpp, {path: package_for(path, root) for path in tests})
+    for file in python:
+        file.unread = {path for path in tests if any(file.imports_from(path, name) for name in file.imports.values())}
+    for file in [*python, *cpp]:
+        for path in sorted(file.unread):
+            print(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
+    # Node class or literal node name, by the file that declares it.
+    declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
+    python_graph = ClassGraph([item for file in python for item in python_bases(file)])
+    keys = python_graph.nodes(PY_NODE_BASES)
     calls: list[PyCall] = []
     for file in python:
-        declared, used = python_scan(file, {name for package, name in keys if package == file.package})
+        found, used = python_scan(file, {name for path, name in keys if path == file.path})
         calls.extend(used)
-        for name, line in declared:
-            add_node(file, name, line)
-    found = python_endpoints(calls, set(nodes), graph)
+        declared.update({(file.path, name): (file, line) for name, line in found})
 
-    declarations = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or "")) for file in cpp
-                    for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
-    graph = ClassGraph([(file.package, name, bases) for file, _, name, bases in declarations])
+    classes = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or ""), file.scope_names(start)) for file in cpp
+               for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
+    graph = ClassGraph([(file, name, bases, scope) for file, _, name, bases, scope in classes])
     keys = graph.nodes(CPP_NODE_BASES)
-    cpp_ids = set()
-    for file, position, name, _ in declarations:
-        if (file.package, name) in keys:
-            add_node(file, name, find_line(file.source, position))
-            cpp_ids.add(f"{file.package}/{name}")
+    for file, position, name, *_ in classes:
+        if (file.path, name) in keys:
+            declared[file.path, name] = file, find_line(file.source, position)
     for file in cpp:
-        for match in CPP_NODE_VARIABLE.finditer(file.source):
-            add_node(file, match.group(4), find_line(file.source, match.start()))
-            cpp_ids.add(f"{file.package}/{match.group(4)}")
-    found.extend(cpp_endpoints(cpp, cpp_ids, graph))
+        for name, position in file.created:
+            declared[file.path, name] = file, find_line(file.source, position)
+    nodes = node_records(declared, root)
+    node_ids = {key: str(node["id"]) for key, node in nodes.items()}
+    endpoints_found = python_endpoints(calls, node_ids, python_graph) + cpp_endpoints(cpp, node_ids, graph)
 
-    markup = source_files(root, MARKUP_SUFFIXES)
     folders: dict[str, list[Path]] = {}
     for path in markup:
         if path.name == "package.xml" and (name := package_name(path)):
@@ -202,7 +185,7 @@ def extract(root: Path) -> dict[str, object]:
     launch = read_launch_files(root, python, folders, markup, unreadable)
     instances = [instance for file in launch for instance in file.instances]
     symbols = SymbolIndex(root, python, cpp)
-    implementations = Implementations(root, folders, python, cpp, symbols, set(nodes))
+    implementations = Implementations(root, folders, python, cpp, symbols, node_ids)
     instance_ids: Counter[str] = Counter()
     for instance in instances:
         implementations.link(instance)
@@ -215,7 +198,7 @@ def extract(root: Path) -> dict[str, object]:
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
-    for item in found:
+    for item in endpoints_found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
         interface = item.interface
         interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
@@ -262,7 +245,7 @@ def extract(root: Path) -> dict[str, object]:
             "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
                            for name, definitions in sorted(interfaces.items())],
             "launch_files": [file.record for file in launch], "instances": instances,
-            "symbols": symbols.records(set(nodes)),
+            "symbols": symbols.records(node_ids),
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
 
 
@@ -277,6 +260,28 @@ def read_descriptions(paths: list[Path]) -> dict[str, str]:
             raise ValueError(f"{path} must be a JSON object of symbol ids and description texts")
         found.update({key: " ".join(text.split()) for key, text in content.items()})
     return found
+
+
+def read_earlier(path: Path) -> list[dict[str, object]]:
+    """Return the symbols of a page that this command wrote before."""
+    try:
+        page = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read {path}: {error}") from error
+    found = re.search(r'<script id="graph-data" type="application/json">(.*?)</script>', page, re.DOTALL)
+    try:
+        graph = json.loads(found.group(1)) if found else None
+    except (ValueError, RecursionError):
+        graph = None
+    symbols = graph.get("symbols", []) if isinstance(graph, dict) and "schema_version" in graph else None
+    if not isinstance(symbols, list) or not all(isinstance(item, dict) and isinstance(item.get("id"), str) and (
+            item.get("description") is None or isinstance(item["description"], dict)
+            and isinstance(item["description"].get("text"), str)) for item in symbols):
+        raise ValueError(f"{path} is not a system map page")
+    if "symbols" not in graph or not all("code" in item and "description" in item for item in symbols):
+        raise ValueError(f"{path} was made by an older version, which did not record the code of each symbol; "
+                         "its descriptions cannot be reused, so run the command without --earlier")
+    return symbols
 
 
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
@@ -296,6 +301,8 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="HTML file to write")
     parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
                         help="files that map symbol ids to model-written descriptions")
+    parser.add_argument("--earlier", type=Path, metavar="HTML",
+                        help="earlier page of this source tree; the descriptions of unchanged symbols are reused")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
     args = parser.parse_args()
@@ -304,11 +311,13 @@ def main() -> None:
         parser.error(f"source directory does not exist: {root}")
     try:
         descriptions = read_descriptions(args.descriptions)
+        earlier = read_earlier(args.earlier) if args.earlier else []
     except ValueError as error:
         parser.error(str(error))
     graph = extract(root)
     symbols, instances = graph["symbols"], graph["instances"]
-    for symbol_id in describe(symbols, descriptions):
+    reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
+    for symbol_id in describe(symbols, {**reused, **descriptions}):
         print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
     if args.undescribed:
@@ -321,6 +330,8 @@ def main() -> None:
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
+    if args.earlier:
+        print(f"{len(reused)} descriptions reused from {args.earlier}")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 
