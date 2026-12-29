@@ -105,6 +105,26 @@ extern "C" { void c_entry(void) { try { } catch (...) { } } }
             "TEST(Suite, first)", "TEST(Suite, second)", "c_entry"])
         self.assertEqual(len({s["id"] for s in graph["symbols"]}), 16)
 
+    def test_pure_virtual_functions_are_indexed(self):
+        graph = extract_file("a.hpp", """
+namespace n {
+class Planner {
+  virtual ~Planner() = default;
+  virtual std::function<void(int)> plan(
+    const Pose & start, int limit = 3) const = 0;
+  void run() { plan(1); int left = 0; }
+  struct Inner { virtual bool operator()(int x) = 0; };
+};
+}
+""")
+        found = {s["name"]: s for s in graph["symbols"]}
+        self.assertEqual(sorted(found), ["n::Planner", "n::Planner::Inner", "n::Planner::Inner::operator()",
+                                         "n::Planner::plan", "n::Planner::run"])
+        plan = found["n::Planner::plan"]
+        self.assertEqual((plan["kind"], plan["parent"], plan["evidence"]["line"], plan["end_line"]),
+                         ("method", found["n::Planner"]["id"], 5, 6))
+        self.assertEqual(found["n::Planner::run"]["calls"], [plan["id"]])
+
     def test_uncertain_calls_are_not_linked(self):
         graph = extract_file("a.py", """
 class A:

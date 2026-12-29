@@ -12,4 +12,4 @@
 - [x] Every indexed function and class receives a concise model-generated description in the map.
 - [x] Names or substitutions that cannot be resolved statically remain explicitly unresolved and link to their source.
 
-The script indexes symbols and embeds descriptions; the agent that runs the skill writes them (see "Describe the symbols" in `SKILL.md`). The page and the command report every symbol that has no description.
+The script indexes symbols and embeds descriptions; the agent that runs the skill writes them (see "Describe the symbols" in `SKILL.md`). The page and the command report every symbol that has no description. The index leaves out C++ functions that have no body in the source and are not pure virtual, lambdas, and code that a macro generates.

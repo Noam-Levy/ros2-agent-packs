@@ -18,6 +18,7 @@ CPP_OPERATOR = re.compile(r"\boperator\s*(?:\(\s*\)|\[\s*\]|\"\"\s*\w+|[^\s\w(]+
 CPP_SCOPE = r"((?:\w+\s*(?:<[^<>]*>)?\s*::\s*)*)"
 CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?:<[\w:\s,*&]*>)?\s*(?=\()")
 CPP_CREATED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)|\bnew\s+([\w:]+)")
+CPP_PURE_VIRTUAL = re.compile(r"\bvirtual\b([^;{}]*\)[^;{}()]*)=\s*0\s*;")
 CPP_BEFORE_CALL = {"return", "co_return", "co_await", "co_yield", "throw", "else", "do", "case", "new", "and", "or", "not"}
 
 
@@ -85,6 +86,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             blocks[start] = header, end
 
     found: list[Symbol] = []
+    classes: list[tuple[int, int, Symbol]] = []
     stack: list[tuple[int, Symbol | None]] = []
     for start, (header, end) in sorted(blocks.items(), key=lambda item: (item[0], -item[1][1])):
         while stack and stack[-1][0] <= start:
@@ -100,6 +102,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             symbol = Symbol(file, "class", name, prefix + re.sub(r"\s", "", scope) + name,
                             find_line(code, start + declared.start(2)), find_line(code, end - 1), parent=outer,
                             bases=[base for base in cpp_bases(bases or "") if base])
+            classes.append((start, end, symbol))
         elif not stack or outer and outer.kind == "class":
             function = functions.get((start, end))
             pattern = CPP_OPERATOR.pattern if CPP_OPERATOR.search(header) else \
@@ -118,6 +121,15 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
         if symbol:
             found.append(symbol)
         stack.append((end, symbol))
+    for match in CPP_PURE_VIRTUAL.finditer(code):
+        named = re.search(rf"({CPP_OPERATOR.pattern}|(?:~\s*)?\b\w+)\s*\(", without_templates(match.group(1)))
+        around = [item for item in classes if item[0] <= match.start() < item[1]]
+        if named and around:
+            outer = max(around, key=lambda item: item[0])[2]
+            name = re.sub(r"\s+", " ", named.group(1)).replace("~ ", "~")
+            position = match.start(1) + named.end(1) - 1
+            found.append(Symbol(file, "method", name, f"{outer.qualified}::{name}", find_line(code, position),
+                                find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end())))
     return found
 
 
