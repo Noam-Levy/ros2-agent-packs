@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from xml.parsers import expat
 
-from launch_source import LaunchFile, Scoped, setting
+from launch_source import Group, Guard, LaunchFile, Scoped, Step
+from launch_values import literal, markup_tree
 
 
 # Launch elements that configure no node, so that the map can leave them out.
-IGNORED = {"let", "set_env", "unset_env", "append_env", "reset", "log", "log_info", "shutdown", "env"}
+IGNORED = {"keep", "set_env", "unset_env", "append_env", "reset", "log", "log_info", "shutdown", "env"}
+CONFIGURATIONS = {"arg": "argument", "let": "set", "unset_let": "unset"}
 SEQUENCE_OF_ACTIONS = {"launch", "group"}
 YAML_KEY = re.compile(r"""("[^"]*"|'[^']*'|[^\s"'#\[\]{}&*!|>%@`,?:-][^\s"'#:]*)\s*:(?:\s+(.*))?$""")
 
@@ -21,21 +23,6 @@ class Element:
     line: int
     attributes: dict[str, str] = field(default_factory=dict)
     children: list[Element] = field(default_factory=list)
-
-    def setting(self, name: str, defaults: dict[str, str | None]) -> dict[str, object] | None:
-        text = self.attributes.get(name)
-        return None if text is None else markup_setting(text, defaults)
-
-
-def markup_setting(text: str, defaults: dict[str, str | None]) -> dict[str, object]:
-    def literal(item: str) -> str | None:
-        return None if re.search(r"\$\((?!find-pkg-share [^()$]+\)|dirname\))", item) else item
-
-    def default(match: re.Match) -> str:
-        found = defaults.get(match.group(1).strip())
-        return match.group() if found is None else found
-
-    return setting(literal(text), literal(re.sub(r"\$\(var ([^()$]+)\)", default, text)), text)
 
 
 def parse_xml(source: str) -> Element:
@@ -166,25 +153,35 @@ def parse_yaml(source: str, file: LaunchFile) -> Element | None:
 
 def read_markup(file: LaunchFile, root: Element) -> None:
     defaults: dict[str, str | None] = {}
+    name_of_file = str(file.record["id"])
+
+    def setting(element: Element, name: str) -> dict[str, object] | None:
+        written = element.attributes.get(name)
+        return None if written is None else file.markup_setting(written, defaults)
+
+    def words(element: Element, name: str) -> list:
+        """Return each word that an attribute adds to the command line of a node."""
+        found = re.findall(r"""(?:\$\((?:[^()]|\([^()]*\))*\)|"[^"]*"|'[^']*'|[^\s"'])+""", element.attributes.get(name, ""))
+        return [markup_tree(re.sub(r"""^(["'])(.*)\1$""", r"\2", item), name_of_file) for item in found]
 
     def declare(element: Element) -> None:
         for child in element.children:
             tag = child.tag.replace("-", "_")
             if tag == "arg" and element.tag != "include":
-                name, default = child.attributes.get("name"), child.setting("default", defaults)
+                name, default = child.attributes.get("name"), setting(child, "default")
                 known = default and (default["value"] if default["value"] is not None else default["default"])
                 if name:
                     # A name that is set twice has no single default.
                     defaults[name] = None if name in defaults else known
-                file.argument(setting(name, None, name or "?"), default, child.line)
+                file.argument({**file.unknown(name or "?"), "value": name}, default, child.line)
             elif tag == "let" and element.tag != "include" and child.attributes.get("name"):
                 defaults[child.attributes["name"]] = None
             else:
                 declare(child)
 
     def parameter(child: Element, prefix: str, conditions=()) -> dict[str, object]:
-        name = child.setting("name", defaults) or setting(None, None, "?")
-        value = child.setting("value", defaults)
+        name = setting(child, "name") or file.unknown("?")
+        value = setting(child, "value")
         if isinstance(name["value"], str) and value:
             return file.parameter(prefix + name["value"], value, str(value["expression"]), child.line, conditions)
         text = f"{prefix}{name['expression']} = {value['expression'] if value else '?'}"
@@ -195,7 +192,7 @@ def read_markup(file: LaunchFile, root: Element) -> None:
         for child in element.children:
             if child.tag != "param":
                 continue
-            if path := child.setting("from", defaults):
+            if path := setting(child, "from"):
                 found.append(file.parameter_file(path, False, child.line))
             elif nested := parameters(child, f"{prefix}{child.attributes.get('name', '?')}."):
                 found.extend(nested)
@@ -204,63 +201,84 @@ def read_markup(file: LaunchFile, root: Element) -> None:
         return found
 
     def remapping(child: Element, conditions=()) -> dict[str, object]:
-        source, target = child.setting("from", defaults), child.setting("to", defaults)
+        source, target = setting(child, "from"), setting(child, "to")
         text = " -> ".join(str(item["expression"]) if item else "?" for item in (source, target))
         return file.remapping(source, target, text, child.line, conditions)
 
     def own(element: Element) -> list[str]:
         return [f"{key} {element.attributes[key]}" for key in ("if", "unless") if key in element.attributes]
 
-    def configured(kind: str, element: Element, scoped: Scoped, conditions: list[str], container=None) -> None:
-        file.instance(kind, element.line, scoped, package=element.setting("pkg", defaults),
-                      executable=element.setting("exec", defaults), plugin=element.setting("plugin", defaults),
-                      name=element.setting("name", defaults), namespace=element.setting("namespace", defaults),
+    def inside(step: Step, element: Element, index: int) -> Step:
+        """Return the step of an element from the step of the element around it."""
+        guards = tuple(Guard(f"{key} {element.attributes[key]}", markup_tree(element.attributes[key], name_of_file), key == "unless")
+                       for key in ("if", "unless") if key in element.attributes)
+        return replace(step, position=(*step.position, index), guards=step.guards + guards)
+
+    def configured(kind: str, element: Element, scoped: Scoped, conditions: list[str], step: Step, container=None) -> None:
+        file.instance(kind, element.line, scoped, step, package=setting(element, "pkg"),
+                      executable=setting(element, "exec"), plugin=setting(element, "plugin"),
+                      name=setting(element, "name"), namespace=setting(element, "namespace"),
                       remappings=[remapping(c) for c in element.children if c.tag == "remap"],
                       parameters=parameters(element), conditions=conditions, container=container,
-                      arguments=element.attributes.get("args"), ros_arguments=element.attributes.get("ros_args"))
+                      arguments=element.attributes.get("args"), ros_arguments=element.attributes.get("ros_args"),
+                      tokens=(words(element, "args"), words(element, "ros_args")))
 
-    def walk(element: Element, scoped: Scoped, conditions: list[str]) -> None:
-        for child in element.children:
-            tag, inner = child.tag.replace("-", "_"), conditions + own(child)
+    def walk(element: Element, scoped: Scoped, conditions: list[str], outer: Step) -> None:
+        for index, child in enumerate(element.children):
+            tag, inner, step = child.tag.replace("-", "_"), conditions + own(child), inside(outer, child, index)
             if tag in {"node", "lifecycle_node"}:
-                configured("node", child, scoped, inner)
+                configured("node", child, scoped, inner, step)
             elif tag in {"node_container", "load_composable_node"}:
-                container = child.setting("target", defaults)
+                container = setting(child, "target")
                 if tag == "node_container":
-                    configured("container", child, scoped, inner)
-                    container = child.setting("name", defaults)
-                for component in child.children:
+                    configured("container", child, scoped, inner, step)
+                    container = setting(child, "name")
+                for number, component in enumerate(child.children):
                     if component.tag.replace("-", "_") == "composable_node":
-                        configured("component", component, scoped, inner + own(component), container)
+                        configured("component", component, scoped, inner + own(component), inside(step, component, number), container)
             elif tag == "group":
-                if child.attributes.get("scoped", "true").lower() not in {"true", "1"}:
-                    file.unresolved("this group also changes later actions, which the map does not follow",
+                is_scoped, forwarding = (child.attributes.get(key, "true").lower() in {"true", "1"} for key in ("scoped", "forwarding"))
+                if not is_scoped:
+                    file.unresolved("this group also changes later actions, which only the launch views apply",
                                     f"group scoped={child.attributes['scoped']}", child.line)
-                walk(child, scoped, inner)
+                step = replace(step, groups=(*step.groups, Group(step.position, is_scoped, forwarding)))
+                for kept in (item for item in child.children if item.tag == "keep"):
+                    file.effect("set", replace(step, position=(*step.position, -1)), {
+                        key: markup_tree(kept.attributes.get(key, ""), name_of_file) for key in ("name", "value")})
+                walk(child, scoped, inner, step)
             elif tag == "include":
-                path = child.setting("file", defaults)
-                arguments = [{"name": c.attributes.get("name"), "value": c.setting("value", defaults),
+                path = setting(child, "file")
+                arguments = [{"name": c.attributes.get("name"), "value": setting(c, "value"),
+                              "tree": markup_tree(c.attributes.get("name", ""), name_of_file),
                               "evidence": file.at(c.line)} for c in child.children if c.tag in {"arg", "let"}]
                 if path:
-                    file.include(path, arguments, inner, [], scoped, child.line)
+                    file.include(path, arguments, inner, [], scoped, child.line, step)
                 else:
                     file.unresolved("the include names no file", "include", child.line)
             elif tag in {"push_ros_namespace", "push_namespace"}:
-                name = child.setting("namespace", defaults) or child.setting("value", defaults) or setting(None, None, "?")
-                scoped += Scoped(namespaces=[{**name, "conditions": inner, "evidence": file.at(child.line)}])
+                name = setting(child, "namespace") or setting(child, "value") or file.unknown("?")
+                entry = {**name, "conditions": inner, "evidence": file.at(child.line)}
+                file.effect("namespace", step, entry)
+                scoped += Scoped(namespaces=[entry])
             elif tag == "set_remap":
-                scoped += Scoped(remappings=[remapping(child, inner)])
+                entry = remapping(child, inner)
+                file.effect("remapping", step, entry)
+                scoped += Scoped(remappings=[entry])
             elif tag in {"set_parameter", "set_parameters_from_file"}:
-                path = child.setting("filename", defaults)
-                scoped += Scoped(parameters=[
-                    file.parameter_file(path, False, child.line, inner) if path else
-                    parameter(child, "", inner)])
-            elif tag != "arg" and tag not in IGNORED:
+                path = setting(child, "filename")
+                entry = file.parameter_file(path, False, child.line, inner) if path else parameter(child, "", inner)
+                file.effect("parameter", step, entry)
+                scoped += Scoped(parameters=[entry])
+            elif tag in CONFIGURATIONS:
+                key, given = CONFIGURATIONS[tag], child.attributes.get("default" if tag == "arg" else "value")
+                file.effect(key, step, {"name": literal(child.attributes.get("name", "?")), "evidence": file.at(child.line),
+                                        "value": None if given is None else markup_tree(given, name_of_file)})
+            elif tag not in IGNORED:
                 text = " ".join([child.tag, *(f'{key}="{value}"' for key, value in child.attributes.items())])
                 reason = "the map cannot tell if this process is a node" if tag == "executable" \
                     else "the map does not interpret this element"
                 file.unresolved(reason, text, child.line)
-                walk(child, scoped, inner)
+                walk(child, scoped, inner, replace(step, groups=(), is_delayed=True) if tag == "timer" else step)
 
     declare(root)
-    walk(root, Scoped(), [])
+    walk(root, Scoped(), [], Step(()))

@@ -8,31 +8,42 @@ import ast
 import json
 import os
 import re
+import shlex
 import sys
+import warnings
 from collections import Counter
 from pathlib import Path
+from typing import NoReturn
 from xml.parsers.expat import ExpatError
 
+from comparison import compare
+from connections import connect
+from cpp_names import CppNames
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
+from endpoint_code import EndpointCode
 from executables import Implementations
 from external_source import ExternalPackages, ExternalSourceError, Tree, read_sources
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
-from launch_source import LaunchFile
-from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
+from launch_source import LaunchFile, without_trees
+from launch_values import literal
+from launch_views import launch_views
+from map_revision import is_revision, map_revision
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
+from python_names import PyNames
 from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
-from qos import SETTINGS, compare, unknown
+from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph, evidence, map_evidence, read_source
+from ros_source import ClassGraph, check_places, evidence, map_evidence, printable, read_source, say
+from runtime_snapshot import compare_runtime, read_snapshot
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, reusable, undescribed
 
 
 SOURCE_SUFFIXES = CPP_SUFFIXES | {".py"}
 MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
-DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
 
 
 def package_for(path: Path, root: Path) -> str:
@@ -103,43 +114,20 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
                 read_markup(file, element)
                 found.append(file)
         except (ExpatError, SyntaxError, ValueError, RecursionError) as error:
-            print(f"warning: skipped {path}: {error}", file=sys.stderr)
+            say(f"warning: skipped {path}: {error}", file=sys.stderr)
             add_unreadable(path, error)
     return sorted(found, key=lambda file: str(file.record["id"]))
-
-
-def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
-    findings = [interface_finding(source, target)]
-    if source["kind"] == "topic":
-        findings.append(compare(source["qos"]["settings"], target["qos"]["settings"]))
-    return [finding for finding in findings if finding]
-
-
-def connect(endpoints: list[dict[str, object]]) -> list[dict[str, object]]:
-    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
-    for endpoint in endpoints:
-        # A private name depends on the runtime node name, which is not known here.
-        if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
-            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
-    connections = []
-    for (kind, name), group in sorted(groups.items()):
-        source_role, target_role = DIRECTIONS[kind]
-        for source in (e for e in group if e["role"] == source_role):
-            for target in (e for e in group if e["role"] == target_role):
-                if source["node"] != target["node"]:
-                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
-                                        "source": source["id"], "target": target["id"],
-                                        "findings": connection_findings(source, target)})
-    return connections
 
 
 def extract(root: Path, external: Path | None = None) -> dict[str, object]:
     """Return the graph of the selected source, with the external packages whose files are in `external`."""
     sources = read_sources(external, root.resolve()) if external else []
     selected = read_tree(root)
-    ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources])
+    trees = ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources]).trees
     graph = selected.graph
     graph["connections"] = connect(graph["endpoints"])
+    graph["launch_views"] = launch_views(trees)
+    graph.update({key: without_trees(graph[key]) for key in ("launch_files", "instances", "endpoints", "unattributed")})
     graph["nodes"].sort(key=lambda n: str(n["id"]))
     graph["endpoints"].sort(key=lambda e: str(e["id"]))
     graph["unattributed"].sort(key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))
@@ -168,7 +156,7 @@ def read_tree(root: Path) -> Tree:
                 python_scan(file, set())
                 python.append(file)
             except (SyntaxError, ValueError, RecursionError) as error:
-                print(f"warning: skipped {path}: {error}", file=sys.stderr)
+                say(f"warning: skipped {path}: {error}", file=sys.stderr)
                 if re.search(r"^\s*(?:from|import)\s+launch", source, re.MULTILINE):
                     unreadable.append((path, error))
         else:
@@ -185,7 +173,7 @@ def read_tree(root: Path) -> Tree:
         file.unread = {path for path in tests if any(file.imports_from(path, name) for name in file.imports.values())}
     for file in [*python, *cpp]:
         for path in sorted(file.unread):
-            print(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
+            say(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
     # Node class or literal node name, by the file that declares it.
     declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
     python_graph = ClassGraph([item for file in python for item in python_bases(file)])
@@ -217,7 +205,9 @@ def read_tree(root: Path) -> Tree:
     launch = read_launch_files(root, python, folders, markup, unreadable)
     instances = [instance for file in launch for instance in file.instances]
     symbols = SymbolIndex(root, python, cpp)
-    implementations = Implementations(root, folders, python, cpp, symbols, node_ids)
+    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
+    cpp_names, python_names = CppNames(cpp, graph, cpp_qos, root), PyNames(python, python_graph, root)
+    implementations = Implementations(root, folders, python, cpp, symbols, node_ids, cpp_names, python_names)
     instance_ids: Counter[str] = Counter()
     for instance in instances:
         implementations.link(instance)
@@ -225,8 +215,7 @@ def read_tree(root: Path) -> Tree:
         if instance_ids[instance["id"]] > 1:
             instance["id"] += f"#{instance_ids[instance['id']]}"
 
-
-    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
+    endpoint_code = EndpointCode(symbols, graph)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
@@ -239,7 +228,11 @@ def read_tree(root: Path) -> Tree:
             interfaces.setdefault(interface_type, [])
         endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
                     "interface": interface and interface.source,
-                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
+                    "tree": literal(item.name) if item.name is not None else python_names.topic(*item.call) if item.call
+                    else cpp_names.topic(item),
+                    "function": getattr(item.call[0].function if item.call else item.file.at(item.file.functions, item.position), "name", None),
+                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line),
+                    **endpoint_code.of(item)}
         if item.kind == "topic":
             read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
             settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
@@ -262,7 +255,7 @@ def read_tree(root: Path) -> Tree:
              "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
                             for name, definitions in sorted(interfaces.items())],
              "launch_files": [file.record for file in launch], "instances": instances,
-             "symbols": symbols.records(node_ids), "unattributed": unattributed}
+             "symbols": endpoint_code.add_deferred_calls(symbols.records(node_ids)), "unattributed": unattributed}
     known = {*folders, *(name for path in tests if path.name == "package.xml" and (name := package_name(path)))}
     return Tree(root, graph, implementations, python, cpp, known)
 
@@ -280,8 +273,8 @@ def read_descriptions(paths: list[Path]) -> dict[str, str]:
     return found
 
 
-def read_earlier(path: Path) -> list[dict[str, object]]:
-    """Return the symbols of a page that this command wrote before."""
+def read_earlier(path: Path) -> dict[str, object]:
+    """Return the graph of a page that this command wrote before."""
     try:
         page = path.read_text(encoding="utf-8")
     except (OSError, ValueError) as error:
@@ -299,7 +292,12 @@ def read_earlier(path: Path) -> list[dict[str, object]]:
     if "symbols" not in graph or not all("code" in item and "description" in item for item in symbols):
         raise ValueError(f"{path} was made by an older version, which did not record the code of each symbol; "
                          "its descriptions cannot be reused, so run the command without --earlier")
-    return symbols
+    return graph
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        super().error(printable(message))
 
 
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
@@ -313,54 +311,99 @@ def write_json(path: Path, content: object) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("source", type=Path, help="source tree to analyze")
     parser.add_argument("output", type=Path, help="HTML file to write")
     parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
                         help="files that map symbol ids to model-written descriptions")
     parser.add_argument("--earlier", type=Path, metavar="HTML",
-                        help="earlier page of this source tree; the descriptions of unchanged symbols are reused")
+                        help="earlier page of this source tree; the map shows the changes since then, and reuses the descriptions of "
+                             "unchanged symbols")
+    parser.add_argument("--environment", metavar="NAME",
+                        help="target ROS environment, such as humble; the default is that of the sourced ROS environment")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
+    parser.add_argument("--require-descriptions", action="store_true",
+                        help="write no page and exit with status 3 when a symbol has no description")
     parser.add_argument("--external-uses", type=Path, metavar="JSON",
                         help="write the external packages that the source uses, with version candidates, to this file")
     parser.add_argument("--external-sources", type=Path, metavar="DIR",
                         help="fetched files of external packages, one folder for each package, with their sources.json")
+    parser.add_argument("--runtime-snapshot", type=Path, metavar="JSON",
+                        help="file from capture_runtime.py; the observed nodes are compared with the launch views")
     args = parser.parse_args()
+    # Python quotes the analyzed source in these, with its control characters.
+    warnings.simplefilter("ignore", SyntaxWarning)
     root = args.source.resolve()
     if not root.is_dir():
         parser.error(f"source directory does not exist: {root}")
     try:
         descriptions = read_descriptions(args.descriptions)
-        earlier = read_earlier(args.earlier) if args.earlier else []
+        earlier = read_earlier(args.earlier) if args.earlier else None
+        revision = map_revision(root, args.output.parent.resolve(), args.environment)
+        observed = read_snapshot(args.runtime_snapshot) if args.runtime_snapshot else None
     except ValueError as error:
         parser.error(str(error))
+    for item in revision["repositories"]:
+        if item["commit"] is None:
+            folder = root / item["folder"]
+            say(f"warning: git gives no commit for {folder}, so the map shows none; `git -C {shlex.quote(str(folder))} status` "
+                  "can tell why", file=sys.stderr)
     try:
         graph = extract(root, args.external_sources)
     except ExternalSourceError as error:
         parser.error(str(error))
     symbols, instances = graph["symbols"], graph["instances"]
-    reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
+    reused = {key: text for key, text in reusable(symbols, earlier["symbols"] if earlier else []).items() if key not in descriptions}
     for symbol_id in describe(symbols, {**reused, **descriptions}):
-        print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
+        say(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
+    graph["revision"] = revision
+    if earlier and "revision" in earlier:
+        try:
+            if not is_revision(earlier["revision"]):
+                raise ValueError("its revision is not valid")
+            check_places(earlier)
+            graph["comparison"] = compare(graph, earlier, root)
+        except (AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError) as error:
+            parser.error(f"{args.earlier} is damaged or from a version that this one cannot compare: {type(error).__name__}: {error}")
+    elif earlier:
+        say(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
+              "reused, but the map does not show the changes since then", file=sys.stderr)
+    if observed:
+        graph["runtime"] = compare_runtime(graph, observed)
     packages = graph["external_packages"]
     if args.external_uses:
         write_json(args.external_uses, {"packages": packages, "unresolved": graph["external_unresolved"],
                                         "repositories": graph["dependency_repositories"]})
     if args.undescribed:
         write_json(args.undescribed, missing)
+    if args.require_descriptions and missing:
+        where = f"{args.undescribed} lists them" if args.undescribed else "add --undescribed <file> to list them"
+        say(f"error: {len(missing)} of {len(symbols)} symbols have no description; {where}. No page was written.", file=sys.stderr)
+        parser.exit(3)
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    same_file = args.earlier is not None and args.output.exists() and args.output.samefile(args.earlier)
     # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8",
                            errors="backslashreplace")
-    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
-    print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
+    say(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
+    say(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
-    print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
+    say(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
+    if observed:
+        say(f"{sum(not node['infrastructure'] for node in observed['nodes'])} observed nodes read from {args.runtime_snapshot}")
     if args.earlier:
-        print(f"{len(reused)} descriptions reused from {args.earlier}")
-    print(f"{len(missing)} of {len(symbols)} symbols have no description")
+        say(f"{len(reused)} descriptions reused from {args.earlier}")
+    if "comparison" in graph:
+        changes = graph["comparison"]["changes"]
+        say(f"{len(changes)} changes since the earlier map")
+        for note in graph["comparison"]["notes"]:
+            say(f"note: {note}")
+        if changes and same_file:
+            say(f"warning: the new page replaced {args.earlier}; to see these changes in the next map too, run the command with a copy of "
+                  "the earlier page", file=sys.stderr)
+    say(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 
 if __name__ == "__main__":

@@ -100,7 +100,7 @@ class ExplorationTests(unittest.TestCase):
 class DrawingTests(unittest.TestCase):
     def test_launch_and_code_do_not_change_the_drawing(self):
         graph = described()
-        plain = {**graph, "launch_files": [], "instances": [], "symbols": []}
+        plain = {**graph, "launch_files": [], "launch_views": [], "instances": [], "symbols": []}
         drawings = [re.search(r'<svg id="canvas".*?</svg>', builder.render(item), re.DOTALL).group() for item in (graph, plain)]
         self.assertEqual(*drawings)
         self.assertNotIn(HOSTILE, builder.render(graph))

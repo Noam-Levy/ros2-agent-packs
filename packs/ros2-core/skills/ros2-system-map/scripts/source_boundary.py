@@ -10,7 +10,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from executables import cmake_commands
-from ros_source import read_source
+from ros_source import read_source, say
 
 
 TEST_FOLDERS = {"test", "tests"}
@@ -34,7 +34,7 @@ def package_name(manifest: Path) -> str | None:
         text = read_source(manifest)
         return None if text is None else (ElementTree.fromstring(text).findtext("name") or "").strip() or None
     except ElementTree.ParseError as error:
-        print(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
+        say(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
         return None
 
 

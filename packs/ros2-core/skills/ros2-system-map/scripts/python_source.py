@@ -207,7 +207,7 @@ def python_endpoints(calls: list[PyCall], node_ids: dict[tuple, str], graph: Cla
             node: str | None, qos: Expression | None = None) -> None:
         found.append((Endpoint(use.file, use.call.lineno, kind, role, interface,
                                ast.unparse(topic) if topic else unpacked_arguments(use.call) or "<default argument>", node,
-                               literal_name(use.file, topic), qos), use, topic))
+                               literal_name(use.file, topic), qos, call=(use, topic)), use, topic))
 
     def expression_at(use: PyCall, expression: ast.expr | None) -> Expression | None:
         return Expression(expression, use.file, use) if expression else None

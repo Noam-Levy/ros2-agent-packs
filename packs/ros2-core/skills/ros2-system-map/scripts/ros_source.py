@@ -5,9 +5,10 @@ from __future__ import annotations
 import ast
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, TextIO
 
 if TYPE_CHECKING:
     from cpp_source import CppFile
@@ -21,11 +22,21 @@ ROS_CLASSES = {"Node", "LifecycleNode"}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
 
 
+def printable(text: str) -> str:
+    """Return text without characters that a terminal obeys or hides. A line break becomes a space."""
+    return "".join(" " if char in "\r\n\t" else char for char in text if char in "\r\n\t" or unicodedata.category(char)[0] != "C")
+
+
+def say(text: str, file: TextIO | None = None) -> None:
+    """Print one line. File names, pages and snapshots are untrusted, so a command prints their text through here."""
+    print(printable(text), file=file)
+
+
 def read_source(path: Path) -> str | None:
     try:
         return path.read_text(errors="replace").lstrip("\ufeff")
     except OSError as error:
-        print(f"warning: skipped {path}: {error}", file=sys.stderr)
+        say(f"warning: skipped {path}: {error}", file=sys.stderr)
         return None
 
 
@@ -37,10 +48,26 @@ def map_evidence(item: object, change: Callable[[dict[str, object]], dict[str, o
     """Return a copy of a part of the graph with `change` applied to each file location."""
     if isinstance(item, list):
         return [map_evidence(value, change) for value in item]
+    if type(item) is tuple:
+        return tuple(map_evidence(value, change) for value in item)
     if not isinstance(item, dict):
         return item
     # A location in an external package also has a `url`; its path is not a path on this computer.
     return change(item) if item.keys() == {"path", "line"} else {key: map_evidence(value, change) for key, value in item.items()}
+
+
+def check_places(item: object, is_place: bool = False) -> None:
+    """Raise ValueError when a file location in a graph from outside has another form than `evidence` gives it."""
+    if isinstance(item, list):
+        for value in item:
+            check_places(value)
+    elif is_place or isinstance(item, dict) and {"path", "line"} <= item.keys() <= {"path", "line", "url"}:
+        if not isinstance(item, dict) or not {"path", "line"} <= item.keys() <= {"path", "line", "url"} \
+                or not isinstance(item["path"], str) or type(item["line"]) is not int or not isinstance(item.get("url", ""), str):
+            raise ValueError(f"a file location is not valid: {str(item)[:200]}")
+    elif isinstance(item, dict):
+        for key, value in item.items():
+            check_places(value, key == "evidence" and value is not None)
 
 
 @dataclass(frozen=True)
@@ -84,6 +111,7 @@ class Endpoint:
     name: str | None
     qos: Expression | None = None  # empty text when the call leaves the ROS default
     is_helper: bool = False
+    call: tuple[PyCall, ast.expr | None] | None = None  # in Python: the call and its name argument
 
 
 class ClassGraph:

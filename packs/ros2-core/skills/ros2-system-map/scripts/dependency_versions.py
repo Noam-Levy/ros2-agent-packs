@@ -10,7 +10,7 @@ from pathlib import Path
 from cpp_source import blank, find_line
 from executables import cmake_commands
 from launch_markup import UnsupportedYaml, yaml_element, yaml_lines
-from ros_source import evidence, read_source
+from ros_source import evidence, read_source, say
 from source_boundary import source_files
 
 
@@ -83,7 +83,7 @@ class Candidates:
         try:
             entries = yaml_element("", 1, yaml_lines(text), lambda _: None).children if yaml_lines(text) else []
         except UnsupportedYaml:
-            print(f"warning: the YAML syntax of {path} is not supported; read its repositories by hand", file=sys.stderr)
+            say(f"warning: the YAML syntax of {path} is not supported; read its repositories by hand", file=sys.stderr)
             self.add(self.repositories, "repos", path, 1, None, None, "this YAML syntax is not supported")
             return
         for entry in (entry for item in entries if item.tag == "repositories" for entry in item.children):
