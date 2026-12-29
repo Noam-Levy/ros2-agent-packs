@@ -6,14 +6,13 @@ const impact = {steps: 1};
 
 const comparison = () => graph.comparison;
 const signed = change => `<span class="sign">${changeSigns[change]} ${change}</span>`;
-const plain = items => items.map(item => `<li>${item}</li>`).join('');
 
 /** A list that stays short: the items after the first ones are folded. */
 function shortList(items, limit = 50) {
   if (!items.length) return '';
   const rest = items.length - limit;
-  return `<ul>${plain(items.slice(0, limit))}</ul>`
-    + (rest > 0 ? `<details><summary>${rest} more</summary><ul>${plain(items.slice(limit))}</ul></details>` : '');
+  return list(items.slice(0, limit))
+    + (rest > 0 ? `<details><summary>${rest} more</summary>${list(items.slice(limit))}</details>` : '');
 }
 
 // Revisions
@@ -57,6 +56,7 @@ function changesIntroduction() {
   const removed = changes.some(change => change.change === 'removed');
   return `${notesOf(comparison())}<details><summary>The earlier map</summary>${revisionText(earlier)}</details>
     <p>${changes.length ? 'A renamed or moved item is one removed and one added item. Moved lines are not a change.' : 'The map found no changes.'}
+    An edit in code outside functions and classes, or in package metadata, shows only if it changes something in the map.
     ${changes.length ? 'On the canvas, + marks an added and ± a changed item.' : ''}${removed ? ' Removed items are only in this list.' : ''}</p>`;
 }
 
@@ -133,28 +133,35 @@ function changeParts(change) {
 
 /** The parts that depend on a change, by the number of steps. Each has one shortest path back to the change. */
 function impactLevels(origin, count) {
-  const {relations, relation_names: names} = comparison();
+  const {relations, relation_names: names, flows} = comparison();
   if (!impact.on) {
     impact.on = new Map();
     for (const [dependent, name, on, evidence, view] of relations) addTo(impact.on, on, {dependent, name: names[name], on, evidence, view});
   }
-  const paths = new Map([[origin, []]]), levels = [];
-  let last = [origin];
+  const shown = new Set([origin]), walked = new Set(), levels = [];
+  let last = [{dependent: origin, path: [], flow: ''}];
   // One level more than shown tells whether there are further steps.
   while (levels.length <= count && last.length) {
-    const next = [];
-    for (const on of last) for (const relation of impact.on.get(on) ?? []) {
-      if (paths.has(relation.dependent)) {
-        // Two parts can have more than one relation with each other.
-        const known = next.find(item => item.dependent === relation.dependent && item.on === on);
-        if (known) known.also.push(relation);
-        continue;
+    const next = [], fresh = [];
+    for (const {dependent: on, path, flow} of last) for (const relation of impact.on.get(on) ?? []) {
+      // A path does not go both up and down through launch files; the parts at its ends would not depend on each other.
+      const own = flows[relation.name] ?? '';
+      if (flow && own && own !== flow) continue;
+      const item = {...relation, also: [], path: [relation, ...path], flow: own || flow}, key = `${relation.dependent} ${item.flow}`;
+      if (!walked.has(key)) {
+        walked.add(key);
+        next.push(item);
       }
-      paths.set(relation.dependent, [relation, ...paths.get(on)]);
-      next.push({...relation, also: [], path: paths.get(relation.dependent)});
+      if (!shown.has(relation.dependent)) {
+        shown.add(relation.dependent);
+        fresh.push(item);
+      } else {
+        // Two parts can have more than one relation with each other.
+        fresh.find(other => other.dependent === relation.dependent && other.on === on && other.name !== relation.name)?.also.push(relation);
+      }
     }
-    if (next.length) levels.push(next);
-    last = next.map(item => item.dependent);
+    if (fresh.length) levels.push(fresh);
+    last = next;
   }
   return levels;
 }
@@ -176,6 +183,12 @@ function impactSteps(change) {
       : shown.length > 1 ? '<p>There are no further steps in the map.</p>' : '');
 }
 
+function unresolvedCounts() {
+  const counts = Object.entries(comparison().unresolved).filter(([, count]) => count);
+  return counts.length ? `<p class="meta">Source does not resolve these in the whole map, and each can hide a further effect: ${
+    counts.map(([name, count]) => `${escape(name)} ${count}`).join(', ')}.</p>` : '';
+}
+
 function changeImpact(change) {
   impact.steps = 1;
   if (change.part === null) {
@@ -183,7 +196,7 @@ function changeImpact(change) {
       : change.entity === 'external package' ? '<p>The uses of this package are in its details.</p>' : '';
   }
   return `<h3>Potential impact</h3><p>These parts depend on this item, so the change can affect them. It is not proof that something breaks.</p>
-    ${change.hidden ? `<p class="meta">More is possible, from ${escape(change.hidden)}</p>` : ''}<div id="impact">${impactSteps(change)}</div>`;
+    ${change.hidden ? `<p class="meta">More is possible, from ${escape(change.hidden)}</p>` : ''}<div id="impact">${impactSteps(change)}</div>${unresolvedCounts()}`;
 }
 
 document.addEventListener('click', event => {
@@ -202,7 +215,7 @@ function addChange(found, change, addBoxes) {
     if (kind === 'symbol') while (owner && !owner.node) owner = symbols.get(owner.parent);
     const id = !owner ? null : kind === 'node' ? owner.id : kind === 'endpoint' || kind === 'symbol' ? owner.node : null;
     if (id) addBoxes(id);
-    if (kind === 'connection' && item && (view ?? undefined) === scene.launch?.id) found.channel.add(channelKey(item));
+    if (kind === 'connection' && item && view === scene.launch?.id) found.channel.add(channelKey(item));
   }
 }
 

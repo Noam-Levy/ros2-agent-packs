@@ -25,7 +25,7 @@ from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile, without_trees
 from launch_values import literal
 from launch_views import launch_views
-from map_revision import map_revision
+from map_revision import is_revision, map_revision
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
 from python_names import PyNames
 from python_qos import python_qos
@@ -336,7 +336,12 @@ def main() -> None:
     missing = undescribed(symbols)
     graph["revision"] = revision
     if earlier and "revision" in earlier:
-        graph["comparison"] = compare(graph, earlier, root)
+        try:
+            if not is_revision(earlier["revision"]):
+                raise ValueError("its revision is not valid")
+            graph["comparison"] = compare(graph, earlier, root)
+        except (AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError) as error:
+            parser.error(f"{args.earlier} is damaged or from a version that this one cannot compare: {type(error).__name__}: {error}")
     elif earlier:
         print(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
               "reused, but the map does not show the changes since then", file=sys.stderr)

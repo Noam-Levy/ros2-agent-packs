@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from impact import LISTS, Part, Relation, dependents
+from impact import FLOWS, LISTS, Part, Relation, dependents
 from qos import SETTINGS
 from ros_source import map_evidence
 
@@ -299,7 +299,9 @@ class Comparison:
             return {"version": [str(item["version"])], "declaration": [str(item["expression"])]}
         pairs, removed, added = pair(self.earlier["dependency_repositories"], self.graph["dependency_repositories"],
                                      lambda item: (item["kind"], item["name"], item["evidence"]["path"]), version)
-        label = lambda item: f"{item['name'] or item['expression']} in {item['evidence']['path']}"  # noqa: E731
+
+        def label(item: dict) -> str:
+            return f"{item['name'] or item['expression']} in {item['evidence']['path']}"
         for before, after in pairs:
             if changed := differences(version(before), version(after)):
                 self.add(group, "dependency declaration", "changed", label(after), parts=changed)
@@ -356,7 +358,9 @@ class Comparison:
         if change["change"] == "added" and after:
             change["parts"] = [part for part in [{"name": "findings", "before": [], "after": connection_parts(after)["findings"]}] if part["after"]]
             errors = [[], [text for text in connection_parts(after)["findings"] if text.startswith("error")]]
-        if change["change"] != "removed":
+        if change["change"] == "removed" and errors[0]:
+            change["group"], change["note"] = "Solved errors", "The connection does not exist now, so its error is gone too."
+        elif change["change"] != "removed":
             change["group"] = "New errors" if errors[1] else "Solved errors" if errors[0] else change["group"]
 
     def compare_connections(self) -> None:
@@ -400,7 +404,7 @@ class Comparison:
     # Launch configuration
 
     def compare_launch_files(self) -> None:
-        pairs, removed, added = self.compare("launch-file", "Launch configuration", "launch file", lambda item, side: item["id"], launch_parts,
+        _, removed, added = self.compare("launch-file", "Launch configuration", "launch file", lambda item, side: item["id"], launch_parts,
                                              launch_parts, lambda item, side: item["id"])
         files = {item["id"] for item in [*removed, *added]}
         for change in self.changes:
@@ -432,7 +436,7 @@ class Comparison:
     def compare_view(self, before: dict, after: dict) -> None:
         group, view = "Launched nodes and names", after["id"]
         sides = ((before, self.old), (after, self.new))
-        node_keys, endpoint_keys, labels = {}, {}, {}
+        node_keys, keys, labels = {}, {}, {}
         for graph, side in sides:
             for node in graph["nodes"]:
                 node_keys[id(graph), node["id"]] = (node["name"] or f"unresolved {node['expression']}", side.instance_key(side.instances[node["instance"]]))
@@ -471,12 +475,12 @@ class Comparison:
         endpoints = []
         for number, (graph, side) in enumerate(sides):
             own = [item for item in graph["endpoints"] if item["node"] in kept[number]]
-            endpoint_keys.update({id(item): endpoint_key(graph, side, item) for item in own})
+            keys.update({id(item): endpoint_key(graph, side, item) for item in own})
             endpoints.append([item for item in own if item["node"] not in skipped[number]])
-        _, removed, added = pair(*endpoints, lambda item: endpoint_keys[id(item)], lambda item: {})
+        _, removed, added = pair(*endpoints, lambda item: keys[id(item)], lambda item: {})
         for change, items in (("removed", removed), ("added", added)):
             for item in items:
-                (name, _), kind, role, own = endpoint_keys[id(item)]
+                (name, _), kind, role, own = keys[id(item)]
                 self.add(group, "launched endpoint", change, f"{kind} {role} {own} of {name}", view=view)
                 if change == "added":
                     self.mark(view, "launched", item["node"], "±")
@@ -485,16 +489,16 @@ class Comparison:
         for number, (graph, side) in enumerate(sides):
             ends = {item["id"]: item["node"] for item in graph["endpoints"]}
             own = [item for item in graph["connections"] if {ends[item["source"]], ends[item["target"]]} <= kept[number]]
-            endpoint_keys.update({id(item): (item["kind"], item["name"], *(node_keys[id(graph), ends[item[end]]] for end in ("source", "target")))
+            keys.update({id(item): (item["kind"], item["name"], *(node_keys[id(graph), ends[item[end]]] for end in ("source", "target")))
                                   for item in own})
             lines.append(own)
-        pairs, removed, added = pair(*lines, lambda item: endpoint_keys[id(item)], connection_parts)
+        pairs, removed, added = pair(*lines, lambda item: keys[id(item)], connection_parts)
 
         def label(item: dict) -> str:
-            kind, name, source, target = endpoint_keys[id(item)]
+            kind, name, source, target = keys[id(item)]
             return f"{kind} {name}: {source[0]} → {target[0]}"
         changed = [(old, new, differences(connection_parts(old), connection_parts(new))) for old, new in pairs]
-        for change, item, parts_ in [*(("changed", new, parts_) for _, new, parts_ in changed if parts_),
+        for change, item, found_parts in [*(("changed", new, found_parts) for _, new, found_parts in changed if found_parts),
                                      *(("removed", item, self.last_state(connection_parts(item))) for item in removed),
                                      *(("added", item, []) for item in added)]:
             lost = change == "removed"
@@ -503,10 +507,10 @@ class Comparison:
             if lost:
                 source = self.old.endpoints[next(entry["source"] for entry in before["endpoints"] if entry["id"] == item["source"])]
                 self.lost[part] = label(item), f"{source['evidence']['path']}:{source['evidence']['line']}"
-            draft = {"group": "Connections", "change": change, "parts": parts_, "part": ("lost", part) if lost else part}
+            draft = {"group": "Connections", "change": change, "parts": found_parts, "part": ("lost", part) if lost else part}
             self.finish_connections([draft], view, before["connections"], after["connections"])
             self.add(draft["group"], "launched connection", change, label(item), part=draft["part"],
-                     place=self.lost[part][1] if lost else None, parts=draft["parts"], view=view)
+                     place=self.lost[part][1] if lost else None, parts=draft["parts"], note=draft.get("note"), view=view)
 
     # Code
 
@@ -569,16 +573,22 @@ class Comparison:
                     on.setdefault(base, []).append(Relation(dependent, item.name, base, item.evidence if dependent[0] != "lost" else None, item.view))
         names: dict[str, int] = {}
         found = []
-        pending = list(dict.fromkeys(change["part"] for change in self.changes if change["part"]))
-        seen = set(pending)
+        pending = deque(dict.fromkeys((change["part"], None) for change in self.changes if change["part"]))
+        seen, walked = set(pending), set()
         while pending:
-            part = pending.pop(0)
+            part, flow = pending.popleft()
             for item in on.get(part, ()):
+                own = FLOWS.get(item.name)
+                if flow and own and own != flow:
+                    continue
+                if (reached := (item.dependent, own or flow)) not in seen:
+                    seen.add(reached)
+                    pending.append(reached)
+                if (key := (item.dependent, item.name, part)) in walked:
+                    continue
+                walked.add(key)
                 record = [self.number(item.dependent), names.setdefault(item.name, len(names)), self.number(part)]
                 found.append(record + ([item.evidence or 0] if item.evidence or item.view else []) + ([item.view] if item.view else []))
-                if item.dependent not in seen:
-                    seen.add(item.dependent)
-                    pending.append(item.dependent)
         return list(names), found
 
     def hidden(self, change: dict[str, object], calls: Counter[str]) -> str | None:
@@ -603,6 +613,15 @@ class Comparison:
                         "node instances from launch files without a known implementation, which can be related to this")
         return None
 
+    def unresolved(self) -> dict[str, int]:
+        """Count what source does not decide in the whole map. Each can hide a further step."""
+        endpoints = [*self.graph["endpoints"], *self.graph["unattributed"]]
+        return {"calls": sum(len(symbol["unresolved_calls"]) for symbol in self.graph["symbols"]),
+                "endpoint names": sum(item["name"] is None for item in endpoints),
+                "interface types": sum(not item["interface_type"] for item in endpoints),
+                "endpoints without a known node": len(self.graph["unattributed"]),
+                "node instances without a known implementation": sum(not item["implementations"] for item in self.graph["instances"])}
+
     def record(self) -> dict[str, object]:
         calls = Counter(call["name"] for symbol in self.graph["symbols"] for call in symbol["unresolved_calls"])
         self.changes.sort(key=lambda item: (GROUPS.index(item["group"]), item["entity"].startswith("launched"), item["entity"], item["name"], item["change"]))
@@ -612,7 +631,8 @@ class Comparison:
         for change in self.changes:
             change["part"] = self.number(change["part"]) if change["part"] else None
         return {"earlier": self.earlier["revision"], "notes": self.notes, "changes": self.changes, "marks": self.marks,
-                "things": self.things, "relation_names": names, "relations": relations}
+                "things": self.things, "relation_names": names, "relations": relations,
+                "flows": {name: FLOWS[name] for name in names if name in FLOWS}, "unresolved": self.unresolved()}
 
 
 def compare(graph: dict, earlier: dict, root: Path) -> dict[str, object]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ def git(folder: Path, *arguments: str) -> str | None:
     try:
         # A repository can name a program for `core.fsmonitor`, and `status` would start it.
         done = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(folder), *arguments], capture_output=True, text=True,
-                              errors="surrogateescape", env={**environment, "GIT_OPTIONAL_LOCKS": "0"})
+                              errors="surrogateescape", env={**environment, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"})
     except OSError:
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -39,10 +40,16 @@ def repository_folders(root: Path) -> list[Path]:
     return found
 
 
+def names_filter(folder: Path) -> bool:
+    """Tell whether the configuration of the repository names a filter program, which `git status` would start."""
+    return any(git(folder, "config", scope, "--includes", "--get-regexp", r"^filter\.") for scope in ("--local", "--worktree"))
+
+
 def repository(folder: Path, root: Path) -> dict[str, object]:
     # The pages and JSON files of this command can be in the source tree, and the map does not read such files.
-    changes = git(folder, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty", "--", ".",
-                  ":(exclude)*.html", ":(exclude)*.json")
+    changes = None if names_filter(folder) else git(
+        folder, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty", "--", ".",
+        ":(exclude)*.html", ":(exclude)*.json")
     return {"folder": folder.relative_to(root).as_posix(), "commit": git(folder, "rev-parse", "--verify", "--quiet", "HEAD"),
             "uncommitted": None if changes is None else bool(changes)}
 
@@ -60,3 +67,16 @@ def map_revision(root: Path, page_folder: Path, environment: str | None) -> dict
                             "origin": "option" if environment else "sourced environment" if sourced else "unknown"},
             "time": moment, "time_origin": "SOURCE_DATE_EPOCH" if fixed else "clock",
             "root": Path(os.path.relpath(root, page_folder)).as_posix()}
+
+
+def is_revision(item: object) -> bool:
+    """Tell whether a part of an earlier page has the form that `map_revision` gives it."""
+    def text(value: object) -> bool:
+        return value is None or isinstance(value, str)
+
+    return isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("time", "time_origin", "root")) \
+        and re.fullmatch(r"[\dTZ:-]+", item["time"]) is not None \
+        and isinstance(item.get("environment"), dict) and text(item["environment"].get("name")) \
+        and isinstance(item.get("repositories"), list) and all(
+            isinstance(entry, dict) and isinstance(entry.get("folder"), str) and text(entry.get("commit"))
+            and entry.get("uncommitted") in (True, False, None) for entry in item["repositories"])

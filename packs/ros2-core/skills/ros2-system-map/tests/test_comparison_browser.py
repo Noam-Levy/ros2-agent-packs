@@ -56,6 +56,24 @@ class ChangesTests(unittest.TestCase):
         self.assertIn("no further steps", result["all"])
         self.assertEqual(result["on"], ["view/Listener"])
 
+    def test_nodes_do_not_affect_each_other_through_their_launch_file(self):
+        script = """const reached = name => impactLevels(graph.comparison.changes.find(c => c.name === name).part, 99).flat()
+              .map(item => thingName(thing(item.dependent)));
+            return {talker: reached('robot/src/talker.cpp::Talker')};"""
+        with tempfile.TemporaryDirectory() as directory:
+            root, pages = Path(directory) / "ws", [Path(directory) / name for name in ("a.html", "b.html")]
+            files = {**FILES, "robot/src/other.cpp": FILES["robot/src/talker.cpp"].replace("Talker", "Other").replace("chat", "far"),
+                     "robot/CMakeLists.txt": FILES["robot/CMakeLists.txt"] + "add_executable(other src/other.cpp)\ninstall(TARGETS other DESTINATION lib/robot)\n"}
+            for page, factor in zip(pages, "23"):
+                for name, text in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text.replace("x * 2", f"x * {factor}") if name.endswith("talker.cpp") else text)
+                run(root, page, *(["--earlier", pages[0]] if page == pages[1] else []))
+            found = self.drive(script, embedded(pages[1]))["talker"]
+        self.assertIn("robot/launch/all.launch.xml", found)
+        self.assertIn("view/Listener", found)
+        self.assertFalse([name for name in found if "Other" in name or name == "other"])
+
     def test_marks_have_a_sign_and_a_label(self):
         result = self.drive("""openView('');
             const sign = key => { const e = item('node', key); return [e.querySelector('.mark text')?.textContent, e.getAttribute('aria-label')]; };

@@ -9,6 +9,10 @@ from typing import Iterator, NamedTuple
 # The list of the graph that holds each kind of part.
 LISTS = {"node": "nodes", "endpoint": "endpoints", "unattributed": "unattributed", "interface": "interfaces", "symbol": "symbols",
          "launch-file": "launch_files", "instance": "instances", "connection": "connections"}
+# Configuration reaches the parts that a launch file starts, and a launch file holds what it starts. A path that used both
+# directions would lead to parts that only have the launch file or the implementation in common.
+FLOWS = {"is included by": "down", "is configured in": "down", "is started by": "down",
+         "includes": "up", "configures": "up", "runs": "up"}
 Part = tuple  # (kind, index in the list of the graph), with the launch view for a connection in a view
 
 

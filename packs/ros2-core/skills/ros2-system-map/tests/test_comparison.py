@@ -257,6 +257,27 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("older version", result.stderr)
         self.assertNotIn("comparison", embedded(self.page))
 
+    def test_a_damaged_page_gives_a_clear_message(self):
+        page, graph = self.earlier.read_text(), embedded(self.earlier)
+        start = page.index('type="application/json">') + 24
+        end = page.index("</script>", start)
+        broken = [{**graph, "revision": item} for item in ({}, None, {**graph["revision"], "time": 5}, {**graph["revision"], "repositories": [1]})]
+        broken += [{key: value for key, value in graph.items() if key != "nodes"}, {**graph, "nodes": []}, {**graph, "endpoints": [1]}]
+        for item in broken:
+            with self.subTest(str(item)[:80]):
+                self.earlier.write_text(page[:start] + json.dumps(item).replace("<", "\\u003c") + page[end:])
+                result = run(self.root, self.page, "--earlier", self.earlier)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("is damaged or from a version", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_an_error_that_went_with_its_connection_is_solved(self):
+        self.edit("view/view/listener.py", "Pose", "Point")
+        self.build(self.earlier)
+        self.edit("robot/src/talker.cpp", '"chat"', '"talk"')
+        first = self.compare()["changes"][0]
+        self.assertEqual((first["group"], first["change"]), ("Solved errors", "removed"))
+
     def test_a_replaced_earlier_page_gives_a_warning(self):
         self.edit("robot/src/talker.cpp", "x * 2", "x * 3")
         self.assertIn("copy of the earlier page", self.build(self.earlier, "--earlier", self.earlier).stderr)
@@ -333,6 +354,14 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(self.revision()["environment"], {"name": None, "origin": "unknown"})
         self.assertEqual(self.revision(ROS_DISTRO="jazzy")["environment"], {"name": "jazzy", "origin": "sourced environment"})
         self.assertEqual(self.revision("--environment", "humble", ROS_DISTRO="jazzy")["environment"], {"name": "humble", "origin": "option"})
+
+    def test_a_filter_program_of_the_repository_does_not_run(self):
+        commit = self.repository("")
+        subprocess.run(["git", "-C", str(self.root), "config", "filter.own.clean", f"touch {self.folder}/started; cat"], check=True)
+        (self.root / ".gitattributes").write_text("*.py filter=own\n")
+        os.utime(self.root / "a.py", (1, 1))
+        self.assertEqual(self.revision()["repositories"], [{"folder": ".", "commit": commit, "uncommitted": None}])
+        self.assertFalse((self.folder / "started").exists())
 
     def test_a_fixed_time_gives_the_same_page(self):
         self.repository("")

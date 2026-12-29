@@ -42,6 +42,9 @@ An observed node whose full name does not equal the full name of any node instan
 **Map revision**:
 A generated map tied to a particular source revision and analysis time. A later invocation can compare its map revision with an earlier one, which the user supplies as its generated page.
 
+**Potential impact**:
+The parts of a system that depend on a changed part through relations that the source proves, directly or in more steps. It is not a proof that behavior breaks. _Avoid_: breakage, affected parts.
+
 **Target environment**:
 The ROS distribution and relevant environment context used to interpret one map revision. A revision has one labeled target environment; another distribution or configuration produces another revision.
 
