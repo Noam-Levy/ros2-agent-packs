@@ -30,6 +30,12 @@ ROS entities and connections inferred from source, package metadata, launch desc
 **Runtime snapshot**:
 An optional observation of a running ROS graph, labeled with the environment and capture time. It is taken on the computer that generates the map. It supplements static topology and does not silently replace it.
 
+**Final name**:
+The full name of a node, topic, service, or action after launch namespaces, remappings, and parameter values are applied. _Avoid_: resolved name, real name.
+
+**Launch view**:
+The node instances that one top-level launch file starts, directly and through its includes, connected by their final names. A top-level launch file is one that no other launch file in the source boundary includes.
+
 **Runtime-only node**:
 An observed node whose full name does not equal the full name of any node instance in the static topology. It is shown in its own group and is never matched by similarity.
 
@@ -52,7 +58,7 @@ A selectable, directional visual relationship between ROS endpoints. The overvie
 Observed names, namespaces, endpoint roles, interface types, and QoS from a running ROS graph. A runtime snapshot does not include topic message payloads.
 
 **QoS finding**:
-An incompatible publisher/subscriber QoS pairing is an error; a compatible pairing with unequal QoS settings is a warning. Each endpoint's settings retain their evidence source.
+An incompatible publisher/subscriber QoS pairing is an error; a compatible pairing with unequal QoS settings, other than queue depth, is a warning. Each endpoint's settings retain their evidence source.
 
 **Setting provenance**:
 How a QoS setting got its value: written in source, taken from a named profile, or left at the ROS default. A setting that source does not establish is unknown.

@@ -43,7 +43,7 @@ Each topic endpoint has `qos.settings`. Each setting has a value, its source tex
 
 - `explicit`: the source writes the value.
 - `profile`: the value comes from a predefined profile that the source names, such as `rclcpp::SensorDataQoS`.
-- `default`: the source does not write the value, so the ROS default applies. The profile values are those of ROS 2 Humble.
+- `default`: the source does not write the value, so the ROS default applies. The default and profile values are those of ROS 2 Humble, and the page says so; other distributions can differ.
 - `unknown`: the source does not establish the value, for example a node parameter, a C++ class member that is not a constant, a value that differs between branches, or a variable that another function can change.
 - `not used`: the depth of a keep-all history.
 
@@ -156,7 +156,7 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 - Search finds nodes, packages, the used parts of external packages, topics, services, actions, launch files, node instances, functions and classes by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Two endpoints of the same node are listed on the node but not connected. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
-- Each connection has `findings`. An `error` means that the endpoints cannot communicate: incompatible QoS by the DDS request/offered rules, or different interface types with the same name. A `warning` means compatible QoS with unequal settings, which includes a different history depth. An `incomplete` finding names the facts that are missing; do not report it as an error or as compatible.
+- Each connection has `findings`. An `error` means that the endpoints cannot communicate: incompatible QoS by the DDS request/offered rules, or different interface types with the same name. A `warning` means compatible QoS with unequal settings. A different queue depth alone gives no finding. An `incomplete` finding names the facts that are missing; do not report it as an error or as compatible.
 - QoS override parameters can change settings at runtime. The map shows the values in the source.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.
 - Report unresolved names and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved names on each node, and a button above the details panel lists the endpoints without a known node.

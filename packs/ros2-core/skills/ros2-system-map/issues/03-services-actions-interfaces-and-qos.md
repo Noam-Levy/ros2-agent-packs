@@ -10,5 +10,5 @@
 - [x] Topic, service, and action interface definitions are navigable from their connections.
 - [x] Publisher and subscriber QoS settings are shown separately with evidence provenance.
 - [x] Incompatible publisher/subscriber QoS pairings are reported as errors.
-- [x] Compatible but unequal QoS settings are reported as warnings.
+- [x] Compatible but unequal QoS settings, other than queue depth, are reported as warnings.
 - [x] Findings are omitted or marked incomplete when available evidence cannot establish compatibility.

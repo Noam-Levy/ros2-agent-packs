@@ -2,7 +2,7 @@
 
 **What to build:** A maintainer can inspect an already-running ROS 2 system and compare its observed graph metadata with the source-derived map, without starting nodes or recording message payloads.
 
-**Blocked by:** 02 — Explore node implementations and launch configuration; 03 — Inspect services, actions, interfaces, and QoS; 10 — Separate same-name nodes, leave out test code, and reuse descriptions.
+**Blocked by:** 02 — Explore node implementations and launch configuration; 03 — Inspect services, actions, interfaces, and QoS; 10 — Separate same-name nodes, leave out test code, and reuse descriptions; 11 — Connect launched nodes by their final names.
 
 **Status:** ready-for-agent
 

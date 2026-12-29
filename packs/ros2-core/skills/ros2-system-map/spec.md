@@ -38,6 +38,7 @@ Static analysis is the baseline. Users may add an optional, read-only runtime gr
 ## Implementation Decisions
 
 - The first reader is a developer who is new to the codebase; the second is a coding agent. When they need different things, the page serves the first and the query command serves the second.
+- A launch view shows the nodes that one top-level launch file starts, with its includes, connected by their final names: namespaces, remappings, and parameter values are applied. Nodes of different top-level launch files are never connected to each other, because they can be alternatives. A name that these facts do not decide stays unresolved. The source view, with the names in the code, stays available.
 - Test code is not read. It gives no nodes, connections, symbols, or descriptions, and the page has no control or count for it. The skill documentation states this.
 - Classes with the same name in one package are separate nodes, told apart by their source file.
 - The skill belongs to `ros2-core` and is invoked on demand. CI may invoke the same workflow; map generation is not tied to a workspace build.
@@ -48,7 +49,7 @@ Static analysis is the baseline. Users may add an optional, read-only runtime gr
 - Preserve launch expressions and names that cannot be resolved statically. A runtime observation may be shown separately as evidence for the resolved name.
 - Index every C++ and Python function and class in the source boundary. Each has a concise model-written description. A new map reuses the description from a supplied earlier map when the symbol's code is unchanged, so the model writes only new and changed ones.
 - Represent evidence provenance on graph facts and findings. Keep extracted, observed, and inferred facts distinguishable.
-- Treat incompatible publisher/subscriber QoS as an error. Treat compatible but unequal QoS settings as a warning. Show per-endpoint settings with the source of each setting.
+- Treat incompatible publisher/subscriber QoS as an error. Treat compatible but unequal QoS settings as a warning, except queue depth, which each side chooses for itself. Default and profile values are those of ROS 2 Humble, and the map states this. QoS of services and actions is not read. Show per-endpoint settings with the source of each setting.
 - Runtime snapshot mode is an explicit, read-only inspection of an already-running system. It runs on the computer that generates the map and collects graph metadata only; it does not start launch files or capture topic payloads. An observed node matches a static node instance only when their full names are equal; all others are shown as runtime-only.
 - The agent reads the used parts of an external package on its hosting site, at a fixed commit, without cloning. If that is not possible, or the user wants the full package, the agent asks before it makes a temporary copy and deletes the copy after the map is made. Without consent, the package is shown as external and not read. Manifest version declarations are candidate evidence and do not silently choose a source.
 - The primary artifact is one self-contained HTML page with embedded graph data. It must browse offline and be usable from static hosting. Agent questions are asked in the coding-agent session, which queries the embedded data through a command with fixed operations. Every answer includes its evidence.

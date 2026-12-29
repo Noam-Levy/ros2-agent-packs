@@ -447,11 +447,15 @@ class FindingTests(unittest.TestCase):
                 self.assertEqual((finding["type"], finding["level"], finding["compatible"], finding["settings"]),
                                  ("qos", "error", False, [setting]))
 
+    def test_queue_depth_alone_gives_no_finding(self):
+        self.assertEqual(pair("rclcpp::QoS(1)", "rclcpp::QoS(9)"), [])
+        self.assertEqual(pair("rclcpp::QoS(5).keep_last(depth_)", "rclcpp::QoS(9)"), [])
+
     def test_compatible_but_unequal_settings_are_warnings(self):
         for settings, offered, requested in (
                 (["reliability"], "reliable()", "best_effort()"), (["durability"], "transient_local()", "durability_volatile()"),
                 (["deadline"], "deadline(1s)", "deadline(2s)"), (["deadline"], "deadline(1s)", "reliable()"),
-                (["depth"], "keep_last(1)", "keep_last(9)"), (["history"], "keep_all()", "keep_last(5)"),
+                (["history"], "keep_all()", "keep_last(5)"),
                 (["lifespan"], "lifespan(1s)", "reliable()")):
             with self.subTest(settings, offered=offered):
                 finding, = pair(f"rclcpp::QoS(5).{offered}", f"rclcpp::QoS(5).{requested}")
@@ -705,7 +709,7 @@ class ContractBrowserTests(unittest.TestCase):
         self.assertIn("1 with a warning", result["overview"])
         self.assertIn("1 not established from source", result["overview"])
         for part in ("Incompatible QoS. reliability: offered best_effort, requested reliable", "float32 volts",
-                     "robot_msgs/msg/Battery.msg:1", "Publisher QoS", "from a named profile: rclcpp::SensorDataQoS",
+                     "robot_msgs/msg/Battery.msg:1", "Publisher QoS", "from a named Humble profile: rclcpp::SensorDataQoS",
                      "Subscriber QoS", "written in source: ReliabilityPolicy.RELIABLE", "ROS default"):
             self.assertIn(part, result["details"])
         self.assertEqual(result["tables"], 2)

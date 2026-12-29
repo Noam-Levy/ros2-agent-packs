@@ -101,10 +101,9 @@ def compatible(setting: str, offered: object, requested: object) -> bool | None:
 
 
 def compare(offered: dict, requested: dict) -> dict[str, object] | None:
-    """Return the finding for a publisher and a subscriber, or None when all settings are known and equal."""
-    pairs = {key: (offered[key]["value"], requested[key]["value"]) for key in SETTINGS}
-    if "keep_all" in pairs["history"]:
-        del pairs["depth"]
+    """Return the finding for a publisher and a subscriber, or None when all settings except the depth are known and equal."""
+    # Each side has its own queue, so different depths are normal.
+    pairs = {key: (offered[key]["value"], requested[key]["value"]) for key in SETTINGS if key != "depth"}
     rules = {key: compatible(key, *pairs[key]) for key in [*POLICIES, "deadline", "liveliness_lease_duration"]}
     failed = [key for key in pairs if rules.get(key) is False]
     open_rules = [key for key in pairs if key in rules and rules[key] is None]

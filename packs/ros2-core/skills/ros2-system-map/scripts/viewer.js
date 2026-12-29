@@ -469,7 +469,7 @@ function connectionInterface({from, to}) {
   return '<h3>Interface</h3>' + (same ? [from] : [from, to]).map(interfaceDefinition).join('');
 }
 
-const provenance = {explicit: 'written in source', profile: 'from a named profile', default: 'ROS default',
+const provenance = {explicit: 'written in source', profile: 'from a named Humble profile', default: 'ROS 2 Humble default',
   unknown: 'not established', 'not used': 'not used with keep_all'};
 
 function qosSettings(item) {
