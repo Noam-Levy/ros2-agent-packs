@@ -217,6 +217,9 @@ def render(graph: dict[str, object]) -> str:
     missing = len(graph["unattributed"])
     unattributed = (f'<button type="button" data-select="unattributed" data-key="">{counted(missing, "endpoint")} '
                     'without a known node</button>') if missing else ""
+    views = "".join(f'<button type="button" data-select="{view}" data-key="">{label}</button>'
+                    for view, key, label in (("launch", "launch_files", "Launch files"), ("code", "symbols", "Code"))
+                    if graph.get(key))
     graph_json = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -227,7 +230,7 @@ def render(graph: dict[str, object]) -> str:
 <header>
 <h1>ROS 2 system map</h1>
 <div class="search" role="search">
-<input id="search" type="search" placeholder="Search nodes, packages, topics" aria-label="Search nodes, packages, topics, services and actions" autocomplete="off" spellcheck="false" aria-controls="results">
+<input id="search" type="search" placeholder="Search nodes, topics, launch files, code" aria-label="Search nodes, packages, topics, services, actions, launch files, functions and classes" autocomplete="off" spellcheck="false" aria-controls="results">
 <div id="results" hidden></div>
 </div>
 <a class="skip" href="#details">Skip to details</a>
@@ -248,7 +251,7 @@ def render(graph: dict[str, object]) -> str:
 </div>
 </section>
 <aside aria-label="Details">
-<nav aria-label="Details views"><button type="button" data-select="overview" data-key="">Overview</button>{unattributed}</nav>
+<nav aria-label="Details views"><button type="button" data-select="overview" data-key="">Overview</button>{views}{unattributed}</nav>
 <div id="details" tabindex="-1"></div>
 </aside>
 </main>

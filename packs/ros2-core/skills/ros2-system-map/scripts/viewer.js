@@ -25,6 +25,21 @@ function channelOf(item) {
 for (const item of [...graph.endpoints, ...graph.unattributed]) if (item.name !== null) channelOf(item).endpoints.push(item);
 for (const link of links) channelOf(link).links.push(link);
 
+const instances = new Map((graph.instances ?? []).map(instance => [instance.id, instance]));
+const launchFiles = new Map((graph.launch_files ?? []).map(file => [file.id, file]));
+const symbols = new Map((graph.symbols ?? []).map(symbol => [symbol.id, symbol]));
+const fileOf = symbol => symbol.id.split('::')[0];
+const callers = new Map(), members = new Map(), sourceFiles = new Map();
+function addTo(map, key, value) {
+  if (map.has(key)) map.get(key).push(value);
+  else map.set(key, [value]);
+}
+for (const symbol of symbols.values()) {
+  symbol.calls.forEach(id => addTo(callers, id, symbol));
+  if (symbol.parent) addTo(members, symbol.parent, symbol);
+  addTo(sourceFiles, fileOf(symbol), symbol);
+}
+
 // HTML parts for the details panel
 
 const escape = value => String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -80,7 +95,37 @@ const views = {
   node: {
     find: id => nodes.get(id),
     title: node => ['Node', node.name],
-    sections: [nodeImplementation, nodeEndpoints],
+    sections: [nodeDescription, nodeImplementation, nodeEndpoints, nodeInstances, nodeCode],
+  },
+  launch: {
+    find: () => graph,
+    title: () => ['Map', 'Launch files'],
+    sections: [launchIndex],
+  },
+  'launch-file': {
+    find: id => launchFiles.get(id),
+    title: file => ['Launch file', file.id],
+    sections: [launchFileInstances, launchFileIncludes, launchFileArguments, launchFileUnresolved, launchFileUsers],
+  },
+  instance: {
+    find: id => instances.get(id),
+    title: instance => [`Node instance (${instance.kind})`, instanceName(instance)],
+    sections: [instanceSource, instanceImplementation, instanceCircumstances, configuration, instanceLaunch],
+  },
+  code: {
+    find: () => graph,
+    title: () => ['Map', 'Code'],
+    sections: [codeIndex],
+  },
+  'source-file': {
+    find: path => sourceFiles.has(path) ? path : undefined,
+    title: path => ['Source file', path],
+    sections: [sourceFileSymbols],
+  },
+  symbol: {
+    find: id => symbols.get(id),
+    title: symbol => [title(symbol.kind), symbol.name],
+    sections: [symbolDescription, symbolSource, symbolBases, symbolMembers, symbolCalls, symbolCallers, symbolUnresolved],
   },
   channel: {
     find: key => channels.get(key),
@@ -145,6 +190,178 @@ function channelConnections(channel) {
 function connectionEnds(link) {
   return `<p>${select('channel', channelKey(link), `All endpoints of ${link.name}`)}</p>`
     + list([link.from, link.to].map(item => endpointItem(item, endpointNode)));
+}
+
+// Launch configuration
+
+function setting(item) {
+  if (!item) return 'not set';
+  if (item.value !== null) return code(typeof item.value === 'string' ? item.value : JSON.stringify(item.value));
+  const fallback = item.default === null ? '' : `, default ${code(typeof item.default === 'string' ? item.default : JSON.stringify(item.default))}`;
+  return `<span class="warn">unresolved</span> ${code(item.expression)}${fallback}`;
+}
+
+const conditional = item => (item.conditions ?? []).map(text => `<br>only ${code(text)}`).join('');
+const configured = (html, item) => `${html}<div class="meta">${source(item.evidence)}${conditional(item)}</div>`;
+const unresolvedText = item => `<span class="warn">unresolved</span> ${code(item.expression)}`;
+
+function instanceName(instance) {
+  const shown = instance.name ?? instance.plugin ?? instance.executable;
+  return String(shown?.value ?? shown?.expression ?? 'unnamed');
+}
+
+const instanceLink = instance =>
+  `${select('instance', instance.id, instanceName(instance))}<div class="meta">${breakable(instance.launch_file)}</div>`;
+
+function launchIndex() {
+  return section('Launch files', [...launchFiles.keys()].map(id => {
+    const count = [...instances.values()].filter(instance => instance.launch_file === id).length;
+    return `${select('launch-file', id, id)} <small>${counted(count, 'node instance')}</small>`;
+  }));
+}
+
+function launchFileInstances(file) {
+  const own = [...instances.values()].filter(instance => instance.launch_file === file.id);
+  return `<p>${source(file.evidence)}</p>` + (section('Node instances', own.map(instance =>
+    select('instance', instance.id, instanceName(instance)))) || '<p>No node instance found in this file.</p>');
+}
+
+const includedFile = include => include.file && [...launchFiles.values()].find(file => file.evidence.path === include.file.path);
+
+function includeItem(include, name) {
+  const given = include.arguments.map(item => `<br>${code(item.name ?? '?')} = ${setting(item.value)}`).join('');
+  const loops = include.loops.map(text => `<br>repeated ${code(text)}`).join('');
+  return configured(name, include) + `<div class="meta">${[given && `Arguments:${given}`, loops].join('')}</div>` + configuration(include);
+}
+
+function launchFileIncludes(file) {
+  return section('Includes', file.includes.map(include => {
+    const target = includedFile(include);
+    return includeItem(include, target ? select('launch-file', target.id, target.id)
+      : `${setting(include.path)} ${include.file ? source(include.file) : '(not found in source)'}`);
+  }));
+}
+
+function launchFileArguments(file) {
+  return section('Launch arguments', file.arguments.map(item =>
+    configured(`${code(item.name ?? item.name_expression)}, default ${setting(item.default)}`, item)));
+}
+
+function launchFileUnresolved(file) {
+  return section('Not interpreted', file.unresolved.map(item =>
+    configured(`${unresolvedText(item)}<br>${escape(item.reason)}`, item)));
+}
+
+function launchFileUsers(file) {
+  const users = [...launchFiles.values()].flatMap(user => user.includes.filter(include => includedFile(include) === file)
+    .map(include => includeItem(include, select('launch-file', user.id, user.id))));
+  return section('Included by', users);
+}
+
+function instanceSource(instance) {
+  const program = instance.plugin ? ['Plugin', instance.plugin] : ['Executable', instance.executable];
+  const rows = [['Package', instance.package], program, ['Name', instance.name], ['Namespace', instance.namespace]];
+  if (instance.container) rows.push(['Container', instance.container]);
+  const untraced = instance.traced ? '' : '<p class="warn">No launch description that uses this action was found.</p>';
+  return `<dl>${rows.map(([name, value]) => `<dt>${name}</dt><dd>${setting(value)}</dd>`).join('')}
+    <dt>Launch file</dt><dd>${select('launch-file', instance.launch_file, instance.launch_file)}<br>${source(instance.evidence)}</dd></dl>${untraced}`;
+}
+
+function instanceImplementation(instance) {
+  return (section('Implementation', instance.implementations.map(id => select('node', id, id)))
+    || `<h3>Implementation</h3><p><span class="warn">not known</span> ${escape(instance.implementation_note)}</p>`)
+    + section('Evidence for the implementation', instance.implementation_evidence.map(source));
+}
+
+function instanceCircumstances(instance) {
+  return section('Only when', instance.conditions.map(code)) + section('Repeated', instance.loops.map(code));
+}
+
+function configuration(item) {
+  const remapping = entry => configured(entry.from && entry.to
+    ? `${setting(entry.from)} → ${setting(entry.to)}` : unresolvedText(entry), entry);
+  const parameter = entry => {
+    if (entry.kind === 'value') return configured(`${code(entry.name)} = ${setting(entry.value)}`, entry);
+    if (entry.kind !== 'file') return configured(unresolvedText(entry), entry);
+    const found = entry.file ? source(entry.file) : 'not found in source';
+    return configured(`File ${setting(entry.path)}<br>${found}${entry.rewritten ? ', changed at launch' : ''}`, entry);
+  };
+  return section('Namespaces from groups', item.pushed_namespaces.map(entry => configured(setting(entry), entry)))
+    + section('Remappings', item.remappings.map(remapping)) + section('Parameters', item.parameters.map(parameter));
+}
+
+function instanceLaunch(instance) {
+  const raw = [['arguments', instance.arguments], ['ros_arguments', instance.ros_arguments], ['more settings', instance.unpacked_arguments]];
+  return section('Not interpreted', raw.filter(([, text]) => text).map(([name, text]) => `${name} ${code(text)}`))
+    + launchFileUsers(launchFiles.get(instance.launch_file));
+}
+
+function nodeInstances(node) {
+  if (!launchFiles.size) return '';
+  const own = [...instances.values()].filter(instance => instance.implementations.includes(node.id));
+  return section('Node instances', own.map(instanceLink)) || '<p>No launch file in source is known to start this node.</p>';
+}
+
+// Functions and classes
+
+const description = symbol => symbol.description
+  ? `${escape(symbol.description.text)} <small>(${escape(symbol.description.provenance)})</small>` : '<span class="warn">No description</span>';
+const symbolLink = symbol => `${select('symbol', symbol.id, symbol.name)}<div class="meta">${description(symbol)}</div>`;
+
+/** The class of a node, or the functions around a node that has no class. */
+function symbolsOf(node) {
+  const classes = [...symbols.values()].filter(symbol => symbol.node === node.id);
+  return classes.length ? classes : [...symbols.values()].filter(symbol => !symbol.parent
+    && symbol.evidence.path === node.evidence.path && symbol.evidence.line <= node.evidence.line && node.evidence.line <= symbol.end_line);
+}
+
+function nodeDescription(node) {
+  return symbolsOf(node).slice(0, 1).map(symbolDescription).join('');
+}
+
+function nodeCode(node) {
+  return symbolsOf(node).map(symbol => section('Code', [symbolLink(symbol)]) + symbolMembers(symbol)).join('');
+}
+
+function codeIndex() {
+  const missing = [...symbols.values()].filter(symbol => !symbol.description).length;
+  return `<p>${counted(symbols.size, 'function or class', 'functions and classes')}, ${missing} without a description.</p>`
+    + section('Source files', [...sourceFiles].map(([path, own]) => `${select('source-file', path, path)} <small>${own.length}</small>`));
+}
+
+function sourceFileSymbols(path) {
+  return section('Functions and classes', sourceFiles.get(path).map(symbolLink));
+}
+
+function symbolDescription(symbol) {
+  return `<p>${description(symbol)}</p>`;
+}
+
+function symbolMembers(symbol) {
+  return section('Members', (members.get(symbol.id) ?? []).map(symbolLink));
+}
+
+function symbolCalls(symbol) {
+  return section('Uses', symbol.calls.map(id => symbolLink(symbols.get(id))));
+}
+
+function symbolCallers(symbol) {
+  return section('Used by', (callers.get(symbol.id) ?? []).map(symbolLink));
+}
+
+function symbolSource(symbol) {
+  const rows = [['Source', source(symbol.evidence)], ['File', select('source-file', fileOf(symbol), fileOf(symbol))]];
+  if (symbol.node) rows.push(['Node', select('node', symbol.node, symbol.node)]);
+  if (symbol.parent) rows.push(['Part of', select('symbol', symbol.parent, symbols.get(symbol.parent).name)]);
+  return `<dl>${rows.map(([name, value]) => `<dt>${name}</dt><dd>${value}</dd>`).join('')}</dl>`;
+}
+
+function symbolBases(symbol) {
+  return section('Inherits from', symbol.bases.map(base => base.symbol ? symbolLink(symbols.get(base.symbol)) : code(base.name)));
+}
+
+function symbolUnresolved(symbol) {
+  return section('Calls that source does not resolve', symbol.unresolved_calls.map(call => configured(code(call.name), call)));
 }
 
 // Findings, interfaces and QoS of a connection
@@ -227,6 +444,16 @@ function related(kind, key) {
   } else if (kind === 'package') {
     found.package.add(entity);
     graph.nodes.forEach(node => node.package === entity && found.node.add(node.id));
+  } else {
+    let owner = kind === 'symbol' ? entity : null;
+    while (owner && !owner.node) owner = symbols.get(owner.parent);
+    if (owner) found.node.add(owner.node);
+    if (kind === 'instance') entity.implementations.forEach(id => found.node.add(id));
+    if (kind === 'launch-file') for (const instance of instances.values()) {
+      if (instance.launch_file === key) instance.implementations.forEach(id => found.node.add(id));
+    }
+    // A selection without a box must not dim the whole canvas.
+    if (!found.node.size) return null;
   }
   return found;
 }
@@ -248,7 +475,7 @@ function paint() {
   byId('focus').disabled = !hasSelection();
 }
 
-const hasSelection = () => !['overview', 'unattributed'].includes(selection.kind);
+const hasSelection = () => !['overview', 'unattributed', 'launch', 'code'].includes(selection.kind);
 
 function choose(kind, key, {move = false} = {}) {
   const view = views[kind], entity = view.find(key);
@@ -278,6 +505,9 @@ document.addEventListener('click', event => {
 
 // Search
 
+// A long result list makes each key press slow.
+const MAX_SYMBOLS = 100;
+
 function runSearch() {
   const text = search.value.trim().toLowerCase();
   if (!text) {
@@ -291,8 +521,12 @@ function runSearch() {
   const unresolved = [...graph.endpoints, ...graph.unattributed].filter(item => item.name === null && has(item.name_expression));
   const foundPackages = graph.packages.filter(has);
   const foundChannels = [...channels].filter(([, channel]) => has(channel.name)).sort(([a], [b]) => a < b ? -1 : 1);
+  const foundFiles = [...launchFiles.values()].filter(file => has(file.id));
+  const foundInstances = [...instances.values()].filter(instance =>
+    ['name', 'package', 'executable', 'plugin'].some(key => instance[key] && has(String(instance[key].value ?? instance[key].expression))));
+  const foundSymbols = [...symbols.values()].filter(symbol => has(symbol.name) || has(symbol.description?.text ?? ''));
   matches = {
-    node: new Set([...foundNodes, ...graph.nodes.filter(node => foundPackages.includes(node.package))].map(node => node.id)),
+    node: new Set([...foundInstances.flatMap(instance => instance.implementations), ...foundNodes, ...graph.nodes.filter(node => foundPackages.includes(node.package))].map(node => node.id)),
     channel: new Set(foundChannels.map(([key]) => key)),
     package: new Set(foundPackages),
     connections: new Set(foundChannels.flatMap(([, channel]) => channel.links.map(link => link.index))),
@@ -300,14 +534,20 @@ function runSearch() {
   // A topic without connections has no box, so its nodes show where it is.
   for (const [, channel] of foundChannels) channel.endpoints.forEach(item => item.node && matches.node.add(item.node));
   unresolved.forEach(item => item.node && matches.node.add(item.node));
-  const count = counted(unresolved.length + foundNodes.length + foundPackages.length + foundChannels.length, 'match', 'matches');
+  const count = counted(unresolved.length + foundNodes.length + foundPackages.length + foundChannels.length
+    + foundFiles.length + foundInstances.length + foundSymbols.length, 'match', 'matches');
   results.innerHTML = `<p>${count}</p>`
     + section('Topics, services and actions', foundChannels.map(([key, channel]) =>
       `${select('channel', key, channel.name)} <small>${escape(channel.kind)}</small>`))
     + section('Nodes', foundNodes.map(node => `${select('node', node.id, node.name)} <small>${escape(node.package)}</small>`))
     + section('Unresolved names', unresolved.map(item =>
       `${select(item.node ? 'node' : 'unattributed', item.node ?? '', item.name_expression)} <small>${escape(item.node ?? 'no known node')}</small>`))
-    + section('Packages', foundPackages.map(name => select('package', name, name)));
+    + section('Packages', foundPackages.map(name => select('package', name, name)))
+    + section('Launch files', foundFiles.map(file => select('launch-file', file.id, file.id)))
+    + section('Node instances', foundInstances.map(instanceLink))
+    + section('Functions and classes', foundSymbols.slice(0, MAX_SYMBOLS).map(symbol =>
+      `${select('symbol', symbol.id, symbol.name)} <small>${breakable(fileOf(symbol))}</small>`))
+    + (foundSymbols.length > MAX_SYMBOLS ? `<p>${foundSymbols.length - MAX_SYMBOLS} more functions and classes. Type more to see them.</p>` : '');
   results.hidden = false;
   byId('status').textContent = count;
   paint();

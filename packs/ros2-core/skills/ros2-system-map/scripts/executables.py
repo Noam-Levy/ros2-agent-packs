@@ -1,0 +1,306 @@
+"""Find the node implementations that package executables and components run."""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cpp_source import CPP_NODE_VARIABLE, CppFile, find_line
+from python_source import PyFile
+from python_values import PyValues
+from ros_source import evidence
+from symbol_index import Symbol, SymbolIndex
+
+
+CMAKE_TOKEN = re.compile(r'#\[\[.*?\]\]|#[^\n]*|"(?:\\.|[^"\\])*"|[()]|[^\s()"#]+', re.DOTALL)
+CPP_REGISTERED = re.compile(r"\b(?:RCLCPP_COMPONENTS_REGISTER_NODE|CLASS_LOADER_REGISTER_CLASS)\s*\(\s*([\w:]+)")
+CPP_CONSTRUCTED = re.compile(
+    r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)\s*>|\bnew\s+([\w:]+)|\b([\w:]+)::make_(?:shared|unique)\s*\("
+    r"|(?<![\w:])((?:\w+::)*\w+)\s+\w+\s*[({;]")
+LIST_CHANGES = {"INSERT", "PREPEND", "FILTER", "TRANSFORM", "POP_BACK", "POP_FRONT"}
+SKIPPED_SOURCES = {"WIN32", "MACOSX_BUNDLE", "EXCLUDE_FROM_ALL"}
+
+
+@dataclass
+class Executable:
+    path: Path
+    line: int
+    sources: list[Path] = field(default_factory=list)
+    plugin: str | None = None
+    function: str | None = None
+
+
+def cmake_commands(text: str) -> list[tuple[str, list[str], int]]:
+    commands: list[tuple[str, list[str], int]] = []
+    depth, previous = 0, None
+    for match in CMAKE_TOKEN.finditer(text):
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if token == "(":
+            depth += 1
+            if depth == 1 and previous:
+                commands.append((previous.group().lower(), [], find_line(text, previous.start())))
+        elif token == ")":
+            depth = max(0, depth - 1)
+        elif depth and commands:
+            commands[-1][1].append(token)
+        previous = match
+    return commands
+
+
+class CMakePackage:
+    """The executables and components that one CMake package declares."""
+
+    def __init__(self, folder: Path, add_executable, add_component) -> None:
+        self.add_executable, self.add_component = add_executable, add_component
+        self.functions: dict[str, tuple[list[str], list]] = {}
+        self.targets: dict[str, list[tuple[Path, int, list[Path]]]] = {}
+        self.renamed: dict[str, str] = {}
+        self.branches = 0
+        self.reading: set[Path] = set()
+        self.read(folder, {})
+        for target, declarations in self.targets.items():
+            for path, line, sources in declarations:
+                add_executable(self.renamed.get(target, target), Executable(path, line, sources))
+
+    def read(self, folder: Path, variables: dict[str, str | None], parent=None) -> None:
+        """Run the file of a folder; `parent` holds the variables that PARENT_SCOPE changes."""
+        folder = Path(os.path.normpath(folder))
+        file = folder / "CMakeLists.txt"
+        if file.is_file() and folder not in self.reading:
+            self.reading.add(folder)
+            for name in ("CMAKE_CURRENT_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR"):
+                variables[name] = str(folder)
+            self.run(cmake_commands(file.read_text(errors="replace")), variables, file, 0, parent)
+            self.reading.discard(folder)
+
+    def expand(self, arguments: list[str], variables: dict[str, str | None]) -> list[str]:
+        found = []
+        for argument in arguments:
+            text = argument[1:-1] if argument.startswith('"') else argument
+            for _ in range(5):
+                text = re.sub(r"\$\{(\w+)\}", lambda m: m.group() if variables.get(m.group(1)) is None
+                              else str(variables[m.group(1)]), text)
+            found.extend([text] if argument.startswith('"') else filter(None, text.split(";")))
+        return found
+
+    def run(self, commands: list, variables: dict[str, str | None], file: Path, depth: int, parent=None) -> None:
+        i = 0
+        while i < len(commands):
+            name, raw, line = commands[i]
+            i += 1
+            args = self.expand(raw, variables)
+            if name in {"function", "macro", "foreach"}:
+                start, nested = i, 1
+                while i < len(commands) and nested:
+                    nested += {name: 1, "end" + name: -1}.get(commands[i][0], 0)
+                    i += 1
+                body = commands[start:i - 1]
+                if name != "foreach" and args:
+                    self.functions[args[0].lower()] = (name, args[1:], body)
+                elif args and depth < 20:
+                    items = args[1:]
+                    if items[:1] == ["IN"]:
+                        items = [value for item in items[1:] if item not in {"LISTS", "ITEMS"}
+                                 for value in ((variables.get(item) or "").split(";") if "LISTS" in items else [item])]
+                    outer = variables.get(args[0])
+                    for item in [None] if "RANGE" in items else filter(None, items):
+                        variables[args[0]] = item
+                        self.run(body, variables, file, depth + 1, parent)
+                    variables[args[0]] = outer
+            elif name == "if":
+                self.branches += 1
+            elif name == "endif":
+                self.branches -= 1
+            elif name == "project" and args:
+                variables.update({"PROJECT_NAME": args[0], "CMAKE_PROJECT_NAME": args[0],
+                                  "PROJECT_SOURCE_DIR": str(file.parent), "CMAKE_SOURCE_DIR": str(file.parent)})
+            elif name == "set" and args:
+                stop = next((n for n, item in enumerate(args) if item in {"CACHE", "PARENT_SCOPE"}), len(args))
+                value = ";".join(args[1:stop])
+                # Every branch is read, so a value that depends on the branch is not known.
+                target = variables if parent is None or "PARENT_SCOPE" not in args else parent
+                same = not self.branches or target.get(args[0], value) == value
+                target[args[0]] = value if same else None
+            elif name == "list" and len(args) > 2 and args[0] == "APPEND":
+                known = variables.get(args[1], "")
+                variables[args[1]] = None if known is None or self.branches else ";".join(filter(None, [known, *args[2:]]))
+            elif name == "list" and len(args) > 2 and args[0] == "REMOVE_ITEM":
+                known = variables.get(args[1])
+                variables[args[1]] = None if known is None or self.branches else ";".join(
+                    item for item in known.split(";") if item not in args[2:])
+            elif name == "list" and len(args) > 1 and args[0] in LIST_CHANGES:
+                variables[args[1]] = None
+            elif name == "add_subdirectory" and args and depth < 20:
+                self.read(file.parent / args[0], dict(variables), variables)
+            elif name in {"add_executable", "ament_auto_add_executable"} and args and not {"ALIAS", "IMPORTED"} & set(args):
+                folder = Path(variables["CMAKE_CURRENT_SOURCE_DIR"] or file.parent)
+                found = file, line, [folder / item for item in args[1:] if item not in SKIPPED_SOURCES]
+                if found not in self.targets.setdefault(args[0], []):
+                    self.targets[args[0]].append(found)
+            elif name == "set_target_properties" and "OUTPUT_NAME" in args[:-1]:
+                self.renamed[args[0]] = args[args.index("OUTPUT_NAME") + 1]
+            elif name == "rclcpp_components_register_node" and "PLUGIN" in args[:-1]:
+                plugin = args[args.index("PLUGIN") + 1]
+                self.add_component(plugin, file, line)
+                if "EXECUTABLE" in args[:-1]:
+                    self.add_executable(args[args.index("EXECUTABLE") + 1], Executable(file, line, plugin=plugin))
+            elif name == "rclcpp_components_register_nodes":
+                for plugin in args[1:]:
+                    self.add_component(plugin, file, line)
+            elif name == "install" and args[:1] in (["PROGRAMS"], ["FILES"]) and "DESTINATION" in args[:-1]:
+                end = args.index("DESTINATION")
+                if args[end + 1].startswith("lib/"):
+                    renamed = args[args.index("RENAME") + 1] if "RENAME" in args[:-1] else None
+                    for script in args[1:end]:
+                        self.add_executable(renamed or Path(script).name, Executable(file, line, [file.parent / script]))
+            elif name in self.functions and depth < 20:
+                kind, parameters, body = self.functions[name]
+                given = {**dict(zip(parameters, args)), "ARGN": ";".join(args[len(parameters):])}
+                if kind == "function":
+                    self.run(body, {**variables, **given}, file, depth + 1, variables)
+                    continue
+                # A macro runs in the scope of its caller; only its parameters are its own.
+                outer = {key: variables.get(key) for key in given}
+                variables.update(given)
+                self.run(body, variables, file, depth + 1, parent)
+                variables.update(outer)
+
+
+class Implementations:
+    """Links a package executable or component to the node implementations it runs, with the evidence."""
+
+    def __init__(self, root: Path, packages: dict[str, list[Path]], python: list[PyFile], cpp: list[CppFile],
+                 symbols: SymbolIndex, node_ids: set[str]) -> None:
+        self.root, self.packages, self.symbols, self.node_ids = root, packages, symbols, node_ids
+        self.sources: dict[Path, PyFile | CppFile] = {file.path: file for file in [*python, *cpp]}
+        self.executables: dict[tuple[str, str], list[Executable]] = {}
+        self.components: dict[tuple[str, str], tuple[Path, int]] = {}
+        for package, folders in packages.items():
+            for folder in folders:
+                self.read_package(package, folder)
+        for file in cpp:
+            for match in CPP_REGISTERED.finditer(file.code):
+                self.components[file.package, match.group(1).removeprefix("::")] = file.path, find_line(file.code, match.start())
+
+    def read_package(self, package: str, folder: Path) -> None:
+        def executable(name: str, item: Executable) -> None:
+            self.executables.setdefault((package, name), []).append(item)
+
+        def component(plugin: str, path: Path, line: int) -> None:
+            self.components[package, plugin] = path, line
+
+        CMakePackage(folder, executable, component)
+        setup = self.sources.get(folder / "setup.py")
+        for item in ast.walk(setup.tree) if setup else ():
+            if not isinstance(item, ast.Dict):
+                continue
+            for key, value in zip(item.keys, item.values):
+                if isinstance(key, ast.Constant) and key.value == "console_scripts":
+                    values = PyValues(setup)
+                    for entry in values.items(value):
+                        text = values.resolve(entry)[0]
+                        match = re.fullmatch(r"\s*(\S+)\s*=\s*([\w.]+)\s*:\s*(\w+).*", text) if isinstance(text, str) else None
+                        if match:
+                            module = folder / match.group(2).replace(".", "/")
+                            executable(match.group(1), Executable(
+                                setup.path, entry.lineno, [module.with_name(module.name + ".py"), module / "__init__.py"],
+                                function=match.group(3)))
+
+    def class_node(self, symbol: Symbol | None) -> str | None:
+        node = f"{symbol.file.package}/{symbol.name}" if symbol and symbol.kind == "class" else None
+        return node if node in self.node_ids else None
+
+    def component(self, package: str, plugin: str) -> tuple[list[str], list, str | None]:
+        plugin = plugin.removeprefix("::")
+        registered = self.components.get((package, plugin))
+        if not registered:
+            return [], [], f"no registration of component {plugin} was found in package {package}"
+        chain = [evidence(registered[0], self.root, registered[1])]
+        nodes = {self.class_node(symbol) for symbol in self.symbols.named.get(plugin.split("::")[-1], ())
+                 if symbol.qualified == plugin and symbol.file.package == package} - {None}
+        return (sorted(nodes), chain, None) if nodes else ([], chain, f"the class of component {plugin} is not a recognized node")
+
+    def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
+        """Return the nodes that an executable constructs, with the place, or the reason why none is known."""
+        sources = [self.sources[path] for path in (Path(os.path.normpath(path)) for path in item.sources) if path in self.sources]
+        variable = next((path.name for path in item.sources if "${" in path.name), None)
+        if not sources:
+            if variable:
+                return {}, f"the source files of this executable depend on {variable}, which the map does not know"
+            return {}, "no source file of this executable was read"
+        nodes: dict[str, dict[str, object]] = {}
+        for file in sources:
+            is_python = isinstance(file, PyFile)
+            for name, line, is_class in python_constructed(file, item.function) if is_python else cpp_constructed(file):
+                if is_class:
+                    node = self.class_node(self.symbols.python_name(file, name) if is_python else self.symbols.cpp_class(file, name))
+                else:
+                    node = f"{file.package}/{name}" if f"{file.package}/{name}" in self.node_ids else None
+                if node:
+                    nodes.setdefault(node, evidence(file.path, self.root, line))
+        return nodes, None if nodes else "no recognized node is constructed where this executable starts"
+
+    def executable(self, package: str, name: str) -> tuple[list[str], list, str | None]:
+        found = self.executables.get((package, name), [])
+        if not found:
+            return [], [], f"no executable {name} was found in the build files of package {package}"
+        chain = [evidence(item.path, self.root, item.line) for item in found]
+        if len(found) > 1:
+            return [], chain, f"package {package} declares executable {name} more than once"
+        if found[0].plugin:
+            nodes, more, note = self.component(package, found[0].plugin)
+            return nodes, chain + [entry for entry in more if entry not in chain], note
+        started, note = self.started(found[0])
+        return sorted(started), chain + [started[node] for node in sorted(started)], note
+
+    def link(self, instance: dict[str, object]) -> None:
+        """Add the implementations of a node instance, or the reason why none is known."""
+        package = (instance["package"] or {}).get("value")
+        target = (instance["plugin"] or instance["executable"] or {}).get("value")
+        if not isinstance(package, str) or not isinstance(target, str):
+            found = [], [], "the package or executable name is not resolved"
+        elif package not in self.packages:
+            found = [], [], f"package {package} is not in the source boundary"
+        else:
+            found = self.component(package, target) if instance["plugin"] else self.executable(package, target)
+        instance.update(zip(("implementations", "implementation_evidence", "implementation_note"), found))
+
+
+def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
+    """Return (name, line, is a class) for what main() constructs, also through functions of the same file."""
+    functions = [(start, end, function.name) for _, start, end, function in file.functions
+                 if not any(first <= start < last for _, first, last, _ in file.classes)]
+    reached = [item for item in functions if item[2] == "main"]
+    for start, end, _ in reached:
+        called = set(re.findall(r"(?<![\w.])(?<!->)(\w+)\s*(?:<[^<>;]*>)?\s*\(", file.code[start:end]))
+        reached.extend(item for item in functions if item[2] in called and item not in reached)
+    found = [(next(filter(None, match.groups())), match.start(), True) for match in CPP_CONSTRUCTED.finditer(file.code)]
+    found += [(match.group(4), match.start(), False) for match in CPP_NODE_VARIABLE.finditer(file.source)]
+    return [(name.removeprefix("::"), find_line(file.code, position), is_class) for name, position, is_class in found
+            if any(start <= position < end for start, end, _ in reached)]
+
+
+def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, int, bool]]:
+    """Return (name, line, is a class) for the calls that run when a function, or the module itself, starts."""
+    functions = {item.name: item for item in file.tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    pending = [functions[function]] if function in functions else [
+        item for item in file.tree.body if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    found, seen = [], set()
+    while pending:
+        for item in ast.walk(pending.pop(0)):
+            if not isinstance(item, ast.Call):
+                continue
+            name = file.full_name(item.func)
+            if name in functions and name not in seen:
+                seen.add(name)
+                pending.append(functions[name])
+            elif name in {"rclpy.create_node", "rclpy.Node"} and item.args and isinstance(item.args[0], ast.Constant):
+                found.append((str(item.args[0].value), item.lineno, False))
+            else:
+                found.append((name, item.lineno, True))
+    return found
