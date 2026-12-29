@@ -28,6 +28,7 @@ for (const link of links) channelOf(link).links.push(link);
 const instances = new Map((graph.instances ?? []).map(instance => [instance.id, instance]));
 const launchFiles = new Map((graph.launch_files ?? []).map(file => [file.id, file]));
 const symbols = new Map((graph.symbols ?? []).map(symbol => [symbol.id, symbol]));
+const externals = new Map((graph.external_packages ?? []).map(item => [item.name, item]));
 const fileOf = symbol => symbol.id.split('::')[0];
 const callers = new Map(), members = new Map(), sourceFiles = new Map();
 function addTo(map, key, value) {
@@ -55,7 +56,12 @@ const section = (heading, items) => items.length ? `<h3>${escape(heading)} <smal
 const chip = item => `<span class="chip ${kindClass(item.kind)}">${escape(item.kind)} ${escape(item.role)}</span>`;
 const kindClass = kind => `kind-${['topic', 'service', 'action'].includes(kind) ? kind : 'other'}`;
 
-function source({path, line}) {
+/** A link to another site. The page itself loads nothing from it. */
+const outside = (url, html) => /^https?:\/\//i.test(url)
+  ? `<a class="source" href="${escape(url)}" target="_blank" rel="noopener noreferrer">${html}</a>` : html;
+
+function source({path, line, url}) {
+  if (url) return outside(url, `${breakable(path)}:${line}`);
   const href = path.split('/').map(encodeURIComponent).join('/');
   return `<a class="source" href="${href}#L${line}">${breakable(path)}:${line}</a>`;
 }
@@ -91,9 +97,14 @@ const views = {
     sections: [unattributedEndpoints],
   },
   package: {
-    find: name => graph.packages.includes(name) ? name : undefined,
-    title: name => ['Package', name],
-    sections: [packageNodes],
+    find: name => graph.packages.includes(name) || externals.has(name) ? name : undefined,
+    title: name => [externals.has(name) ? 'External package' : 'Package', name],
+    sections: [externalSource, externalVersions, externalUses, packageNodes],
+  },
+  external: {
+    find: () => graph,
+    title: () => ['Map', 'External packages'],
+    sections: [externalIndex, externalUnresolved, externalRepositories],
   },
   node: {
     find: id => nodes.get(id),
@@ -160,6 +171,7 @@ function unattributedEndpoints() {
 
 function packageNodes(name) {
   const members = graph.nodes.filter(node => node.package === name);
+  if (!members.length && externals.has(name)) return '';
   return section('Nodes', members.map(node => select('node', node.id, nodeName(node)))) || '<p>No nodes found in this package.</p>';
 }
 
@@ -193,6 +205,59 @@ function channelConnections(channel) {
 function connectionEnds(link) {
   return `<p>${select('channel', channelKey(link), `All endpoints of ${link.name}`)}</p>`
     + list([link.from, link.to].map(item => endpointItem(item, endpointNode)));
+}
+
+// External packages
+
+const externalState = name => `<span class="external">external${externals.get(name)?.source ? '' : ', not read'}</span>`;
+const externalLink = name => `${select('package', name, name)} ${externalState(name)}`;
+
+function externalIndex() {
+  // A use in a file of another external package is not a use by the selected source.
+  const isDirect = item => item.uses.some(use => use.evidence.some(place => !place.url));
+  const entry = item => `${externalLink(item.name)} <small>${counted(item.uses.length, 'use')}${item.conflict ? ', versions conflict' : ''}</small>`;
+  const all = [...externals.values()];
+  return section('Used by the selected source', all.filter(isDirect).map(entry))
+    + section('Other external packages', all.filter(item => !isDirect(item)).map(entry));
+}
+
+function externalUnresolved() {
+  return section('Uses of a package that source does not name', (graph.external_unresolved ?? []).map(item =>
+    configured(`${escape(title(item.kind))}: ${unresolvedText(item)}`, item)));
+}
+
+const versionItem = item => configured(`${item.version === null ? '<span class="warn">no version known</span>' : code(item.version)}
+  <small>${escape(item.kind)}</small>${item.url ? `<br>${outside(item.url, breakable(item.url))}` : ''}<br>${code(item.expression)}`, item);
+
+function externalRepositories() {
+  return section('Repositories in dependency files', (graph.dependency_repositories ?? []).map(item =>
+    `${escape(item.name ?? 'not read')}<br>${versionItem(item)}`));
+}
+
+function externalSource(name) {
+  const item = externals.get(name);
+  if (!item) return '';
+  if (!item.source) return '<p class="external">External, not read. Only its uses are known.</p>';
+  const {url, commit, package_url: page, version} = item.source;
+  return `<p>${externalState(name)} Files read at a fixed commit.</p><dl><dt>Origin</dt><dd>${outside(url, breakable(url))}</dd>
+    <dt>Commit</dt><dd>${outside(page, code(commit))}</dd><dt>Version there</dt><dd>${version ? code(version) : 'not written'}</dd></dl>`;
+}
+
+function externalVersions(name) {
+  const item = externals.get(name);
+  if (!item) return '';
+  return (item.conflict ? '<div class="finding warn">These declarations do not agree.</div>' : '')
+    + (section('Declared versions', item.versions.map(versionItem)) || '<p>The source declares no version of this package.</p>');
+}
+
+function externalUses(name) {
+  const item = externals.get(name);
+  const missing = item?.source ? 'not found in the files that were read' : 'not read';
+  const definition = use => (graph.interfaces ?? []).find(entry => entry.name === use.name)?.definitions
+    .map(entry => `<pre>${escape(entry.content)}</pre>${source(entry.evidence)}`).join('') ?? '';
+  return section('Uses', (item?.uses ?? []).map(use => `${code(use.name)} <small>${escape(use.kind)}</small>
+    ${use.read ? '' : `<span class="external">${missing}</span>`}${use.kind === 'interface' ? definition(use) : ''}
+    <div class="meta">${use.note ? `${escape(use.note)}<br>` : ''}Used at: ${use.evidence.map(source).join('<br>')}</div>`));
 }
 
 // Launch configuration
@@ -241,7 +306,8 @@ function launchFileIncludes(file) {
   return section('Includes', file.includes.map(include => {
     const target = includedFile(include);
     return includeItem(include, target ? select('launch-file', target.id, target.id)
-      : `${setting(include.path)} ${include.file ? source(include.file) : '(not found in source)'}`);
+      : `${setting(include.path)} ${include.file ? source(include.file)
+        : include.external_package ? externalLink(include.external_package) : '(not found in source)'}`);
   }));
 }
 
@@ -267,6 +333,7 @@ function instanceSource(instance) {
   if (instance.container) rows.push(['Container', instance.container]);
   const untraced = instance.traced ? '' : '<p class="warn">No launch description that uses this action was found.</p>';
   return `<dl>${rows.map(([name, value]) => `<dt>${name}</dt><dd>${setting(value)}</dd>`).join('')}
+    ${externals.has(instance.package?.value) ? `<dt>External package</dt><dd>${externalLink(instance.package.value)}</dd>` : ''}
     <dt>Launch file</dt><dd>${select('launch-file', instance.launch_file, instance.launch_file)}<br>${source(instance.evidence)}</dd></dl>${untraced}`;
 }
 
@@ -391,8 +458,10 @@ function connectionFindings(link) {
 function interfaceDefinition(item) {
   if (!item.interface_type) return `<p>${code(item.interface ?? 'unknown type')}: the source does not establish this ${escape(item.role)} type.</p>`;
   const found = (graph.interfaces ?? []).find(entry => entry.name === item.interface_type);
-  if (!found || found.external) return `<p>${code(item.interface_type)}: external. Its definition is not in the selected source.</p>`;
-  return found.definitions.map(entry => `<p>${code(found.name)}</p><pre>${escape(entry.content)}</pre>${source(entry.evidence)}`).join('');
+  const owner = item.interface_type.split('/')[0];
+  const mark = externals.has(owner) ? externalLink(owner) : '';
+  if (!found?.definitions.length) return `<p>${code(item.interface_type)}: external. Its definition is not in the selected source. ${mark}</p>`;
+  return found.definitions.map(entry => `<p>${code(found.name)} ${mark}</p><pre>${escape(entry.content)}</pre>${source(entry.evidence)}`).join('');
 }
 
 function connectionInterface({from, to}) {
@@ -447,6 +516,7 @@ function related(kind, key) {
   } else if (kind === 'package') {
     found.package.add(entity);
     graph.nodes.forEach(node => node.package === entity && found.node.add(node.id));
+    if (!found.node.size && externals.has(entity)) return null;
   } else {
     let owner = kind === 'symbol' ? entity : null;
     while (owner && !owner.node) owner = symbols.get(owner.parent);
@@ -478,7 +548,7 @@ function paint() {
   byId('focus').disabled = !hasSelection();
 }
 
-const hasSelection = () => !['overview', 'unattributed', 'launch', 'code'].includes(selection.kind);
+const hasSelection = () => !['overview', 'unattributed', 'launch', 'code', 'external'].includes(selection.kind);
 
 function choose(kind, key, {move = false} = {}) {
   const view = views[kind], entity = view.find(key);
@@ -487,7 +557,7 @@ function choose(kind, key, {move = false} = {}) {
   matches = null;
   closeResults();
   const [type, name] = view.title(entity);
-  details.innerHTML = `<p class="kicker">${escape(type)}</p><h2>${escape(name)}</h2>`
+  details.innerHTML = `<p class="kicker">${escape(type)}${entity.external ? ' <span class="external">external</span>' : ''}</p><h2>${escape(name)}</h2>`
     + view.sections.map(part => part(entity)).join('');
   details.scrollTop = 0;
   for (const button of document.querySelectorAll('nav [data-select]')) {
@@ -522,7 +592,8 @@ function runSearch() {
   const has = value => value.toLowerCase().includes(text);
   const foundNodes = graph.nodes.filter(node => has(node.id));
   const unresolved = [...graph.endpoints, ...graph.unattributed].filter(item => item.name === null && has(item.name_expression));
-  const foundPackages = graph.packages.filter(has);
+  const foundPackages = [...graph.packages.filter(has), ...[...externals.values()]
+    .filter(item => has(item.name) || item.uses.some(use => has(use.name))).map(item => item.name)];
   const foundChannels = [...channels].filter(([, channel]) => has(channel.name)).sort(([a], [b]) => a < b ? -1 : 1);
   const foundFiles = [...launchFiles.values()].filter(file => has(file.id));
   const foundInstances = [...instances.values()].filter(instance =>
@@ -543,10 +614,11 @@ function runSearch() {
   results.innerHTML = `<p>${count}</p>`
     + section('Topics, services and actions', foundChannels.map(([key, channel]) =>
       `${select('channel', key, channel.name)} <small>${escape(channel.kind)}</small>`))
-    + section('Nodes', foundNodes.map(node => `${select('node', node.id, nodeName(node))} <small>${escape(node.package)}</small>`))
+    + section('Nodes', foundNodes.map(node => `${select('node', node.id, nodeName(node))} <small>${escape(node.package)}</small>${node.external ? ` ${externalState(node.package)}` : ''}`))
     + section('Unresolved names', unresolved.map(item =>
       `${select(item.node ? 'node' : 'unattributed', item.node ?? '', item.name_expression)} <small>${escape(item.node ?? 'no known node')}</small>`))
-    + section('Packages', foundPackages.map(name => select('package', name, name)))
+    + section('Packages', foundPackages.map(name =>
+      externals.has(name) ? externalLink(name) : select('package', name, name)))
     + section('Launch files', foundFiles.map(file => select('launch-file', file.id, file.id)))
     + section('Node instances', foundInstances.map(instanceLink))
     + section('Functions and classes', foundSymbols.slice(0, MAX_SYMBOLS).map(symbol =>

@@ -4,11 +4,13 @@
 
 **Blocked by:** 02 — Explore node implementations and launch configuration; 03 — Inspect services, actions, interfaces, and QoS; 10 — Separate same-name nodes, leave out test code, and reuse descriptions.
 
-**Status:** ready-for-agent
+**Status:** implemented
 
-- [ ] The map lists the external interfaces and launched packages that the selected source uses, with the evidence for each use.
-- [ ] Package and dependency metadata surfaces version candidates with the declaration source and preserves conflicts. The user confirms the revision.
-- [ ] The agent reads only the used files at the exact commit, without cloning, and gives them to the map command, which itself makes no network request.
-- [ ] The external parts use the same navigation and evidence model, are visibly identified as external, and link to the pinned revision.
-- [ ] When the files cannot be read this way, or the user wants the full package, the agent asks before it makes a temporary copy, treats it as read-only, and deletes it after the map is made.
-- [ ] Without consent or access, the package is shown as external and not read.
+- [x] The map lists the external interfaces and launched packages that the selected source uses, with the evidence for each use.
+- [x] Package and dependency metadata surfaces version candidates with the declaration source and preserves conflicts. The user confirms the revision.
+- [x] The agent reads only the used files at the exact commit, without cloning, and gives them to the map command, which itself makes no network request.
+- [x] The external parts use the same navigation and evidence model, are visibly identified as external, and link to the pinned revision.
+- [x] When the files cannot be read this way, or the user wants the full package, the agent asks before it makes a temporary copy, treats it as read-only, and deletes it after the map is made.
+- [x] Without consent or access, the package is shown as external and not read.
+
+**Notes:** The command and the page are tested with fixtures. The steps that need the network (resolve a commit, read single files, make a temporary copy) are instructions in `SKILL.md`; they were not run, because the implementation had no network access.

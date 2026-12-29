@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -298,6 +299,74 @@ class CommandTests(unittest.TestCase):
             self.assertEqual((done.returncode, page.exists()), (2, False))
             self.assertIn("cannot read", done.stderr)
             self.assertNotIn("Traceback", done.stderr)
+
+
+@unittest.skipUnless(viewer.BROWSER, "no Chrome or Chromium is installed")
+class PageTests(unittest.TestCase):
+    drive = viewer.BrowserTests.drive
+
+    def test_external_parts_are_marked_and_link_to_the_pinned_revision(self):
+        result = self.drive("""const link = (kind, name) => [...document.querySelectorAll(`#details [data-select=${kind}]`)]
+              .find(e => e.textContent.includes(name));
+            const node = item('node', 'acme_lidar/LidarNode');
+            const box = node.textContent, label = node.getAttribute('aria-label');
+            click(node); const details = text('#details'), hrefs = [...document.querySelectorAll('#details a')].map(e => [e.href, e.rel]);
+            click(one('nav [data-select=external]')); const index = text('#details');
+            click(link('package', 'acme_lidar')); const lidar = text('#details');
+            click(one('nav [data-select=external]')); click(link('package', 'geometry_msgs')); const geometry = text('#details');
+            click(one('nav [data-select=external]')); click(link('package', 'nav2_bringup')); const unread = text('#details');
+            const dimmed = one('#canvas').classList.contains('dimmed');
+            type('msg/Twist'); const search = text('#results');
+            type('LidarNode'); const nodes = text('#results');
+            return {box, label, details, hrefs, index, lidar, geometry, unread, dimmed, search, nodes};""", builder.extract(SOURCE, FETCHED))
+        self.assertIn("acme_lidar · external", result["box"])
+        self.assertIn("external", result["label"])
+        self.assertIn("Node external", result["details"])
+        self.assertIn([LIDAR + "/src/lidar_node.cpp#L6", "noopener noreferrer"], result["hrefs"])
+        self.assertIn("nav2_bringup external, not read", result["index"])
+        self.assertIn("versions conflict", result["index"])
+        self.assertIn("LaunchConfiguration('extra')", result["index"])
+        self.assertIn("common_interfaces", result["index"])
+        for part in ("These declarations do not agree", "= 2.0.0", "2.1.0", "deps.repos:2", "2" * 40, "patrol/launch/patrol.launch.py:16"):
+            self.assertIn(part, result["lidar"])
+        self.assertIn("Vector3 linear", result["geometry"])
+        self.assertIn("geometry_msgs/msg/Point32 interface not found in the files that were read", result["geometry"])
+        self.assertIn("External, not read", result["unread"])
+        self.assertFalse(result["dimmed"])
+        self.assertIn("geometry_msgs external", result["search"])
+        self.assertIn("LidarNode acme_lidar external", result["nodes"])
+
+    def test_launch_files_and_connections_lead_to_the_external_package(self):
+        result = self.drive("""const link = (kind, name) => [...document.querySelectorAll(`#details [data-select=${kind}]`)]
+              .find(e => e.textContent.includes(name));
+            click(one('nav [data-select=launch]')); click(link('launch-file', 'patrol.launch.py')); const file = text('#details');
+            click(link('instance', 'front_lidar')); const instance = text('#details');
+            click(item('channel', 'topic /scan')); click(link('connection', 'acme')); const connection = text('#details');
+            return {file, instance, connection};""", builder.extract(SOURCE, FETCHED))
+        self.assertIn("nav2_bringup external, not read", result["file"])
+        self.assertIn("external:acme_lidar/launch/lidar.launch.py", result["file"])
+        self.assertIn("External packageacme_lidar external", re.sub(r"\s+", " ", result["instance"]).replace("package acme", "packageacme"))
+        self.assertIn("sensor_msgs external, not read", result["connection"])
+
+    def test_hostile_text_stays_text_and_only_web_links_are_links(self):
+        hostile = "</script><img src=x onerror=alert(1)>"
+        graph = builder.extract(SOURCE, FETCHED)
+        lidar = next(package for package in graph["external_packages"] if package["name"] == "acme_lidar")
+        lidar["source"].update(url="javascript:alert(1)", package_url='https://e.org/"onclick="alert(1)', version=hostile)
+        lidar["uses"][0].update(name=hostile, note=hostile, kind=hostile)
+        lidar["uses"][0]["evidence"][0]["url"] = "javascript:alert(1)"
+        lidar["versions"][0].update(url="data:text/html,x", version=hostile, expression=hostile, kind=hostile)
+        graph["external_unresolved"][0].update(kind=hostile, expression=hostile)
+        graph["dependency_repositories"][0].update(name=hostile)
+        result = self.drive("""const bad = [];
+            for (const [kind, key] of [['external', ''], ['package', 'acme_lidar']]) {
+              choose(kind, key);
+              bad.push(...[...document.querySelectorAll('#details a')].filter(e => !/^(https?|file):/.test(e.href)).map(e => e.href));
+              bad.push(...[...document.querySelectorAll('#details img, #details [onclick]')].map(e => e.outerHTML));
+            }
+            return {bad, text: text('#details')};""", graph)
+        self.assertEqual(result["bad"], [])
+        self.assertIn("<img src=x", result["text"])
 
 
 if __name__ == "__main__":
