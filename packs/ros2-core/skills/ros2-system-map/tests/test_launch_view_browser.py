@@ -43,6 +43,15 @@ class LaunchViewTests(unittest.TestCase):
         self.assertEqual((several["view"], several["boxes"]), ("", 3))
         self.assertIn("Choose a launch file", several["details"])
 
+    def test_included_files_are_in_their_own_group_and_do_not_change_the_first_view(self):
+        include = '<include file="$(dirname)/{}.launch.xml"/>'
+        script = """return {view: one('#view').value, groups: [...document.querySelectorAll('#view optgroup')].map(group =>
+            [group.label, ...[...group.children].map(option => option.textContent)])};"""
+        nested = graph(("top", f"<launch>{include.format('robot')}{include.format('sub/robot')}</launch>"), ("robot", OTHER), ("sub/robot", OTHER))
+        self.assertEqual(self.drive(script, nested), {"view": "p/launch/top.launch.xml", "groups": [
+            ["Not included by another launch file", "top.launch.xml (2 nodes)"],
+            ["Included by another launch file", "p/launch/robot.launch.xml (1 node)", "p/launch/sub/robot.launch.xml (1 node)"]]})
+
     def test_view_changes_with_the_control_and_from_a_launch_file(self):
         result = self.drive("""openView('p/launch/other.launch.xml'); const other = text('#canvas');
             openView(''); const source = text('#canvas');

@@ -1,4 +1,4 @@
-"""Follow each top-level launch file, and connect the nodes that it starts by their final names."""
+"""Follow each launch file, and connect the nodes that it starts by their final names."""
 
 from __future__ import annotations
 
@@ -158,7 +158,7 @@ class Workspace:
 
 
 class LaunchView:
-    """Runs one top-level launch file with the defaults of its arguments."""
+    """Runs one launch file by itself with the defaults of its arguments."""
 
     def __init__(self, workspace: Workspace, file: dict[str, object]) -> None:
         self.workspace, self.file = workspace, file
@@ -504,12 +504,11 @@ class LaunchView:
 
 
 def launch_views(trees: list[Tree]) -> list[dict[str, object]]:
-    """Return a view for each launch file of the selected source that no other launch file includes."""
+    """Return a view for each launch file of the selected source that has nodes, as if it is run by itself."""
     workspace = Workspace(trees)
     views = {file["id"]: LaunchView(workspace, file).record() for file in workspace.files.values() if not file.get("external")}
-    included = {name for view in views.values() for name in view["files"][1:]}
-    found = {name: view for name, view in views.items() if name not in included}
+    top = views.keys() - {name for view in views.values() for name in view["files"][1:]}
     # Files that include each other have no first file.
-    while left := sorted(views.keys() - {name for view in found.values() for name in view["files"]}):
-        found[left[0]] = views[left[0]]
-    return [found[name] for name in sorted(found)]
+    while left := sorted(views.keys() - {name for item in top for name in views[item]["files"]}):
+        top.add(left[0])
+    return [{**view, "is_included": name not in top} for name, view in sorted(views.items()) if view["nodes"]]
