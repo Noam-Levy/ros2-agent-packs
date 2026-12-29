@@ -18,6 +18,7 @@ from connections import connect
 from cpp_names import CppNames
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
+from endpoint_code import EndpointCode
 from executables import Implementations
 from external_source import ExternalPackages, ExternalSourceError, Tree, read_sources
 from launch_markup import parse_xml, parse_yaml, read_markup
@@ -210,6 +211,7 @@ def read_tree(root: Path) -> Tree:
         if instance_ids[instance["id"]] > 1:
             instance["id"] += f"#{instance_ids[instance['id']]}"
 
+    endpoint_code = EndpointCode(symbols, graph)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
@@ -225,7 +227,8 @@ def read_tree(root: Path) -> Tree:
                     "tree": literal(item.name) if item.name is not None else python_names.topic(*item.call) if item.call
                     else cpp_names.topic(item),
                     "function": getattr(item.call[0].function if item.call else item.file.at(item.file.functions, item.position), "name", None),
-                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
+                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line),
+                    **endpoint_code.of(item)}
         if item.kind == "topic":
             read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
             settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
@@ -248,7 +251,7 @@ def read_tree(root: Path) -> Tree:
              "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
                             for name, definitions in sorted(interfaces.items())],
              "launch_files": [file.record for file in launch], "instances": instances,
-             "symbols": symbols.records(node_ids), "unattributed": unattributed}
+             "symbols": endpoint_code.add_deferred_calls(symbols.records(node_ids)), "unattributed": unattributed}
     known = {*folders, *(name for path in tests if path.name == "package.xml" and (name := package_name(path)))}
     return Tree(root, graph, implementations, python, cpp, known)
 

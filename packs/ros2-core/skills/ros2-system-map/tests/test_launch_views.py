@@ -247,14 +247,16 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(finding["level"], "error")
         self.assertEqual([node["implementation"] for node in view["nodes"]], ["p/Talk", "p/Talk", "p/Listen"])
 
-    def test_includes_receive_arguments_and_only_top_level_files_have_a_view(self):
+    def test_includes_receive_arguments_and_each_file_has_a_view(self):
         robot = """<launch><arg name="ns" default="unused"/><arg name="topic" default="chatter"/>
           <group><push-ros-namespace namespace="$(var ns)"/><node pkg="p" exec="talk"><remap from="chatter" to="$(var topic)"/></node></group></launch>"""
         found = views({"p/launch/robot.launch.xml": robot, "p/launch/top.launch.xml": """<launch>
           <include file="$(find-pkg-share p)/launch/robot.launch.xml"><arg name="ns" value="one"/></include>
           <include file="$(dirname)/robot.launch.xml"><arg name="ns" value="two"/><arg name="topic" value="/words"/></include>
           <include file="$(find-pkg-share other)/x.launch.xml"/></launch>"""})
-        self.assertEqual(list(found), ["top.launch.xml"])
+        self.assertEqual([(name, view["is_included"]) for name, view in found.items()],
+                         [("robot.launch.xml", True), ("top.launch.xml", False)])
+        self.assertEqual((names(found["robot.launch.xml"]), topics(found["robot.launch.xml"])[0]), (["/unused/talk"], "/unused/chatter"))
         view = found["top.launch.xml"]
         self.assertEqual(names(view), ["/one/talk", "/two/talk"])
         self.assertEqual([topics(view, 0)[0], topics(view, 1)[0]], ["/one/chatter", "/words"])
@@ -303,10 +305,16 @@ class ViewTests(unittest.TestCase):
         by_name = {node["name"]: i for i, node in enumerate(view["nodes"])}
         self.assertEqual(topics(view, by_name["/g/talk"]), ["/g/pushed", "/abs", "/g/talk/state"])
 
+    def test_included_file_does_not_know_the_arguments_of_the_file_around_it(self):
+        found = views({"p/top.launch.xml": '<launch><include file="$(dirname)/in.launch.xml"><arg name="ns" value="r1"/></include></launch>',
+                       "p/in.launch.xml": '<launch><arg name="ns"/><node pkg="p" exec="talk" namespace="$(var ns)"/></launch>',
+                       "p/empty.launch.xml": '<launch><arg name="ns"/></launch>'})
+        self.assertEqual({name: names(view) for name, view in found.items()}, {"in.launch.xml": [None], "top.launch.xml": ["/r1/talk"]})
+
     def test_files_that_include_each_other_still_have_a_view(self):
         text = '<launch><node pkg="p" exec="talk"/><include file="$(dirname)/{}.launch.xml"/></launch>'
         found = views({"p/a.launch.xml": text.format("b"), "p/b.launch.xml": text.format("a")})
-        self.assertEqual(list(found), ["a.launch.xml"])
+        self.assertEqual([(name, view["is_included"]) for name, view in found.items()], [("a.launch.xml", False), ("b.launch.xml", True)])
         self.assertEqual(found["a.launch.xml"]["includes"][-1]["reason"], "this file includes itself")
 
     def test_views_do_not_change_the_source_view_and_are_deterministic(self):
@@ -320,7 +328,7 @@ class ViewTests(unittest.TestCase):
 
     def test_view_does_not_hold_the_place_of_the_source_on_this_computer(self):
         view = xml_view("""<arg name="file" default="$(dirname)/talk.yaml"/>
-          <include file="$(dirname)/b.launch.xml"><arg name="other" value="$(var file)"/></include>""",
+          <include file="$(dirname)/b.launch.xml"><arg name="other" value="$(var file)"/></include><node pkg="p" exec="talk"/>""",
                         **{"p/launch/b.launch.xml": "<launch/>"})
         self.assertEqual(view["arguments"][0]["default"]["value"], "$(dirname p/launch)/talk.yaml")
         self.assertEqual(view["includes"][0]["file"], "p/launch/b.launch.xml")

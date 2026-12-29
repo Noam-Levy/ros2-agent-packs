@@ -253,15 +253,16 @@ def view_switch(graph: dict[str, object]) -> str:
     """Return the control that switches between the source view and the launch views."""
     if not graph.get("launch_views"):
         return ""
-    packages = {file["id"]: str(file["package"]) for file in graph["launch_files"]}
-    options: dict[str, list[str]] = {}
-    for view in graph["launch_views"]:
-        package, name = packages[view["id"]], str(view["id"]).rsplit("/", 1)[-1]
-        if sum(packages[other["id"]] == package and str(other["id"]).endswith(f"/{name}") for other in graph["launch_views"]) > 1:
-            name = str(view["id"])
-        options.setdefault(package, []).append(
-            f'<option value="{quote(view["id"])}">{quote(name)} ({counted(sum(node["starts"] is not False for node in view["nodes"]), "node")})</option>')
-    grouped = "".join(f'<optgroup label="{quote(package)}">{"".join(found)}</optgroup>' for package, found in sorted(options.items()))
+    names = Counter(str(view["id"]).rsplit("/", 1)[-1] for view in graph["launch_views"])
+    grouped = ""
+    for label, is_included in (("Not included by another launch file", False), ("Included by another launch file", True)):
+        options = []
+        for view in graph["launch_views"]:
+            name = str(view["id"]).rsplit("/", 1)[-1]
+            count = sum(node["starts"] is not False for node in view["nodes"])
+            if view["is_included"] is is_included:
+                options.append(f'<option value="{quote(view["id"])}">{quote(name if names[name] == 1 else view["id"])} ({counted(count, "node")})</option>')
+        grouped += f'<optgroup label="{label}">{"".join(options)}</optgroup>' if options else ""
     return ('<label class="view">View <select id="view"><option value="">Source: all node implementations</option>'
             f'{grouped}</select></label>\n')
 

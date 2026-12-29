@@ -961,4 +961,5 @@ function start() {
   show(0, Math.max(0, firstBox.y + firstBox.height / 2 - stage.clientHeight / READABLE_SCALE / 2), READABLE_SCALE);
 }
 
-switchView(launchViews.size === 1 ? [...launchViews.keys()][0] : '');
+const first = [...launchViews.values()].filter(view => !view.is_included);
+switchView(first.length === 1 ? first[0].id : '');
