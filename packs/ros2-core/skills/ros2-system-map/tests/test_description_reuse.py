@@ -70,11 +70,13 @@ class ReuseTests(unittest.TestCase):
         return [item["id"] for item in json.loads(self.todo.read_text())]
 
     def test_unchanged_source_needs_no_new_description(self):
-        before = self.page.read_bytes()
+        before = embedded(self.page)
         result = self.build("--earlier", self.page, "--undescribed", self.todo)
         self.assertEqual(json.loads(self.todo.read_text()), [])
         self.assertIn("9 descriptions reused", result.stdout)
-        self.assertEqual(self.page.read_bytes(), before)
+        after = embedded(self.page)
+        self.assertEqual(after.pop("comparison")["changes"], [])
+        self.assertEqual({**after, "revision": before["revision"]}, before)
 
     def test_comments_layout_and_moved_lines_are_not_a_change(self):
         cpp = CPP.replace("  // Doubles it.\n", "\n\n").replace("return x * 2", "return   x * 2 /* two */")

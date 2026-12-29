@@ -12,7 +12,7 @@ from layout import CHANNEL, NODE, Box, Item, groups, layered, page_width, shelve
 from runtime_page import STATES, layer_legend, layer_switch, observed_drawing, overlay_drawing
 
 
-RENDERER_VERSION = "2.5.0"
+RENDERER_VERSION = "2.6.0"
 # The kinds with their own style in viewer.css, and the roles at the two ends of a connection.
 KINDS = {"topic": "publisher → subscriber", "service": "client → server", "action": "client → server"}
 MARGIN, HEADING, FRAME_PADDING = 32, 44, 14
@@ -268,15 +268,16 @@ def view_switch(graph: dict[str, object]) -> str:
     """Return the control that switches between the source view and the launch views."""
     if not graph.get("launch_views"):
         return ""
-    packages = {file["id"]: str(file["package"]) for file in graph["launch_files"]}
-    options: dict[str, list[str]] = {}
-    for view in graph["launch_views"]:
-        package, name = packages[view["id"]], str(view["id"]).rsplit("/", 1)[-1]
-        if sum(packages[other["id"]] == package and str(other["id"]).endswith(f"/{name}") for other in graph["launch_views"]) > 1:
-            name = str(view["id"])
-        options.setdefault(package, []).append(
-            f'<option value="{quote(view["id"])}">{quote(name)} ({counted(sum(node["starts"] is not False for node in view["nodes"]), "node")})</option>')
-    grouped = "".join(f'<optgroup label="{quote(package)}">{"".join(found)}</optgroup>' for package, found in sorted(options.items()))
+    names = Counter(str(view["id"]).rsplit("/", 1)[-1] for view in graph["launch_views"])
+    grouped = ""
+    for label, is_included in (("Not included by another launch file", False), ("Included by another launch file", True)):
+        options = []
+        for view in graph["launch_views"]:
+            name = str(view["id"]).rsplit("/", 1)[-1]
+            count = sum(node["starts"] is not False for node in view["nodes"])
+            if view["is_included"] is is_included:
+                options.append(f'<option value="{quote(view["id"])}">{quote(name if names[name] == 1 else view["id"])} ({counted(count, "node")})</option>')
+        grouped += f'<optgroup label="{label}">{"".join(options)}</optgroup>' if options else ""
     return ('<label class="view">View <select id="view"><option value="">Source: all node implementations</option>'
             f'{grouped}</select></label>\n')
 
@@ -292,14 +293,17 @@ def render(graph: dict[str, object]) -> str:
                    key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
     drawings = "".join(item.svg(f'data-view="{quote(name)}"') for name, item in views.items())
     assets = Path(__file__).parent
-    css, script, runtime_script = ((assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "viewer.js", "runtime.js"))
+    css, changes, script, runtime_script = (
+        (assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "changes.js", "viewer.js", "runtime.js"))
     missing = len(graph["unattributed"])
     unattributed = (f'<button type="button" data-select="unattributed" data-key="">{counted(missing, "endpoint")} '
                     'without a known node</button>') if missing else ""
     tabs = "".join(f'<button type="button" data-select="{view}" data-key="">{label}</button>'
-                    for view, key, label in (("launch", "launch_files", "Launch files"), ("code", "symbols", "Code"),
+                    for view, key, label in (("changes", "comparison", "Changes"), ("launch", "launch_files", "Launch files"), ("code", "symbols", "Code"),
                                              ("external", "external_packages", "External packages"))
                     if graph.get(key))
+    marks = ('<li><span class="sign">+ added</span><span class="sign">± changed</span>since the earlier map</li>'
+             if graph.get("comparison") else "")
     graph_json = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -325,7 +329,7 @@ def render(graph: dict[str, object]) -> str:
 <button type="button" id="fit" title="Show the whole graph (0)">Fit</button>
 <button type="button" id="focus" title="Show the selection (F)" disabled>Focus</button>
 </div>
-{arrows(kinds)}<ul id="legend" aria-label="Legend">{legend(canvases, kinds)}{layer_legend(runtime)}</ul>
+{arrows(kinds)}<ul id="legend" aria-label="Legend">{legend(canvases, kinds)}{marks}{layer_legend(runtime)}</ul>
 <details id="help"><summary>Help</summary><div><p>Drag to pan. Scroll or pinch to zoom.</p>
 <p>On the canvas: <kbd>Tab</kbd> next box, <kbd>Enter</kbd> select, arrows pan, <kbd>+</kbd> <kbd>−</kbd> zoom, <kbd>0</kbd> fit, <kbd>F</kbd> focus on the selection, <kbd>D</kbd> details, <kbd>Esc</kbd> clear.</p></div></details>
 </div>
@@ -338,6 +342,8 @@ def render(graph: dict[str, object]) -> str:
 <p id="status" role="status"></p>
 <template id="drawings">{drawings}</template>
 <script id="graph-data" type="application/json">{graph_json}</script>
+<script>
+{changes}</script>
 <script>
 {script}{runtime_script}</script>
 </body></html>

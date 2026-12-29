@@ -116,7 +116,17 @@ const views = {
     find: () => graph,
     title: () => scene.layer === 'runtime' ? ['Runtime layer', 'Observed nodes']
       : scene.launch ? [scene.layer ? 'Launch view and runtime' : 'Launch view', scene.launch.id] : ['Map', 'Overview'],
-    sections: [overviewCounts, overviewRuntime, overviewFindings, overviewLaunch, overviewPackages],
+    sections: [overviewCounts, overviewChanges, overviewRuntime, overviewFindings, overviewLaunch, overviewRevision, overviewPackages],
+  },
+  changes: {
+    find: () => graph.comparison,
+    title: () => ['Map', 'Changes'],
+    sections: [changesIntroduction, changesByGroup],
+  },
+  change: {
+    find: index => graph.comparison?.changes[index],
+    title: change => [title(change.entity), change.name],
+    sections: [changeState, changeParts, changeImpact],
   },
   launched: {
     find: id => scene.launch ? scene.nodes.get(id) : undefined,
@@ -642,6 +652,11 @@ function related(kind, key) {
     found.package.add(entity);
     scene.nodes.forEach(node => node.package === entity && found.node.add(node.id));
     if (!found.node.size && (scene !== sourceScene || externals.has(entity))) return null;
+  } else if (kind === 'change') {
+    // The changes are changes of the source.
+    if (scene.layer === 'runtime') return null;
+    addChange(found, entity, addBoxes);
+    if (!found.node.size && !found.channel.size) return null;
   } else {
     let owner = kind === 'symbol' ? entity : null;
     while (owner && !owner.node) owner = symbols.get(owner.parent);
@@ -679,7 +694,7 @@ function paint() {
   byId('focus').disabled = !hasSelection();
 }
 
-const hasSelection = () => !['overview', 'unattributed', 'launch', 'code', 'external'].includes(selection.kind);
+const hasSelection = () => !['overview', 'changes', 'unattributed', 'launch', 'code', 'external'].includes(selection.kind);
 
 function choose(kind, key, {move = false} = {}) {
   const view = views[kind], entity = view.find(key);
@@ -716,6 +731,7 @@ function switchView(id, wanted = layer) {
   [drawingWidth, drawingHeight] = drawing.size;
   canvas.replaceChildren(...drawing.parts);
   updateLayers(id);
+  if (layer !== 'runtime') markChanges(id);
   if (byId('view')) byId('view').value = id;
   search.value = '';
   matches = null;
@@ -971,4 +987,5 @@ function start() {
   show(0, Math.max(0, firstBox.y + firstBox.height / 2 - stage.clientHeight / READABLE_SCALE / 2), READABLE_SCALE);
 }
 
-switchView(launchViews.size === 1 ? [...launchViews.keys()][0] : '');
+const first = [...launchViews.values()].filter(view => !view.is_included);
+switchView(first.length === 1 ? first[0].id : '');

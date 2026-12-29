@@ -1,6 +1,8 @@
 """Switch between the static layer, the runtime layer and both in the generated page with a headless browser."""
 
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,7 +12,7 @@ sys.path[:0] = [str(SKILL_ROOT / "scripts"), str(Path(__file__).parent)]
 
 import test_viewer_browser as viewer  # noqa: E402
 from test_launch_views import SOURCES  # noqa: E402
-from test_runtime_snapshot import build, endpoint, recorded, run, snapshot  # noqa: E402
+from test_runtime_snapshot import FIXTURE, build, endpoint, recorded, run, snapshot  # noqa: E402
 
 
 LAYER = """const layer = name => one(`[name=layer][value=${name}]`).click();
@@ -107,6 +109,33 @@ class RuntimeLayerTests(unittest.TestCase):
         self.assertEqual((result["title"], result["on1"], result["near"]), ("/renamed_plan", ["o6"], True))
         self.assertIn("Node implementations", result["source"])
         self.assertFalse(result["dimmed"])
+
+    def test_changes_since_an_earlier_map_work_in_each_layer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, page = Path(directory) / "src", Path(directory) / "earlier.html"
+            shutil.copytree(FIXTURE / "src", root)
+            page.write_text(run(recorded("changed"), root)[2], encoding="utf-8")
+            file = root / "bot" / "bot" / "plan.py"
+            file.write_text(file.read_text().replace("String, 'cmd_vel', 10", "String, 'cmd_vel', 5"))
+            done, graph, _ = run(recorded("changed"), root, ["--earlier", str(page)])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse([item for item in graph["comparison"]["changes"] if "runtime" in item["entity"]])
+        result = self.drive("""const marks = () => document.querySelectorAll('#canvas .mark').length, found = {};
+            for (const name of ['static', 'runtime', 'both', 'static']) {
+              layer(name); const overview = text('#details'), count = marks();
+              click(one('nav [data-select=changes], #details [data-select=changes]'));
+              click([...document.querySelectorAll('#details [data-select=change]')].find(e => e.textContent.includes('bot/Plan')) ?? one('#details [data-select=change]'));
+              found[name] = {overview, count, title: text('#details h2'), on: on().length, dimmed: one('#canvas').classList.contains('dimmed')};
+              press(document.body, 'Escape');
+            }
+            return found;""", graph)
+        self.assertGreater(result["static"]["count"], 0)
+        self.assertEqual(result["both"]["count"], result["static"]["count"])
+        self.assertEqual((result["runtime"]["count"], result["runtime"]["dimmed"]), (0, False))
+        self.assertGreater(result["both"]["on"], 0)
+        for found in result.values():
+            self.assertIn("Changes since the earlier map", found["overview"])
+            self.assertIn("Runtime snapshot", found["overview"])
 
     def test_page_without_a_snapshot_has_no_layer_control(self):
         graph = {key: value for key, value in self.changed.items() if key != "runtime"}

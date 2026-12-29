@@ -5,6 +5,7 @@ of `/r1/drive`, a best-effort `cmd_vel` publisher in each `plan` node, and `/ren
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -38,13 +39,14 @@ def snapshot(*nodes, unattributed=()):
             "nodes": [{"name": name, "count": count, "endpoints": endpoints} for name, count, endpoints in nodes]}
 
 
-def run(content, source=FIXTURE / "src"):
+def run(content, source=FIXTURE / "src", options=()):
     """Run the map command with a snapshot; return the process and the graph in the page."""
     with tempfile.TemporaryDirectory() as directory:
         file, page = Path(directory) / "snapshot.json", Path(directory) / "map.html"
         file.write_text(content if isinstance(content, str) else json.dumps(content))
         done = subprocess.run([sys.executable, str(SKILL_ROOT / "scripts" / "build_static_map.py"), str(source), str(page),
-                               "--runtime-snapshot", str(file)], capture_output=True, text=True)
+                               "--runtime-snapshot", str(file), *options], capture_output=True, text=True,
+                              env={**os.environ, "SOURCE_DATE_EPOCH": "1700000000"})
         text = page.read_text(encoding="utf-8") if page.exists() else ""
     found = re.search(r'<script id="graph-data" type="application/json">(.*?)</script>', text, re.S)
     return done, json.loads(found.group(1)) if found else None, text
