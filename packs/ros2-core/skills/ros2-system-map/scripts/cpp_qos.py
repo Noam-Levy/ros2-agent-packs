@@ -241,7 +241,8 @@ class CppQos:
         if function and (state := self.local(expression, name, kind, function[1], level)):
             return state
         visible = self.visible(file)
-        for files in ([file], visible[1:], [item for item in self.headers if item not in visible]):
+        others = [] if file.unread else [visible[1:], [item for item in self.headers if item not in visible]]
+        for files in ([file], *others):
             if values := self.constants(files, name, file.at(file.classes, position)):
                 return self.read(values[0], kind, level + 1) if len({value.text for value in values}) == 1 else None
         return None

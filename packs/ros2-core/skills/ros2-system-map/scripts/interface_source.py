@@ -65,7 +65,7 @@ def cpp_interface(expression: Expression, aliases: dict[str, list[Alias]], graph
                       [item for item in same_package if not item.scope]):
             if level:
                 break
-        if len({item.target for item in level}) != 1:
+        if len({item.target for item in level}) != 1 or file.unread and level[0].file is not file:
             return None
         text, file, position = level[0].target, level[0].file, level[0].position
     return None

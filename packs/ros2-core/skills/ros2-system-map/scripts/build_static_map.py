@@ -10,9 +10,7 @@ import os
 import re
 import sys
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
-from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from cpp_qos import CppQos
@@ -27,33 +25,13 @@ from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_en
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, read_source
+from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, undescribed
 
 
-SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
+SOURCE_SUFFIXES = CPP_SUFFIXES | {".py"}
 MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
 DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
-
-
-@lru_cache(maxsize=None)
-def package_name(manifest: Path) -> str | None:
-    try:
-        # The parser cannot decode every encoding that a manifest can declare; it ignores the declaration of a string.
-        text = read_source(manifest)
-        return None if text is None else (ElementTree.fromstring(text).findtext("name") or "").strip() or None
-    except ElementTree.ParseError as error:
-        print(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
-        return None
-
-
-def package_folder(path: Path, root: Path) -> tuple[str, Path]:
-    for parent in path.parents:
-        manifest = parent / "package.xml"
-        if manifest.is_file() and (name := package_name(manifest)):
-            return name, parent
-        if parent == root:
-            break
-    return "(unpackaged)", root
 
 
 def package_for(path: Path, root: Path) -> str:
@@ -75,21 +53,6 @@ def node_records(declared: dict[tuple, tuple[CppFile | PyFile, int]], root: Path
         records[path, name] = {"id": f"{file.package}/{name}" + (f"@{label}" if label else ""), "name": name,
                                "package": file.package, "file": label, "evidence": evidence(path, root, line)}
     return records
-
-
-def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES | INTERFACE_SUFFIXES) -> list[Path]:
-    """Return source files in a stable order. Directory links are followed, and each directory is read once."""
-    files, seen = [], set()
-    for directory, children, names in os.walk(root, followlinks=True):
-        real = os.path.realpath(directory)
-        # colcon marks its build, install and log directories with COLCON_IGNORE.
-        if real in seen or "COLCON_IGNORE" in names and Path(directory) != root:
-            children.clear()
-            continue
-        seen.add(real)
-        children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in suffixes)
-    return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
 def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list[Path]], markup: list[Path],
@@ -157,7 +120,9 @@ def extract(root: Path) -> dict[str, object]:
     cpp: list[CppFile] = []
     unreadable: list[tuple[Path, Exception]] = []
     interfaces: dict[str, list[dict[str, object]]] = {}
-    for path in source_files(root):
+    files, tests = source_files(root, SOURCE_SUFFIXES | INTERFACE_SUFFIXES | MARKUP_SUFFIXES)
+    markup = [path for path in files if path.suffix in MARKUP_SUFFIXES]
+    for path in (path for path in files if path.suffix not in MARKUP_SUFFIXES):
         if (source := read_source(path)) is None:
             continue
         package = package_for(path, root)
@@ -183,7 +148,12 @@ def extract(root: Path) -> dict[str, object]:
                 code = code[:start] + blank(code[start:end]) + code[end:]
             cpp.append(CppFile(path, package, uncommented, CPP_DIRECTIVE.sub(lambda m: blank(m.group()), code)))
 
-    link_includes(cpp)
+    link_includes(cpp, {path: package_for(path, root) for path in tests})
+    for file in python:
+        file.unread = {path for path in tests if any(file.imports_from(path, name) for name in file.imports.values())}
+    for file in [*python, *cpp]:
+        for path in sorted(file.unread):
+            print(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
     # Node class or literal node name, by the file that declares it.
     declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
     python_graph = ClassGraph([item for file in python for item in python_bases(file)])
@@ -208,7 +178,6 @@ def extract(root: Path) -> dict[str, object]:
     node_ids = {key: str(node["id"]) for key, node in nodes.items()}
     endpoints_found = python_endpoints(calls, node_ids, python_graph) + cpp_endpoints(cpp, node_ids, graph)
 
-    markup = source_files(root, MARKUP_SUFFIXES)
     folders: dict[str, list[Path]] = {}
     for path in markup:
         if path.name == "package.xml" and (name := package_name(path)):

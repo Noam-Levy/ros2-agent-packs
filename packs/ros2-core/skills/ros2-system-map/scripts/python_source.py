@@ -37,6 +37,7 @@ class PyFile:
     tree: ast.Module
     imports: dict[str, str] = field(default_factory=dict)  # local name -> full name
     ambiguous: set[str] = field(default_factory=set)  # names that two imports give a different meaning
+    unread: set[Path] = field(default_factory=set)  # imported files of test code
 
     def __post_init__(self) -> None:
         for item in ast.walk(self.tree):
@@ -51,11 +52,17 @@ class PyFile:
 
     def sees(self, other: PyFile, text: str) -> bool:
         """Tell whether `module.Class` in this file can name something in the other file."""
-        # `from . import base` gives the text `None.base`.
-        module = text.rpartition(".")[0].removeprefix("None.")
-        path = other.path.with_suffix("").as_posix().removesuffix("/__init__")
-        return bool(module) and path.endswith("/" + module.replace(".", "/")) \
-            and ("." in module or other.path.parent == self.path.parent)
+        return self.is_module(other.path, text.rpartition(".")[0])
+
+    def imports_from(self, path: Path, name: str) -> bool:
+        """Tell whether an imported name is a Python file or something in it."""
+        return path.suffix == ".py" and (self.is_module(path, name) or self.is_module(path, name.rpartition(".")[0]))
+
+    def is_module(self, path: Path, module: str) -> bool:
+        # `from . import base` gives the name `None.base`.
+        module = module.removeprefix("None.")
+        return bool(module) and path.with_suffix("").as_posix().removesuffix("/__init__").endswith(
+            "/" + module.replace(".", "/")) and ("." in module or path.parent == self.path.parent)
 
     def add_import(self, name: str, full_name: str) -> None:
         if self.imports.get(name, full_name) != full_name:

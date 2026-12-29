@@ -89,10 +89,13 @@ class ClassGraph:
             self.files.setdefault(name, {})[file.path] = file
 
     def nearest(self, file: CppFile | PyFile, text: str, files: list[CppFile | PyFile]) -> list[CppFile | PyFile]:
-        """Return the files that `text` in `file` can mean: what it includes or imports wins, then its package."""
+        """Return the files that `text` in `file` can mean: what it includes or imports wins, then its package.
+
+        The definition can also be in a file that is not read; then no other file is a candidate.
+        """
         package = [item for item in files if item.package == file.package]
         return [item for item in package if file.sees(item, text)] or [item for item in files if file.sees(item, text)] \
-            or package or files
+            or ([] if file.unread else package or files)
 
     def key(self, file: CppFile | PyFile, name: str | None) -> tuple:
         """Identify the class that code in `file` belongs to. A class outside the source has a key without bases."""

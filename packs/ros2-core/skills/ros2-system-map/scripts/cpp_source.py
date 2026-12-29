@@ -182,6 +182,7 @@ class CppFile:
     variables: list[tuple[int, int, int, str, str, str | None]] = field(default_factory=list)
     namespaces: list[tuple[int, int, str]] = field(default_factory=list)
     included: set[Path] = field(default_factory=set)  # source files that this file includes, also through others
+    unread: set[Path] = field(default_factory=set)  # the same for files of test code
 
     def __post_init__(self) -> None:
         self.blocks = cpp_blocks(self.code)
@@ -325,8 +326,8 @@ class CppFile:
             yield match.group(1), "?" if rest.endswith((".", "->")) else text, template, parsed[0], match.start()
 
 
-def link_includes(files: list[CppFile]) -> None:
-    """Set the files that each file includes, directly or through other files."""
+def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
+    """Set the files that each file includes, directly or through other files. `tests` gives the package of each test file."""
     paths = {os.path.normpath(file.path): file for file in files}
     named: dict[str, list[CppFile]] = {}
     for file in files:
@@ -339,12 +340,18 @@ def link_includes(files: list[CppFile]) -> None:
             found = [beside] if beside else [item for item in named.get(name.split("/")[-1], ())
                                              if item.path.as_posix().endswith("/" + name)]
             direct[file.path] += [item for item in found if item.package == file.package] or found
+            if not beside:
+                # An include directory of the package can be a test directory.
+                file.unread |= {path for path, package in tests.items() if (package == file.package or not found)
+                                and path.as_posix().endswith("/" + name.split("../")[-1])}
+    own = {file.path: set(file.unread) for file in files}
     for file in files:
         pending = list(direct[file.path])
         while pending:
             item = pending.pop()
             if item.path not in file.included:
                 file.included.add(item.path)
+                file.unread |= own[item.path]
                 pending.extend(direct[item.path])
 
 
@@ -388,6 +395,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: Class
         own = cpp_constants([file])
         for values in (own, cpp_constants(package_headers), all_constants):
             if name in values:
+                if file.unread and values is not own:
+                    return None
                 sources = [file] if values is own else [file, *package_headers]
                 certain = len(values[name]) == 1 and not any(redeclared(name, item.source) for item in sources)
                 return next(iter(values[name])) if certain else None

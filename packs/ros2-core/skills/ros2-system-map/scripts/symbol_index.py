@@ -167,8 +167,9 @@ class SymbolIndex:
         """
         package = [s for s in found if s.file.package == file.package]
         included = [s for s in package if isinstance(file, CppFile) and file.sees(s.file)]
-        for group in ([s for s in found if s.file is file], included, package,
-                      found if qualified else []):
+        # The definition can be in test code, which is not read.
+        others = [] if isinstance(file, CppFile) and file.unread else [package, found if qualified else []]
+        for group in ([s for s in found if s.file is file], included, *others):
             if group:
                 return group[0] if len(group) == 1 else None
         return None
