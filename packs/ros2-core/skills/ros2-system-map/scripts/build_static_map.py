@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
 import sys
 from collections import Counter
@@ -21,6 +22,7 @@ from launch_source import LaunchFile
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence
+from symbol_index import SymbolIndex, describe, undescribed
 
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
@@ -200,25 +202,63 @@ def extract(root: Path) -> dict[str, object]:
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
             "launch_files": [file.record for file in launch], "instances": instances,
+            "symbols": SymbolIndex(root, python, cpp).records(set(nodes)),
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
+
+
+def read_descriptions(paths: list[Path]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for path in paths:
+        try:
+            content = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"cannot read {path}: {error}") from error
+        if not isinstance(content, dict) or not all(isinstance(text, str) and text.strip() for text in content.values()):
+            raise ValueError(f"{path} must be a JSON object of symbol ids and description texts")
+        found.update({key: " ".join(text.split()) for key, text in content.items()})
+    return found
+
+
+def relative_to_page(item: object, root: Path, folder: Path) -> object:
+    """Return the graph with every evidence path made relative to the folder of the page."""
+    if isinstance(item, list):
+        return [relative_to_page(value, root, folder) for value in item]
+    if not isinstance(item, dict):
+        return item
+    if item.keys() == {"path", "line"}:
+        return {"path": Path(os.path.relpath(root / str(item["path"]), folder)).as_posix(), "line": item["line"]}
+    return {key: relative_to_page(value, root, folder) for key, value in item.items()}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="source tree to analyze")
     parser.add_argument("output", type=Path, help="HTML file to write")
+    parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
+                        help="files that map symbol ids to model-written descriptions")
+    parser.add_argument("--undescribed", type=Path, metavar="JSON",
+                        help="write the symbols that still need a description to this file")
     args = parser.parse_args()
     root = args.source.resolve()
     if not root.is_dir():
         parser.error(f"source directory does not exist: {root}")
+    try:
+        descriptions = read_descriptions(args.descriptions)
+    except ValueError as error:
+        parser.error(str(error))
     graph = extract(root)
+    symbols, instances = graph["symbols"], graph["instances"]
+    for unknown in describe(symbols, descriptions):
+        print(f"warning: a description names no symbol in this source: {unknown}", file=sys.stderr)
+    missing = undescribed(symbols)
+    if args.undescribed:
+        args.undescribed.write_text(json.dumps(missing, indent=1, ensure_ascii=False), encoding="utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    output_parent = args.output.parent.resolve()
-    for item in [*graph["nodes"], *graph["endpoints"], *graph["unattributed"]]:
-        source_file = root / str(item["evidence"]["path"])
-        item["evidence"]["path"] = Path(os.path.relpath(source_file, output_parent)).as_posix()
-    args.output.write_text(render(graph), encoding="utf-8")
+    args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8")
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} topic connections)")
+    print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} launch instances "
+          "have no known implementation")
+    print(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 
 if __name__ == "__main__":
