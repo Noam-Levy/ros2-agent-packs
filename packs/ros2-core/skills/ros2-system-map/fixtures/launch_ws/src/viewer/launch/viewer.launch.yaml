@@ -1,0 +1,17 @@
+launch:
+- arg:
+    name: "scale"
+    default: "2"
+- node:
+    pkg: viewer
+    exec: viewer
+    name: window  # shown to the user
+    remap:
+    - from: image_raw
+      to: /front/image_raw
+    param:
+    - name: scale
+      value: $(var scale)
+- node: {pkg: viewer, exec: viewer}
+- include:
+    file: $(find-pkg-share camera)/launch/camera.launch.xml

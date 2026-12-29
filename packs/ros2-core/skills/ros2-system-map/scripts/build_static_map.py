@@ -11,14 +11,20 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from xml.etree import ElementTree
+from xml.parsers.expat import ExpatError
 
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
+from executables import Implementations
+from launch_markup import parse_xml, parse_yaml, read_markup
+from launch_python import PythonLaunch, is_launch_file
+from launch_source import LaunchFile
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph
+from ros_source import ClassGraph, evidence
 
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
+MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
 
 
 @lru_cache(maxsize=None)
@@ -40,7 +46,7 @@ def package_for(path: Path, root: Path) -> str:
     return "(unpackaged)"
 
 
-def source_files(root: Path) -> list[Path]:
+def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES) -> list[Path]:
     """Return source files in a stable order. Directory links are followed, and each directory is read once."""
     files, seen = [], set()
     for directory, children, names in os.walk(root, followlinks=True):
@@ -51,12 +57,45 @@ def source_files(root: Path) -> list[Path]:
             continue
         seen.add(real)
         children.sort()
-        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES)
+        files.extend(Path(directory, name) for name in names if Path(name).suffix in suffixes)
     return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
-def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
-    return {"path": path.relative_to(root).as_posix(), "line": line}
+def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list[Path]], markup: list[Path]) -> list[LaunchFile]:
+    """Read each file that describes a launch, whatever its name is."""
+    found = []
+
+    def launch_file(path: Path) -> LaunchFile:
+        return LaunchFile(path, root, packages, package_for(path, root))
+
+    def read_python(source: PyFile) -> None:
+        file = launch_file(source.path)
+        PythonLaunch(source, file).read()
+        if file.instances or any(file.record[key] for key in ("arguments", "includes", "unresolved")):
+            found.append(file)
+
+    for source in python:
+        if is_launch_file(source):
+            read_python(source)
+    for path in markup:
+        text = path.read_text(errors="replace")
+        try:
+            if path.suffix == ".launch" and not text.lstrip().startswith("<"):
+                read_python(PyFile(path, package_for(path, root), ast.parse(text)))
+                continue
+            if path.suffix in {".yaml", ".yml"}:
+                file = launch_file(path)
+                element = parse_yaml(text, file)
+            else:
+                element = parse_xml(text) if "<launch" in text else None
+                file = launch_file(path)
+        except (ExpatError, SyntaxError, ValueError, RecursionError) as error:
+            print(f"warning: skipped {path}: {error}", file=sys.stderr)
+            continue
+        if element and element.tag == "launch":
+            read_markup(file, element)
+            found.append(file)
+    return sorted(found, key=lambda file: str(file.record["id"]))
 
 
 def extract(root: Path) -> dict[str, object]:
@@ -112,6 +151,21 @@ def extract(root: Path) -> dict[str, object]:
             cpp_ids.add(f"{file.package}/{match.group(4)}")
     found.extend(cpp_endpoints(cpp, cpp_ids, graph))
 
+    markup = source_files(root, MARKUP_SUFFIXES)
+    folders: dict[str, list[Path]] = {}
+    for path in markup:
+        if path.name == "package.xml" and (name := package_name(path)):
+            folders.setdefault(name, []).append(path.parent)
+    launch = read_launch_files(root, python, folders, markup)
+    instances = [instance for file in launch for instance in file.instances]
+    implementations = Implementations(root, folders, python, cpp, set(nodes))
+    instance_ids: Counter[str] = Counter()
+    for instance in instances:
+        implementations.link(instance)
+        instance_ids[instance["id"]] += 1
+        if instance_ids[instance["id"]] > 1:
+            instance["id"] += f"#{instance_ids[instance['id']]}"
+
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
@@ -145,6 +199,7 @@ def extract(root: Path) -> dict[str, object]:
     return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
+            "launch_files": [file.record for file in launch], "instances": instances,
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
 
 

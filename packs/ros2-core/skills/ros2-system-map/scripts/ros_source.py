@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -13,6 +14,10 @@ if TYPE_CHECKING:
 
 ROLES = {"create_publisher": "publisher", "create_subscription": "subscriber"}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
+
+
+def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
+    return {"path": path.relative_to(root).as_posix(), "line": line}
 
 
 @dataclass
