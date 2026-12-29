@@ -26,7 +26,7 @@ class StaticMapTests(unittest.TestCase):
         self.assertEqual({endpoint["node"] for endpoint in graph["endpoints"]},
                          {"listener/Listener", "talker/Counter", "talker/Talker"})
         self.assertEqual(len(graph["endpoints"]), 3)
-        self.assertEqual(graph["connections"][0]["topic"], "/chatter")
+        self.assertEqual(graph["connections"][0]["name"], "/chatter")
         self.assertEqual(graph["endpoints"][0]["evidence"]["line"], 6)
         self.assertEqual(graph["renderer_version"], builder.RENDERER_VERSION)
 
@@ -59,7 +59,7 @@ def extract_sources(files):
 
 
 def summary(graph):
-    return {(e["node"].split("/", 1)[1], e["role"], e["topic"]) for e in graph["endpoints"]}
+    return {(e["node"].split("/", 1)[1], e["role"], e["name"]) for e in graph["endpoints"]}
 
 
 class CommandTests(unittest.TestCase):
@@ -147,7 +147,7 @@ class P(Node):
 class S(Node):
   def f(self): self.create_subscription(String, '/chat', cb, 10)
 """})
-        self.assertEqual([c["topic"] for c in graph["connections"]], ["/chat"])
+        self.assertEqual([c["name"] for c in graph["connections"]], ["/chat"])
 
     def test_private_topics_do_not_connect(self):
         graph = extract_sources({"n.py": NODE + """
@@ -176,7 +176,7 @@ class UnresolvedEndpointTests(unittest.TestCase):
 };""",
             "b.py": NODE + "class B(Node):\n  def f(self): self.create_subscription(String, self.topic, cb, 10)\n",
         })
-        self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["name"], e["name_expression"]) for e in graph["endpoints"]},
                          {(None, "topic_"), (None, '"/robot" + suffix'), (None, "self.topic")})
         self.assertEqual(graph["connections"], [])
         page = builder.render(graph)
@@ -217,7 +217,7 @@ class B(Node):
             "b.py": "def f(node): node.create_subscription(M, '/helper', cb, 10)\n",
         })
         self.assertEqual(graph["endpoints"], [])
-        self.assertEqual({(e["role"], e["topic"]) for e in graph["unattributed"]},
+        self.assertEqual({(e["role"], e["name"]) for e in graph["unattributed"]},
                          {("publisher", "/plugin"), ("subscriber", "/helper")})
         self.assertIn("2 endpoints", builder.render(graph))
 
@@ -280,7 +280,7 @@ def main():
   listen(node, '/clock')
 """,
         })
-        self.assertEqual({(e["node"].split("/")[1], e["topic"], e["interface"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["node"].split("/")[1], e["name"], e["interface"]) for e in graph["endpoints"]},
                          {("App", "/one", "String"), ("App", "/two", "Image"), ("main", "/clock", "Clock")})
 
 
@@ -406,7 +406,7 @@ class App(Base):
 };
 class App2 : public Base { App2() { create_publisher<M>("/cpp"); } };""",
         })
-        self.assertEqual(sorted((e["node"].split("/")[1], e["topic"], e["interface"]) for e in graph["endpoints"]),
+        self.assertEqual(sorted((e["node"].split("/")[1], e["name"], e["interface"]) for e in graph["endpoints"]),
                          [("App", "/py", "M"), ("App2", "/cpp", "M")])
 
     def test_loop_variables_do_not_take_a_constant_value(self):
@@ -447,7 +447,7 @@ class A(RosNode):
             "tree.py": "from anytree import Node\nclass Tree(Node): pass\nn = graph.create_node('call_function')\n",
         })
         self.assertEqual([n["name"] for n in graph["nodes"]], ["A"])
-        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"/one", "/two", "/three"})
+        self.assertEqual({e["name"] for e in graph["endpoints"]}, {"/one", "/two", "/three"})
 
     def test_same_class_and_helper_names_in_two_packages(self):
         graph = extract_sources({
@@ -458,7 +458,7 @@ class A(RosNode):
             "q/plain.cpp": "class B : public Other {};",
             "p/plain.cpp": "class B : public rclcpp::Node {};",
         })
-        self.assertEqual([(e["node"], e["topic"]) for e in graph["endpoints"]], [("p/A", "/a"), ("q/A", "/b")])
+        self.assertEqual([(e["node"], e["name"]) for e in graph["endpoints"]], [("p/A", "/a"), ("q/A", "/b")])
         self.assertEqual([n["id"] for n in graph["nodes"]], ["p/A", "p/B", "q/A"])
 
     def test_deeply_nested_python_file_does_not_stop_the_run(self):
@@ -506,15 +506,15 @@ if (b := rclpy.create_node('b')): b.create_publisher(M, '/b', 1)
   }
   image_transport::ImageTransport it_, jt_;
   std::shared_ptr<image_transport::ImageTransport> kt_;"""})
-        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"mine"})
-        self.assertEqual({e["topic"] for e in graph["unattributed"]}, {"theirs", "theirs_too"})
+        self.assertEqual({e["name"] for e in graph["endpoints"]}, {"mine"})
+        self.assertEqual({e["name"] for e in graph["unattributed"]}, {"theirs", "theirs_too"})
 
     def test_unpacked_python_arguments_stay_visible(self):
         graph = extract_sources({"a.py": NODE + """
 class A(Node):
   def f(self): self.create_publisher(*spec); self.create_publisher(M, **options)
 """})
-        self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["name"], e["name_expression"]) for e in graph["endpoints"]},
                          {(None, "*spec"), (None, "**options")})
 
     def test_commented_package_name_is_ignored(self):

@@ -117,7 +117,7 @@ def extract(root: Path) -> dict[str, object]:
     used_ids: Counter[str] = Counter()
     for item in found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
-        endpoint = {"role": item.role, "topic": item.topic, "topic_expression": item.expression,
+        endpoint = {"kind": "topic", "role": item.role, "name": item.topic, "name_expression": item.expression,
                     "interface": item.interface, "evidence": evidence(item.file.path, root, line)}
         if item.node:
             endpoint_id = f"{item.node}:{item.role}:{item.topic or item.expression}:{line}"
@@ -131,8 +131,8 @@ def extract(root: Path) -> dict[str, object]:
     topics: dict[str, list[dict[str, object]]] = {}
     for endpoint in endpoints:
         # A private name depends on the runtime node name, which is not known here.
-        if endpoint["topic"] and not str(endpoint["topic"]).startswith("~"):
-            topics.setdefault("/" + str(endpoint["topic"]).lstrip("/"), []).append(endpoint)
+        if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
+            topics.setdefault("/" + str(endpoint["name"]).lstrip("/"), []).append(endpoint)
     connections = []
     for topic, topic_endpoints in sorted(topics.items()):
         pubs = [e for e in topic_endpoints if e["role"] == "publisher"]
@@ -140,9 +140,9 @@ def extract(root: Path) -> dict[str, object]:
         for pub in pubs:
             for sub in subs:
                 if pub["node"] != sub["node"]:
-                    connections.append({"id": f"{pub['id']}->{sub['id']}", "topic": topic,
-                                        "publisher": pub["id"], "subscriber": sub["id"]})
-    return {"schema_version": 2, "renderer_version": RENDERER_VERSION,
+                    connections.append({"id": f"{pub['id']}->{sub['id']}", "kind": "topic", "name": topic,
+                                        "source": pub["id"], "target": sub["id"]})
+    return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}

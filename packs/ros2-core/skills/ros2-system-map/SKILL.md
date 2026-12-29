@@ -25,7 +25,7 @@ The static extractor recognizes:
 - Project helpers that pass their own topic parameter to one of these calls, including helpers that call other helpers. Each call to the helper becomes an endpoint.
 - `image_transport` publishers and subscribers, and `message_filters` subscribers.
 
-A topic name is resolved when it is a string literal or a constant that has one value in the source. For every other expression, `topic` is `null` and `topic_expression` holds the source text. Endpoints are associated with their containing class or node variable when the source structure supports that relationship. Other endpoints, such as a plugin that uses its parent's node, are listed in `unattributed`. The embedded graph records both a schema version and renderer version.
+A topic name is resolved when it is a string literal or a constant that has one value in the source. For every other expression, `name` is `null` and `name_expression` holds the source text. Endpoints are associated with their containing class or node variable when the source structure supports that relationship. Other endpoints, such as a plugin that uses its parent's node, are listed in `unattributed`. The embedded graph records both a schema version and renderer version.
 
 ## Read and report the result
 

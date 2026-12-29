@@ -21,8 +21,8 @@ def render(graph: dict[str, object]) -> str:
     adjacency = {node_id: set() for node_id in node_ids}
     indegree = {node_id: 0 for node_id in node_ids}
     for edge in connections:
-        source_node = str(endpoint_index[str(edge["publisher"])]["node"])
-        target_node = str(endpoint_index[str(edge["subscriber"])]["node"])
+        source_node = str(endpoint_index[str(edge["source"])]["node"])
+        target_node = str(endpoint_index[str(edge["target"])]["node"])
         if source_node in node_ids and target_node in node_ids and target_node not in adjacency[source_node]:
             adjacency[source_node].add(target_node)
             indegree[target_node] += 1
@@ -50,7 +50,7 @@ def render(graph: dict[str, object]) -> str:
         for i, node in enumerate(column):
             boxes[str(node["id"])] = (24 + rank * 420, 24 + i * row)
     height = max(180, 48 + max((len(column) for column in columns.values()), default=0) * row)
-    unresolved = Counter(str(e["node"]) for e in endpoints if e["topic"] is None)
+    unresolved = Counter(str(e["node"]) for e in endpoints if e["name"] is None)
     unattributed = graph["unattributed"]
     node_svg = []
     for node in ordered:
@@ -58,12 +58,12 @@ def render(graph: dict[str, object]) -> str:
         missing = unresolved[str(node["id"])]
         note = f'<tspan class="warn"> · {missing} unresolved</tspan>' if missing else ""
         node_svg.append(f'<g class="node" role="button" tabindex="0" aria-label="Node {html.escape(str(node["name"]), quote=True)}" data-node="{html.escape(str(node["id"]), quote=True)}"><rect x="{x}" y="{y}" width="{box_width}" height="56" rx="9"/><text x="{x+14}" y="{y+24}">{html.escape(str(node["name"]))}</text><text class="sub" x="{x+14}" y="{y+43}">{html.escape(str(node["package"]))}{note}</text></g>')
-    pairs = [frozenset((str(endpoint_index[str(e["publisher"])]["node"]), str(endpoint_index[str(e["subscriber"])]["node"])))
+    pairs = [frozenset((str(endpoint_index[str(e["source"])]["node"]), str(endpoint_index[str(e["target"])]["node"])))
              for e in connections]
     pair_sizes, pair_used = Counter(pairs), Counter()
     edge_svg = []
     for i, edge in enumerate(connections):
-        pub, sub = endpoint_index[str(edge["publisher"])], endpoint_index[str(edge["subscriber"])]
+        pub, sub = endpoint_index[str(edge["source"])], endpoint_index[str(edge["target"])]
         x1, y1 = boxes[str(pub["node"])]
         x2, y2 = boxes[str(sub["node"])]
         # Connections between the same two nodes are spread over the box height so that each can be selected.
@@ -83,7 +83,7 @@ def render(graph: dict[str, object]) -> str:
             start_x, end_x = x1 + box_width, x2 + box_width
             bend = start_x + 70
             d = f"M {start_x} {y1} C {bend} {y1}, {bend} {y2}, {end_x} {y2}"
-        label = f"Topic {edge['topic']}: {pub['node']} to {sub['node']}"
+        label = f"Topic {edge['name']}: {pub['node']} to {sub['node']}"
         edge_svg.append(f'<path class="edge" role="button" tabindex="0" aria-label="{html.escape(label, quote=True)}" data-edge="{i}" d="{d}" marker-end="url(#arrow)"/>')
     summary = ""
     if unattributed:
@@ -104,10 +104,10 @@ body{{margin:0;font:15px system-ui,sans-serif;color:#17212b;background:#f3f6f8}}
 const graph=JSON.parse(document.getElementById('graph-data').textContent), details=document.getElementById('details');
 function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]))}}
 function source(e){{const path=e.path.split('/').map(encodeURIComponent).join('/');return `<a href="${{path}}#L${{e.line}}">${{esc(e.path)}}:${{e.line}}</a>`}}
-function topic(e){{return e.topic===null?`unresolved: <code>${{esc(e.topic_expression)}}</code>`:`<code>${{esc(e.topic)}}</code>`}}
-function endpoint(e){{return `<p>${{esc(e.role)}} ${{topic(e)}} (${{esc(e.interface??'unknown type')}})<br>${{source(e.evidence)}}</p>`}}
+function name(e){{return e.name===null?`unresolved: <code>${{esc(e.name_expression)}}</code>`:`<code>${{esc(e.name)}}</code>`}}
+function endpoint(e){{return `<p>${{esc(e.role)}} ${{name(e)}} (${{esc(e.interface??'unknown type')}})<br>${{source(e.evidence)}}</p>`}}
 const unattributed=document.getElementById('unattributed');if(unattributed)unattributed.innerHTML=graph.unattributed.map(endpoint).join('');
 function activate(el,action){{el.addEventListener('click',action);el.addEventListener('keydown',event=>{{if(event.key==='Enter'||event.key===' '){{event.preventDefault();action()}}}})}}
 document.querySelectorAll('.node').forEach(el=>activate(el,()=>{{const n=graph.nodes.find(x=>x.id===el.dataset.node), eps=graph.endpoints.filter(x=>x.node===n.id);details.innerHTML=`<h2>${{esc(n.name)}}</h2><p>Package: <code>${{esc(n.package)}}</code></p><p>Implementation: ${{source(n.evidence)}}</p><h3>Topic endpoints</h3>${{eps.length?eps.map(endpoint).join(''):'<p>No statically recognized topic endpoints.</p>'}}`}}));
-document.querySelectorAll('.edge').forEach(el=>activate(el,()=>{{const c=graph.connections[Number(el.dataset.edge)],p=graph.endpoints.find(x=>x.id===c.publisher),s=graph.endpoints.find(x=>x.id===c.subscriber);document.querySelectorAll('.edge').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');details.innerHTML=`<h2>Topic <code>${{esc(c.topic)}}</code></h2><p>Publisher: <code>${{esc(p.node)}}</code>, type <code>${{esc(p.interface??'unknown')}}</code><br>${{source(p.evidence)}}</p><p>Subscriber: <code>${{esc(s.node)}}</code>, type <code>${{esc(s.interface??'unknown')}}</code><br>${{source(s.evidence)}}</p>`}}));
+document.querySelectorAll('.edge').forEach(el=>activate(el,()=>{{const c=graph.connections[Number(el.dataset.edge)],p=graph.endpoints.find(x=>x.id===c.source),s=graph.endpoints.find(x=>x.id===c.target);document.querySelectorAll('.edge').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');details.innerHTML=`<h2>Topic <code>${{esc(c.name)}}</code></h2><p>Publisher: <code>${{esc(p.node)}}</code>, type <code>${{esc(p.interface??'unknown')}}</code><br>${{source(p.evidence)}}</p><p>Subscriber: <code>${{esc(s.node)}}</code>, type <code>${{esc(s.interface??'unknown')}}</code><br>${{source(s.evidence)}}</p>`}}));
 </script></html>'''
