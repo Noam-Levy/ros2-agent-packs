@@ -6,8 +6,10 @@ import html
 import json
 from collections import Counter
 
+from exploration import EXPLORATION_SCRIPT, exploration_section
 
-RENDERER_VERSION = "1.2.0"
+
+RENDERER_VERSION = "1.3.0"
 
 
 def render(graph: dict[str, object]) -> str:
@@ -98,7 +100,8 @@ def render(graph: dict[str, object]) -> str:
 body{{margin:0;font:15px system-ui,sans-serif;color:#17212b;background:#f3f6f8}}header{{padding:18px 24px;background:#102a43;color:white}}main{{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;padding:16px}}section,.details{{background:white;border:1px solid #d8e0e7;border-radius:10px;overflow:auto}}svg{{width:100%;min-width:760px}}.node rect{{fill:#e3f2fd;stroke:#1479a8;stroke-width:2}}.node text{{font-weight:650;fill:#132f40}}.node .sub{{font-size:12px;font-weight:400;fill:#49616f}}.node .warn{{fill:#9a4b00;font-weight:650}}.edge{{fill:none;stroke:#587789;stroke-width:2}}.details{{padding:16px;min-height:180px}}button{{font:inherit;color:inherit}}.node,.edge{{cursor:pointer}}.node:focus rect,.edge:focus,.edge.selected{{stroke:#e87900;stroke-width:4}}code{{overflow-wrap:anywhere}}a{{color:#075e8b}}@media(max-width:850px){{main{{grid-template-columns:1fr}}}}
 </style>
 <header><strong>ROS 2 static graph map</strong><div>Source-derived nodes and topic connections</div></header>
-<main><section><svg role="img" aria-label="ROS 2 node and topic graph" viewBox="0 0 {width} {height}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#587789"/></marker></defs>{''.join(edge_svg)}{''.join(node_svg)}</svg></section><aside class="details" id="details" aria-live="polite">Select a node or connection to inspect details.{summary}</aside></main>
+<main><section><svg role="img" aria-label="ROS 2 node and topic graph" viewBox="0 0 {width} {height}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#587789"/></marker></defs>{''.join(edge_svg)}{''.join(node_svg)}</svg></section><aside class="details" id="details" tabindex="-1" aria-live="polite">Select a node or connection to inspect details.{summary}</aside></main>
+{exploration_section(graph)}
 <script id="graph-data" type="application/json">{graph_json}</script>
 <script>
 const graph=JSON.parse(document.getElementById('graph-data').textContent), details=document.getElementById('details');
@@ -106,8 +109,9 @@ function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;
 function source(e){{const path=e.path.split('/').map(encodeURIComponent).join('/');return `<a href="${{path}}#L${{e.line}}">${{esc(e.path)}}:${{e.line}}</a>`}}
 function name(e){{return e.name===null?`unresolved: <code>${{esc(e.name_expression)}}</code>`:`<code>${{esc(e.name)}}</code>`}}
 function endpoint(e){{return `<p>${{esc(e.role)}} ${{name(e)}} (${{esc(e.interface??'unknown type')}})<br>${{source(e.evidence)}}</p>`}}
+{EXPLORATION_SCRIPT}
 const unattributed=document.getElementById('unattributed');if(unattributed)unattributed.innerHTML=graph.unattributed.map(endpoint).join('');
 function activate(el,action){{el.addEventListener('click',action);el.addEventListener('keydown',event=>{{if(event.key==='Enter'||event.key===' '){{event.preventDefault();action()}}}})}}
-document.querySelectorAll('.node').forEach(el=>activate(el,()=>{{const n=graph.nodes.find(x=>x.id===el.dataset.node), eps=graph.endpoints.filter(x=>x.node===n.id);details.innerHTML=`<h2>${{esc(n.name)}}</h2><p>Package: <code>${{esc(n.package)}}</code></p><p>Implementation: ${{source(n.evidence)}}</p><h3>Topic endpoints</h3>${{eps.length?eps.map(endpoint).join(''):'<p>No statically recognized topic endpoints.</p>'}}`}}));
+document.querySelectorAll('.node').forEach(el=>activate(el,()=>{{const n=graph.nodes.find(x=>x.id===el.dataset.node), eps=graph.endpoints.filter(x=>x.node===n.id);details.innerHTML=`<h2>${{esc(n.name)}}</h2><p>Package: <code>${{esc(n.package)}}</code></p><p>Implementation: ${{source(n.evidence)}}</p><h3>Topic endpoints</h3>${{eps.length?eps.map(endpoint).join(''):'<p>No statically recognized topic endpoints.</p>'}}${{nodeExtras(n)}}`}}));
 document.querySelectorAll('.edge').forEach(el=>activate(el,()=>{{const c=graph.connections[Number(el.dataset.edge)],p=graph.endpoints.find(x=>x.id===c.source),s=graph.endpoints.find(x=>x.id===c.target);document.querySelectorAll('.edge').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');details.innerHTML=`<h2>Topic <code>${{esc(c.name)}}</code></h2><p>Publisher: <code>${{esc(p.node)}}</code>, type <code>${{esc(p.interface??'unknown')}}</code><br>${{source(p.evidence)}}</p><p>Subscriber: <code>${{esc(s.node)}}</code>, type <code>${{esc(s.interface??'unknown')}}</code><br>${{source(s.evidence)}}</p>`}}));
 </script></html>'''

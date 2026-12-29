@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -138,10 +139,10 @@ class DescriptionTests(unittest.TestCase):
             self.assertEqual(symbols[window["id"]]["description"], {"text": text, "provenance": "model inferred"})
             self.assertEqual(sum(s["description"] is None for s in symbols.values()), count - 2)
 
-            def without_data(source):
+            def presentation(source):
                 before, rest = source.split('type="application/json">', 1)
-                return before + rest.split("</script>", 1)[1]
-            self.assertEqual(without_data(plain), without_data(page.read_text()))
+                return re.sub(r"\d+ without a description", "", before + rest.split("</script>", 1)[1])
+            self.assertEqual(presentation(plain), presentation(page.read_text()))
 
     def test_invalid_description_file_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:

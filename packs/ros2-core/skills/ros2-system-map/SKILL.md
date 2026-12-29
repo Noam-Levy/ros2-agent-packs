@@ -1,11 +1,11 @@
 ---
 name: ros2-system-map
-description: Build and explore an offline static map of ROS 2 packages, nodes, and topic communication in selected source trees.
+description: Build and explore an offline static map of ROS 2 packages, nodes, topic communication, launch configuration, and code symbols in selected source trees.
 ---
 
 # ROS 2 system map
 
-Analyze only the source roots the user selected. This first version extracts package names, C++ and Python node implementations, and statically written publisher/subscriber topic endpoints, then produces one self-contained HTML page. It does not launch processes or require ROS to be installed.
+Analyze only the source roots the user selected. This first version extracts package names, C++ and Python node implementations, statically written publisher/subscriber topic endpoints, launch files with the node instances they configure, and an index of functions and classes, then produces one self-contained HTML page. It does not launch processes or require ROS to be installed.
 
 ## Generate the map
 
@@ -15,7 +15,7 @@ Run the bundled, versioned renderer with Python 3.9 or later. Evidence links are
 python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html>
 ```
 
-The source root can be a ROS workspace or a package source tree. The script uses only the Python standard library and reads source files without modifying them. It includes only `.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`, and `.py` files. It skips directories that contain `COLCON_IGNORE`, such as colcon's `build/`, `install/`, and `log/`.
+The source root can be a ROS workspace or a package source tree. The script uses only the Python standard library and reads source files without modifying them. It reads `.cpp`, `.cc`, `.cxx`, `.hpp`, `.h`, and `.py` source files, XML and YAML launch files, `CMakeLists.txt`, `setup.py`, and `package.xml`. It skips directories that contain `COLCON_IGNORE`, such as colcon's `build/`, `install/`, and `log/`.
 
 The static extractor recognizes:
 
@@ -27,10 +27,42 @@ The static extractor recognizes:
 
 A topic name is resolved when it is a string literal or a constant that has one value in the source. For every other expression, `name` is `null` and `name_expression` holds the source text. Endpoints are associated with their containing class or node variable when the source structure supports that relationship. Other endpoints, such as a plugin that uses its parent's node, are listed in `unattributed`. The embedded graph records both a schema version and renderer version.
 
+## Describe the symbols
+
+The script does not call a model. You, the agent that runs this skill, write one concise description for each function and class. A map is complete only when the command reports `0 of N symbols have no description`.
+
+1. Write the list of symbols that need a description:
+
+   ```bash
+   python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --undescribed todo.json
+   ```
+
+   Each entry has `id`, `kind`, `name`, `path` (relative to the source root), `line`, and `end_line`.
+2. Take a batch of about 50 entries from `todo.json`, and keep the entries of one file together. Read the source lines of each entry. Write one sentence that says what the symbol does, from the source and not from its name alone. Save the batch as a JSON object in a new file: `{"<id>": "<description>"}`. Use plain text; the page shows markup as text.
+3. Run the command again with all batches so far. `todo.json` then holds only the remaining symbols:
+
+   ```bash
+   python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --undescribed todo.json --descriptions batches/*.json
+   ```
+
+4. Repeat steps 2 and 3 until no symbol remains. Batches do not depend on each other, so several agents can write them in parallel. If you stop early, report the number that the command prints.
+
+The page labels each description as model inferred, and marks each symbol that has none. A description never changes layout or style. Ids hold the file path and the qualified name, not the content: when the source of a symbol changes, write its description again. The command warns about descriptions of symbols that no longer exist.
+
+## Launch configuration
+
+- A node implementation (`nodes`) and a launch instance (`instances`) are separate entities. An instance links to an implementation only through evidence: package and executable or plugin, then `CMakeLists.txt`, the component registration or `setup.py`, then the class that the program constructs. Without this evidence, `implementation_note` gives the reason.
+- A launch file is recognized by its content. Python launch files are read from their syntax tree and never run. XML files are read in full. YAML files are read only in simple block style; every other YAML entry is listed as unresolved.
+- A setting has `value`, `default`, and `expression`. `value` is `null` when source does not prove it. `default` is the value that applies if nobody overrides the launch arguments; report it as a default, not as a fact.
+- Remappings, parameters, parameter files, conditions, loops, and the namespaces that a group pushes are recorded on each instance. The page also shows which launch files include the file of an instance, with the arguments. These are not applied to topic names or connections.
+- Parameter files are linked, but their values are not read.
+- One launch action gives one instance for each place that uses it. An instance in a loop is one entry with its loop. `traced` is false when no launch description was found that uses the action.
+- Processes that may or may not be nodes, and elements that the script does not interpret, are listed in `launch_files[].unresolved`.
+
 ## Read and report the result
 
 - Open the generated HTML directly in a browser; it embeds graph data and all styling and interaction code.
-- Select a node to see its package, implementation evidence, and recognized topic endpoints. Select a directional edge to see the topic, publisher, subscriber, interface types, and source evidence.
+- Select a node to see its package, implementation evidence, recognized topic endpoints, launch instances, and code. The Workspace section below the graph lists all launch files and all symbols. Select a directional edge to see the topic, publisher, subscriber, interface types, and source evidence.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.
@@ -40,6 +72,8 @@ A topic name is resolved when it is a string literal or a constant that has one 
 
 ## Scope and limitations
 
-This version covers the static topic graph only. It does not yet resolve launch files, remappings, parameters, services, actions, runtime snapshots, QoS, symbol indexes, or map revision comparisons. Topic names from parameters, loops, or other expressions stay unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one package become one node. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
+This version covers static topics, launch configuration, and code symbols. It does not yet cover services, actions, runtime snapshots, QoS, or map revision comparisons, and it does not apply remappings, namespaces, or parameters to topic names. Topic names from parameters, loops, or other expressions stay unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one package become one node. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
+
+The symbol index holds every Python function and class, and every C++ class and function that has a body. It does not hold C++ functions that are only declared, lambdas, or code that a macro generates. `calls` holds only the calls that source proves; a call through an object of unknown type, or to an overloaded name, is in `unresolved_calls`. The launch reader does not follow `scoped=False` groups, actions that a helper from another file returns, or remappings inside `arguments`; the raw arguments are shown.
 
 Use [the feature spec](spec.md) and [glossary](CONTEXT.md) for the planned complete system-map behavior. Follow-up work is tracked in [issues](issues/).
