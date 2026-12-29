@@ -34,6 +34,15 @@ def shown(setting: object) -> str:
     return f"unresolved {setting['expression']}" + ("" if fallback is None else f", default {json.dumps(fallback)}")
 
 
+def identity(setting: dict | None) -> str:
+    """Return what a launch setting is, without a default: another file can replace that."""
+    return shown(without_defaults(setting))
+
+
+def place_text(place: dict) -> str:
+    return f"{place['path']}:{place['line']}"
+
+
 def configured(item: dict) -> str:
     """Return the text of a remapping, a parameter or a namespace of a group, with its conditions."""
     if item.get("from") and item.get("to"):
@@ -45,6 +54,15 @@ def configured(item: dict) -> str:
     else:
         text = shown(item) if "value" in item else str(item["expression"])
     return text + "".join(f", only {condition}" for condition in item.get("conditions", ()))
+
+
+def without_defaults(item: object) -> object:
+    """Return a part of a launch file with each default of a setting left out."""
+    if isinstance(item, list):
+        return [without_defaults(value) for value in item]
+    if not isinstance(item, dict):
+        return item
+    return {key: None if key == "default" else without_defaults(value) for key, value in item.items()}
 
 
 def included(item: dict) -> str:
@@ -65,7 +83,8 @@ def endpoint_parts(item: dict) -> Parts:
 
 
 def instance_parts(item: dict) -> Parts:
-    return {"namespace": [shown(item["namespace"])], "namespaces from groups": [*map(configured, item["pushed_namespaces"])],
+    return {**{key: [shown(item[key])] for key in ("package", "executable", "plugin", "name")},
+            "namespace": [shown(item["namespace"])], "namespaces from groups": [*map(configured, item["pushed_namespaces"])],
             "remappings": [*map(configured, item["remappings"])], "parameters": [*map(configured, item["parameters"])],
             "conditions": item["conditions"], "loops": item["loops"], "container": [shown(item["container"])],
             "implementation": item["implementations"] or ["not known"],
@@ -145,7 +164,7 @@ class Side:
         return item["kind"], item["name"], *map(self.node, ends)
 
     def instance_key(self, item: dict) -> tuple:
-        return (item["launch_file"], item["kind"], *(shown(item[key]) for key in ("package", "executable", "plugin", "name")))
+        return (item["launch_file"], item["kind"], *(identity(item[key]) for key in ("package", "executable", "plugin", "name")))
 
     def instance_parts(self, item: dict) -> Parts:
         return instance_parts({**item, "implementations": sorted(map(self.node, item["implementations"]))})
@@ -227,7 +246,7 @@ class Comparison:
                 self.add(group, entity, "changed", label(after, self.new), part=index[1][id(after)], parts=parts)
         for item in removed:
             place = item.get("evidence") or (item["definitions"][0]["evidence"] if item.get("definitions") else None)
-            self.lost[index[0][id(item)]] = label(item, self.old), f"{place['path']}:{place['line']}" if place else ""
+            self.lost[index[0][id(item)]] = label(item, self.old), place_text(place) if place else ""
             if not skip(item, self.old):
                 self.add(group, entity, "removed", label(item, self.old), part=("lost", index[0][id(item)]),
                          place=self.lost[index[0][id(item)]][1], parts=self.last_state(keyed[id(item)][1]))
@@ -328,7 +347,7 @@ class Comparison:
             for node in nodes:
                 own = [f"{item['kind']} {item['role']} {item['name'] or item['name_expression']}" for item in side["endpoints"]
                        if item["node"] == node["id"] and node["id"] not in moved]
-                place = f"{node['evidence']['path']}:{node['evidence']['line']}"
+                place = place_text(node["evidence"])
                 if change == "removed" and node["id"] not in moved:
                     self.lost[index[0][node["id"]]] = node["id"], place
                 part = index[1][node["id"]] if change == "added" or node["id"] in moved else ("lost", index[0][node["id"]])
@@ -421,6 +440,8 @@ class Comparison:
                                          for side in (self.earlier, self.graph)))
         self.changed_instances = {after["id"] for before, after in pairs
                                   if self.old.instance_parts(before) != self.new.instance_parts(after)}
+        self.default_only = {after["id"] for before, after in pairs
+                             if self.old.instance_parts(without_defaults(before)) == self.new.instance_parts(without_defaults(after))}
 
     @staticmethod
     def instance_label(item: dict) -> str:
@@ -432,6 +453,14 @@ class Comparison:
             # The nodes of an added or removed launch file are in the entry of that file.
             if view["id"] in old:
                 self.compare_view(old[view["id"]], view)
+
+    def uses_default(self, view: dict, file: str) -> bool:
+        """Tell whether a changed default of a launch file can apply in a view: the view passes no value for it."""
+        old, new = ({entry["name"]: shown(entry["default"]) for item in side["launch_files"] if item["id"] == file for entry in item["arguments"]}
+                    for side in (self.earlier, self.graph))
+        changed = {name for name in {*old, *new} if old.get(name) != new.get(name)}
+        return view["id"] == file or any(item["file"] == file and changed - {entry["name"] for entry in item["arguments"]}
+                                         for item in view["includes"])
 
     def compare_view(self, before: dict, after: dict) -> None:
         group, view = "Launched nodes and names", after["id"]
@@ -459,7 +488,8 @@ class Comparison:
             if changed := differences(parts[id(old)], parts[id(new)]):
                 self.add(group, "launched node", "changed", labels[id(after), new["id"]], parts=changed, view=view)
                 self.mark(view, "launched", new["id"], "±")
-            if new["instance"] in self.changed_instances:
+            if new["instance"] in self.changed_instances and (
+                    new["instance"] not in self.default_only or self.uses_default(after, self.new.instances[new["instance"]]["launch_file"])):
                 self.mark(view, "launched", new["id"], "±")
         for change, items, graph in (("removed", removed, before), ("added", added, after)):
             for node in items:
@@ -506,7 +536,7 @@ class Comparison:
             part = ("connection", number, view)
             if lost:
                 source = self.old.endpoints[next(entry["source"] for entry in before["endpoints"] if entry["id"] == item["source"])]
-                self.lost[part] = label(item), f"{source['evidence']['path']}:{source['evidence']['line']}"
+                self.lost[part] = label(item), place_text(source["evidence"])
             draft = {"group": "Connections", "change": change, "parts": found_parts, "part": ("lost", part) if lost else part}
             self.finish_connections([draft], view, before["connections"], after["connections"])
             self.add(draft["group"], "launched connection", change, label(item), part=draft["part"],
@@ -570,7 +600,7 @@ class Comparison:
                 dependent, base = current(item.dependent), current(part)
                 # A relation between parts that are still there is current, or it ended with a change of the dependent part.
                 if "lost" in (dependent[0], base[0]) and all(end[0] != "lost" or end[1] in self.lost for end in (dependent, base)):
-                    on.setdefault(base, []).append(Relation(dependent, item.name, base, item.evidence if dependent[0] != "lost" else None, item.view))
+                    on.setdefault(base, []).append(Relation(dependent, item.name, base, item.evidence and place_text(item.evidence), item.view))
         names: dict[str, int] = {}
         found = []
         pending = deque(dict.fromkeys((change["part"], None) for change in self.changes if change["part"]))

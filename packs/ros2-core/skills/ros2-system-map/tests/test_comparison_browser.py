@@ -1,5 +1,6 @@
 """Browse the changes since an earlier map in the generated page with a headless browser."""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -73,6 +74,23 @@ class ChangesTests(unittest.TestCase):
         self.assertIn("robot/launch/all.launch.xml", found)
         self.assertIn("view/Listener", found)
         self.assertFalse([name for name in found if "Other" in name or name == "other"])
+
+    def test_a_location_cannot_add_markup_and_an_earlier_one_is_no_link(self):
+        graph = json.loads(json.dumps(self.graph))
+        hostile = "9<img src=x onerror=alert(1)>"
+        comparison = graph["comparison"]
+        number = next(i for i, change in enumerate(comparison["changes"]) if change["name"].endswith("listener.py::helper"))
+        relation = next(item for item in comparison["relations"] if item[2] == comparison["changes"][number]["part"])
+        relation[3:] = ["view/view/listener.py:7" + hostile]
+        graph["nodes"][0]["evidence"]["line"] = hostile
+        graph["nodes"][1]["evidence"].update(line=hostile, url="https://example.com/x")
+        result = self.drive(f"""openView(''); const count = () => document.querySelectorAll('#details img').length;
+            choose('change', {number}); const impact = text('#impact'), links = document.querySelectorAll('#impact a').length, images = [count()];
+            for (const node of graph.nodes.slice(0, 2)) {{ choose('node', node.id); images.push(count()); }}
+            return {{impact, links, images}};""", graph)
+        self.assertEqual((result["images"], result["links"]), ([0, 0, 0], 0))
+        self.assertIn("view/view/listener.py:7", result["impact"])
+        self.assertIn("in the earlier source", result["impact"])
 
     def test_marks_have_a_sign_and_a_label(self):
         result = self.drive("""openView('');

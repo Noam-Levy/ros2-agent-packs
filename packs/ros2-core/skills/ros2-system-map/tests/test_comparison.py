@@ -57,6 +57,9 @@ FILES = {
 }
 
 
+HOSTILE = "<img src=x onerror=alert(1)>"
+
+
 class ComparisonTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -222,6 +225,36 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(self.one(comparison, "launched endpoint", "added")["name"], "topic publisher /loud of /talker")
         self.assertFalse([c for c in comparison["changes"] if c["entity"] in ("node", "endpoint", "connection")])
 
+    def test_a_default_that_the_including_file_replaces_is_no_change_there(self):
+        self.write("robot/CMakeLists.txt", FILES["robot/CMakeLists.txt"] + "add_executable(ear src/ear.cpp)\ninstall(TARGETS ear DESTINATION lib/robot)\n")
+        self.write("robot/src/ear.cpp", TALKER.replace("Talker", "Ear").replace("create_publisher<robot_msgs::msg::Pose>(", "create_subscription<robot_msgs::msg::Pose>("))
+        self.write("robot/launch/robot.launch.xml", """<launch>
+  <arg name="name" default="one"/>
+  <node pkg="robot" exec="talker" name="$(var name)"/>
+  <node pkg="robot" exec="ear" name="ear"/>
+</launch>
+""")
+        include = '<launch><include file="$(find-pkg-share robot)/launch/robot.launch.xml">%s</include></launch>\n'
+        self.write("robot/launch/all.launch.xml", include % '<arg name="name" value="front"/>')
+        self.write("robot/launch/plain.launch.xml", include % "")
+        self.build(self.earlier)
+        self.edit("robot/launch/robot.launch.xml", 'default="one"', 'default="two"')
+        comparison = self.compare()
+        self.assertEqual({view for item in comparison["changes"] for view in item["views"]}, {"robot/launch/plain.launch.xml", "robot/launch/robot.launch.xml"})
+        self.assertEqual({(c["change"], c["name"]) for c in comparison["changes"] if c["entity"] == "launched node"}, {("removed", "/one"), ("added", "/two")})
+        self.assertNotIn("robot/launch/all.launch.xml", comparison["marks"])
+        self.assertEqual(self.one(comparison, "node instance")["parts"], [
+            {"name": "name", "before": ['unresolved $(var name), default "one"'], "after": ['unresolved $(var name), default "two"']}])
+
+    def test_a_parameter_default_marks_only_the_views_that_use_it(self):
+        self.write("robot/launch/all.launch.xml", '<launch><include file="$(find-pkg-share robot)/launch/robot.launch.xml">'
+                   '<arg name="speed" value="5"/></include></launch>\n')
+        self.build(self.earlier)
+        self.edit("robot/launch/robot.launch.xml", 'default="1"', 'default="2"')
+        marks = self.compare()["marks"]
+        self.assertNotIn("robot/launch/all.launch.xml", marks)
+        self.assertEqual(list(marks["robot/launch/robot.launch.xml"]["launched"].values()), ["±"])
+
     def test_added_and_removed_packages_and_launch_files(self):
         self.write("fresh/package.xml", manifest("fresh"))
         self.write("fresh/fresh/tool.py", "def tool():\n    pass\n")
@@ -270,6 +303,53 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("is damaged or from a version", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def tampered(self, change):
+        """Write the earlier page again after a change of its graph."""
+        page, graph = self.earlier.read_text(), embedded(self.earlier)
+        start = page.index('type="application/json">') + 24
+        change(graph)
+        self.earlier.write_text(page[:start] + json.dumps(graph).replace("<", "\\u003c") + page[page.index("</script>", start):])
+
+    def test_a_location_in_the_earlier_page_must_be_a_path_and_a_number(self):
+        places = {"line": [f"9{HOSTILE}", None, True, 1.5], "path": [5, None], "url": [{}], "other": [1]}
+        for key, value in ((key, value) for key, values in places.items() for value in values):
+            with self.subTest(key, value=value):
+                self.build(self.earlier)
+                self.tampered(lambda graph: graph["endpoints"][0]["evidence"].update({key: value}))
+                result = run(self.root, self.page, "--earlier", self.earlier)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("is damaged", result.stderr)
+
+    def test_evidence_of_the_earlier_source_is_no_location_in_this_source(self):
+        self.edit("robot/src/talker.cpp", '    pub_ = create_publisher<robot_msgs::msg::Pose>("chat", 10);\n', "")
+        comparison = self.compare()
+        change = self.one(comparison, "connection", "removed")
+        found = {(comparison["things"][item[0]][0], str(item[3])) for item in comparison["relations"] if item[2] == change["part"]}
+        self.assertEqual(found, {("node", "robot/src/talker.cpp:5"), ("node", "view/view/listener.py:6")})
+
+    def test_control_characters_of_the_earlier_page_do_not_reach_the_terminal(self):
+        def change(graph):
+            graph["revision"]["environment"]["name"] = "a\x1b]0;title\x07b\u202ec"
+            graph["renderer_version"] = "1\x9b2J"
+        self.tampered(change)
+        self.assertIn("a]0;titlebc", (result := self.build(self.page, "--earlier", self.earlier)).stdout)
+        self.assertNotRegex(result.stdout + result.stderr, "[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]")
+        self.tampered(lambda graph: graph["endpoints"][0].update(node="\x1b[31mred"))
+        result = run(self.root, self.page, "--earlier", self.earlier)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("\x1b", result.stderr)
+
+    def test_control_characters_of_file_names_do_not_reach_the_terminal(self):
+        self.write("view/view/\x1b[31mred.py", "def broken(:\n")
+        self.write("view/\x1b[31m.repos", "a: {b: c}\n")
+        self.write("\x1b[32m/package.xml", "<package>")
+        result = self.build(self.page)
+        self.assertEqual(result.stderr.count("[31m"), 2, result.stderr)
+        self.assertIn("[32m/package.xml", result.stderr)
+        self.assertNotIn("\x1b", result.stdout + result.stderr)
+        result = run(self.root / "\x1b[33mnone", self.page)
+        self.assertNotIn("\x1b", result.stderr)
 
     def test_an_error_that_went_with_its_connection_is_solved(self):
         self.edit("view/view/listener.py", "Pose", "Point")

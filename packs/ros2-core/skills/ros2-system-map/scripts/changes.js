@@ -75,6 +75,9 @@ function changesByGroup() {
 
 // One change
 
+/** A location in the source of the earlier map. The file can have other code there now, so it is no link. */
+const earlierPlace = place => place ? `${breakable(place)} in the earlier source` : '';
+
 /** What a relation or a change refers to: a part of this graph, or a removed part with only its name and place. */
 function thing(number) {
   const [kind, index, ...rest] = comparison().things[number];
@@ -106,12 +109,12 @@ function thingLink(part) {
 }
 
 function thingPlace({kind, item, place}) {
-  if (!item) return place ? `${breakable(place)} in the earlier source` : '';
+  if (!item) return earlierPlace(place);
   const evidence = kind === 'interface' ? item.definitions[0]?.evidence : item.evidence;
   return evidence ? source(evidence) : '';
 }
 
-const changePlace = change => change.place ? `${breakable(change.place)} in the earlier source`
+const changePlace = change => change.place ? earlierPlace(change.place)
   : change.part === null ? '' : thingPlace(thing(change.part));
 
 function changeState(change) {
@@ -169,7 +172,7 @@ function impactLevels(origin, count) {
 function impactItem({dependent, evidence, path, also}) {
   const part = thing(dependent);
   const step = ({name, on, view}) => `${escape(name)} ${code(thingName(thing(on)))}${view ? ` <small>in the launch view ${breakable(view)}</small>` : ''}`;
-  const proof = evidence ? source(evidence) : thingPlace(part);
+  const proof = !evidence ? thingPlace(part) : typeof evidence === 'string' ? earlierPlace(evidence) : source(evidence);
   return `${thingLink(part)} <small>${escape(thingKind(part))}</small><div class="meta">${path.map(step).join(', which ')}${
     also.map(item => `<br>also ${step(item)}`).join('')}${proof && `<br>${proof}`}</div>`;
 }

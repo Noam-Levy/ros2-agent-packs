@@ -141,7 +141,7 @@ class Canvas:
 
     def node(self, node_id: str, box: Box, connected: bool) -> str:
         node, note = self.nodes[node_id], self.note(node_id)
-        warning = f'<tspan class="warn"> · {note}</tspan>' if note else ""
+        warning = f'<tspan class="warn"> · {quote(note)}</tspan>' if note else ""
         label = ", ".join(filter(None, (f"Node {node['name']}", node.get("file"), node.get("runs") or f"package {node['package']}",
                                         "external" if node.get("external") else "", note)))
         classes = ["node", *(["external"] if node.get("external") else []), *{None: ["conditional"], False: ["off"]}.get(node.get("starts", True), []),
@@ -154,7 +154,7 @@ class Canvas:
     def channel(self, kind: str, name: str, box: Box) -> str:
         middle = box.y + box.height / 2
         note = self.finding_note((CHANNEL, kind, name))
-        warning = f'<tspan class="{"error" if "error" in note else "warn"}"> · {note}</tspan>' if note else ""
+        warning = f'<tspan class="{"error" if "error" in note else "warn"}"> · {quote(note)}</tspan>' if note else ""
         radius = {"topic": box.height / 2, "service": 3}.get(kind, 9)
         return control("channel", f"{kind} {name}", f"{title(kind)} {name}" + (f", {note}" if note else ""), f"channel kind-{style(kind)}",
                        rectangle(box, radius)

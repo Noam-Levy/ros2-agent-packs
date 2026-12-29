@@ -6,20 +6,16 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import unicodedata
 from collections import Counter
 from pathlib import Path
 
 from query_graph import NO_MATCH, OUT, Code, Paths, QueryError, View, best_matches, is_broken, read_graph, topic_name
+from ros_source import printable, say
 
 
 KINDS = {("topic", "publisher"): "Publishes", ("topic", "subscriber"): "Subscribes", ("service", "server"): "Serves services",
          ("service", "client"): "Calls services", ("action", "server"): "Serves actions", ("action", "client"): "Calls actions"}
 VERBS = {"publisher": "publishes", "subscriber": "subscribes", "server": "serves", "client": "calls"}
-
-
-def printable(text: str) -> str:
-    return "".join(char for char in text if unicodedata.category(char)[0] != "C")
 
 
 def show(text: object, size: int = 160, is_prose: bool = False) -> str:
@@ -616,7 +612,7 @@ def main() -> int:
         if answer:
             answer.lines += str(error).splitlines()
         else:
-            print(error, file=sys.stderr)
+            say(str(error), file=sys.stderr)
         code = 1
     if answer:
         print(f"Locations are [file:line] in {show(answer.root or '.', 300)}, relative to the folder of the page. "

@@ -10,8 +10,10 @@ import os
 import re
 import shlex
 import sys
+import warnings
 from collections import Counter
 from pathlib import Path
+from typing import NoReturn
 from xml.parsers.expat import ExpatError
 
 from comparison import compare
@@ -34,7 +36,7 @@ from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
 from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph, evidence, map_evidence, read_source
+from ros_source import ClassGraph, check_places, evidence, map_evidence, printable, read_source, say
 from runtime_snapshot import compare_runtime, read_snapshot
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, reusable, undescribed
@@ -112,7 +114,7 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
                 read_markup(file, element)
                 found.append(file)
         except (ExpatError, SyntaxError, ValueError, RecursionError) as error:
-            print(f"warning: skipped {path}: {error}", file=sys.stderr)
+            say(f"warning: skipped {path}: {error}", file=sys.stderr)
             add_unreadable(path, error)
     return sorted(found, key=lambda file: str(file.record["id"]))
 
@@ -154,7 +156,7 @@ def read_tree(root: Path) -> Tree:
                 python_scan(file, set())
                 python.append(file)
             except (SyntaxError, ValueError, RecursionError) as error:
-                print(f"warning: skipped {path}: {error}", file=sys.stderr)
+                say(f"warning: skipped {path}: {error}", file=sys.stderr)
                 if re.search(r"^\s*(?:from|import)\s+launch", source, re.MULTILINE):
                     unreadable.append((path, error))
         else:
@@ -171,7 +173,7 @@ def read_tree(root: Path) -> Tree:
         file.unread = {path for path in tests if any(file.imports_from(path, name) for name in file.imports.values())}
     for file in [*python, *cpp]:
         for path in sorted(file.unread):
-            print(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
+            say(f"warning: {file.path} can use {path}, which is test code and is not read", file=sys.stderr)
     # Node class or literal node name, by the file that declares it.
     declared: dict[tuple, tuple[CppFile | PyFile, int]] = {}
     python_graph = ClassGraph([item for file in python for item in python_bases(file)])
@@ -293,6 +295,11 @@ def read_earlier(path: Path) -> dict[str, object]:
     return graph
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        super().error(printable(message))
+
+
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
     """Return the graph with every evidence path made relative to the folder of the page."""
     return map_evidence(item, lambda place: {
@@ -304,7 +311,7 @@ def write_json(path: Path, content: object) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("source", type=Path, help="source tree to analyze")
     parser.add_argument("output", type=Path, help="HTML file to write")
     parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
@@ -325,6 +332,8 @@ def main() -> None:
     parser.add_argument("--runtime-snapshot", type=Path, metavar="JSON",
                         help="file from capture_runtime.py; the observed nodes are compared with the launch views")
     args = parser.parse_args()
+    # Python quotes the analyzed source in these, with its control characters.
+    warnings.simplefilter("ignore", SyntaxWarning)
     root = args.source.resolve()
     if not root.is_dir():
         parser.error(f"source directory does not exist: {root}")
@@ -338,7 +347,7 @@ def main() -> None:
     for item in revision["repositories"]:
         if item["commit"] is None:
             folder = root / item["folder"]
-            print(f"warning: git gives no commit for {folder}, so the map shows none; `git -C {shlex.quote(str(folder))} status` "
+            say(f"warning: git gives no commit for {folder}, so the map shows none; `git -C {shlex.quote(str(folder))} status` "
                   "can tell why", file=sys.stderr)
     try:
         graph = extract(root, args.external_sources)
@@ -347,18 +356,19 @@ def main() -> None:
     symbols, instances = graph["symbols"], graph["instances"]
     reused = {key: text for key, text in reusable(symbols, earlier["symbols"] if earlier else []).items() if key not in descriptions}
     for symbol_id in describe(symbols, {**reused, **descriptions}):
-        print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
+        say(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
     graph["revision"] = revision
     if earlier and "revision" in earlier:
         try:
             if not is_revision(earlier["revision"]):
                 raise ValueError("its revision is not valid")
+            check_places(earlier)
             graph["comparison"] = compare(graph, earlier, root)
         except (AttributeError, LookupError, OSError, RecursionError, TypeError, ValueError) as error:
             parser.error(f"{args.earlier} is damaged or from a version that this one cannot compare: {type(error).__name__}: {error}")
     elif earlier:
-        print(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
+        say(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
               "reused, but the map does not show the changes since then", file=sys.stderr)
     if observed:
         graph["runtime"] = compare_runtime(graph, observed)
@@ -370,29 +380,30 @@ def main() -> None:
         write_json(args.undescribed, missing)
     if args.require_descriptions and missing:
         where = f"{args.undescribed} lists them" if args.undescribed else "add --undescribed <file> to list them"
-        parser.exit(3, f"error: {len(missing)} of {len(symbols)} symbols have no description; {where}. No page was written.\n")
+        say(f"error: {len(missing)} of {len(symbols)} symbols have no description; {where}. No page was written.", file=sys.stderr)
+        parser.exit(3)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     same_file = args.earlier is not None and args.output.exists() and args.output.samefile(args.earlier)
     # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8",
                            errors="backslashreplace")
-    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
-    print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
+    say(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
+    say(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
-    print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
+    say(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
     if observed:
-        print(f"{sum(not node['infrastructure'] for node in observed['nodes'])} observed nodes read from {args.runtime_snapshot}")
+        say(f"{sum(not node['infrastructure'] for node in observed['nodes'])} observed nodes read from {args.runtime_snapshot}")
     if args.earlier:
-        print(f"{len(reused)} descriptions reused from {args.earlier}")
+        say(f"{len(reused)} descriptions reused from {args.earlier}")
     if "comparison" in graph:
         changes = graph["comparison"]["changes"]
-        print(f"{len(changes)} changes since the earlier map")
+        say(f"{len(changes)} changes since the earlier map")
         for note in graph["comparison"]["notes"]:
-            print(f"note: {note}")
+            say(f"note: {note}")
         if changes and same_file:
-            print(f"warning: the new page replaced {args.earlier}; to see these changes in the next map too, run the command with a copy of "
+            say(f"warning: the new page replaced {args.earlier}; to see these changes in the next map too, run the command with a copy of "
                   "the earlier page", file=sys.stderr)
-    print(f"{len(missing)} of {len(symbols)} symbols have no description")
+    say(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 
 if __name__ == "__main__":

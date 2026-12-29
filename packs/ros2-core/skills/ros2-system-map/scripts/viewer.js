@@ -81,9 +81,9 @@ const outside = (url, html) => /^https?:\/\//i.test(url)
   ? `<a class="source" href="${escape(url)}" target="_blank" rel="noopener noreferrer">${html}</a>` : html;
 
 function source({path, line, url}) {
-  if (url) return outside(url, `${breakable(path)}:${line}`);
+  if (url) return outside(url, `${breakable(path)}:${escape(line)}`);
   const href = path.split('/').map(encodeURIComponent).join('/');
-  return `<a class="source" href="${href}#L${line}">${breakable(path)}:${line}</a>`;
+  return `<a class="source" href="${href}#L${escape(line)}">${breakable(path)}:${escape(line)}</a>`;
 }
 
 // The graph names the file of a node only when its package has more nodes with that name.

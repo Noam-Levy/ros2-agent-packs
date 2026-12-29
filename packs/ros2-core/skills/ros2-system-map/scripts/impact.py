@@ -20,7 +20,7 @@ class Relation(NamedTuple):
     dependent: Part
     name: str
     on: Part
-    evidence: dict | None = None  # when the location of the dependent part is not the evidence
+    evidence: dict | str | None = None  # when the location of the dependent part is not the evidence; a text for the earlier source
     view: str | None = None
 
 
