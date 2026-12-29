@@ -80,6 +80,10 @@ class Canvas:
             self.links.setdefault((channel, target), []).append(number)
         self.kinds = sorted({channel[1] for link in self.links for channel in link if channel[0] == CHANNEL},
                             key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
+        self.findings: dict[Item, Counter[str]] = {}
+        for connection in graph["connections"]:
+            channel = (CHANNEL, str(connection["kind"]), str(connection["name"]))
+            self.findings.setdefault(channel, Counter()).update(str(item["level"]) for item in connection.get("findings", []))
         self.lines: list[str] = []
         self.items: list[str] = []
         self.width = self.height = 0.0
@@ -89,12 +93,17 @@ class Canvas:
         missing = self.unresolved[node_id]
         return f"{missing} unresolved" if missing else ""
 
+    def finding_note(self, channel: Item) -> str:
+        counts = self.findings[channel]
+        return ", ".join(counted(counts[level], level) for level in ("error", "warning") if counts[level])
+
     def subtitle(self, node_id: str, connected: bool) -> str:
         return str(self.nodes[node_id]["package"]) if connected else counted(self.endpoints[node_id], "endpoint")
 
     def size(self, item: Item, connected: bool = True) -> tuple[float, float]:
         if item[0] == CHANNEL:
-            return max(120, 58 + 7.3 * len(shorten(item[2]))), CHANNEL_HEIGHT
+            note = self.finding_note(item)
+            return max(120, 58 + 7.3 * len(shorten(item[2]) + (f" · {note}" if note else ""))), CHANNEL_HEIGHT
         subtitle = shorten(self.subtitle(item[1], connected)) + self.note(item[1])
         return max(170, 30 + 8 * len(shorten(str(self.nodes[item[1]]["name"]))), 48 + 6.7 * len(subtitle)), NODE_HEIGHT
 
@@ -109,11 +118,13 @@ class Canvas:
 
     def channel(self, kind: str, name: str, box: Box) -> str:
         middle = box.y + box.height / 2
+        note = self.finding_note((CHANNEL, kind, name))
+        warning = f'<tspan class="{"error" if "error" in note else "warn"}"> · {note}</tspan>' if note else ""
         radius = {"topic": box.height / 2, "service": 3}.get(kind, 9)
-        return control("channel", f"{kind} {name}", f"{title(kind)} {name}", f"channel kind-{style(kind)}",
+        return control("channel", f"{kind} {name}", f"{title(kind)} {name}" + (f", {note}" if note else ""), f"channel kind-{style(kind)}",
                        rectangle(box, radius)
                        + f'<text class="tag" x="{box.x + 13:g}" y="{middle + 4:g}">{quote(kind[:1].upper())}</text>'
-                       f'<text x="{box.x + 30:g}" y="{middle + 4:g}">{quote(shorten(name))}</text>')
+                       f'<text x="{box.x + 30:g}" y="{middle + 4:g}">{quote(shorten(name))}{warning}</text>')
 
     def line(self, link: tuple[Item, Item], points: list[tuple[float, float]]) -> str:
         numbers = self.links[link]

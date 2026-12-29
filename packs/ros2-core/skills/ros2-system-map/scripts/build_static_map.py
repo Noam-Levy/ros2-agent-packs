@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a small, deterministic, offline ROS 2 topic map from source files."""
+"""Build a small, deterministic, offline ROS 2 map from source files."""
 
 from __future__ import annotations
 
@@ -15,12 +15,16 @@ from pathlib import Path
 from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
+from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line
 from executables import Implementations
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile
+from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
+from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
+from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence
 from symbol_index import SymbolIndex, describe, undescribed
@@ -28,6 +32,7 @@ from symbol_index import SymbolIndex, describe, undescribed
 
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
 MARKUP_SUFFIXES = {".xml", ".launch", ".yaml", ".yml"}
+DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "server"), "action": ("client", "server")}
 
 
 @lru_cache(maxsize=None)
@@ -49,7 +54,7 @@ def package_for(path: Path, root: Path) -> str:
     return "(unpackaged)"
 
 
-def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES) -> list[Path]:
+def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES | INTERFACE_SUFFIXES) -> list[Path]:
     """Return source files in a stable order. Directory links are followed, and each directory is read once."""
     files, seen = [], set()
     for directory, children, names in os.walk(root, followlinks=True):
@@ -112,17 +117,28 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
     return sorted(found, key=lambda file: str(file.record["id"]))
 
 
+def connection_findings(source: dict, target: dict) -> list[dict[str, object]]:
+    findings = [interface_finding(source, target)]
+    if source["kind"] == "topic":
+        findings.append(compare(source["qos"]["settings"], target["qos"]["settings"]))
+    return [finding for finding in findings if finding]
+
+
 def extract(root: Path) -> dict[str, object]:
     nodes: dict[str, dict[str, object]] = {}
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
     unreadable: list[tuple[Path, Exception]] = []
+    interfaces: dict[str, list[dict[str, object]]] = {}
     for path in source_files(root):
         source = path.read_text(errors="replace")
         package = package_for(path, root)
         packages.add(package)
-        if path.suffix == ".py":
+        if path.suffix in INTERFACE_SUFFIXES:
+            interfaces.setdefault(interface_name(path, package), []).append(
+                {"content": source, "evidence": evidence(path, root, 1)})
+        elif path.suffix == ".py":
             try:
                 file = PyFile(path, package, ast.parse(source))
                 python_scan(file, set())
@@ -184,15 +200,31 @@ def extract(root: Path) -> dict[str, object]:
         if instance_ids[instance["id"]] > 1:
             instance["id"] += f"#{instance_ids[instance['id']]}"
 
+
+    aliases, cpp_qos = cpp_aliases(cpp), CppQos(cpp)
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
     used_ids: Counter[str] = Counter()
     for item in found:
         line = item.position if isinstance(item.file, PyFile) else find_line(item.file.source, item.position)
-        endpoint = {"kind": "topic", "role": item.role, "name": item.topic, "name_expression": item.expression,
-                    "interface": item.interface, "evidence": evidence(item.file.path, root, line)}
+        interface = item.interface
+        interface_type = interface and (python_interface(interface) if isinstance(item.file, PyFile)
+                                        else cpp_interface(interface, aliases, graph))
+        if interface_type:
+            interfaces.setdefault(interface_type, [])
+        endpoint = {"kind": item.kind, "role": item.role, "name": item.name, "name_expression": item.expression,
+                    "interface": interface and interface.source,
+                    "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
+        if item.kind == "topic":
+            read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
+            settings = read(item.qos) if item.qos else unknown("qos", "", item.file, line)
+            endpoint["qos"] = {"expression": item.qos.source or None if item.qos else None, "settings": {
+                key: {"value": settings[key].value, "provenance": settings[key].provenance, "source": settings[key].source,
+                      "evidence": evidence(settings[key].file.path, root, settings[key].line)} for key in SETTINGS}}
+            if settings["history"].value == "keep_all":
+                endpoint["qos"]["settings"]["depth"].update(value=None, provenance="not used")
         if item.node:
-            endpoint_id = f"{item.node}:{item.role}:{item.topic or item.expression}:{line}"
+            endpoint_id = f"{item.node}:{item.role}:{item.name or item.expression}:{line}"
             used_ids[endpoint_id] += 1
             if used_ids[endpoint_id] > 1:
                 endpoint_id += f"#{used_ids[endpoint_id]}"
@@ -200,23 +232,25 @@ def extract(root: Path) -> dict[str, object]:
         else:
             unattributed.append(endpoint)
 
-    topics: dict[str, list[dict[str, object]]] = {}
+    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
     for endpoint in endpoints:
         # A private name depends on the runtime node name, which is not known here.
         if endpoint["name"] and not str(endpoint["name"]).startswith("~"):
-            topics.setdefault("/" + str(endpoint["name"]).lstrip("/"), []).append(endpoint)
+            groups.setdefault((str(endpoint["kind"]), "/" + str(endpoint["name"]).lstrip("/")), []).append(endpoint)
     connections = []
-    for topic, topic_endpoints in sorted(topics.items()):
-        pubs = [e for e in topic_endpoints if e["role"] == "publisher"]
-        subs = [e for e in topic_endpoints if e["role"] == "subscriber"]
-        for pub in pubs:
-            for sub in subs:
-                if pub["node"] != sub["node"]:
-                    connections.append({"id": f"{pub['id']}->{sub['id']}", "kind": "topic", "name": topic,
-                                        "source": pub["id"], "target": sub["id"]})
+    for (kind, name), group in sorted(groups.items()):
+        source_role, target_role = DIRECTIONS[kind]
+        for source in (e for e in group if e["role"] == source_role):
+            for target in (e for e in group if e["role"] == target_role):
+                if source["node"] != target["node"]:
+                    connections.append({"id": f"{source['id']}->{target['id']}", "kind": kind, "name": name,
+                                        "source": source["id"], "target": target["id"],
+                                        "findings": connection_findings(source, target)})
     return {"schema_version": 3, "renderer_version": RENDERER_VERSION,
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
+            "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
+                           for name, definitions in sorted(interfaces.items())],
             "launch_files": [file.record for file in launch], "instances": instances,
             "symbols": symbols.records(set(nodes)),
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
@@ -264,14 +298,14 @@ def main() -> None:
         parser.error(str(error))
     graph = extract(root)
     symbols, instances = graph["symbols"], graph["instances"]
-    for unknown in describe(symbols, descriptions):
-        print(f"warning: a description names no symbol in this source: {unknown}", file=sys.stderr)
+    for symbol_id in describe(symbols, descriptions):
+        print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
     if args.undescribed:
         args.undescribed.write_text(json.dumps(missing, indent=1, ensure_ascii=False), encoding="utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8")
-    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} topic connections)")
+    print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")

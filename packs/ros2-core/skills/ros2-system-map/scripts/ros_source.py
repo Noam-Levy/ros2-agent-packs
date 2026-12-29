@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from cpp_source import CppFile
-    from python_source import PyFile
+    from python_source import PyCall, PyFile
 
 
-ROLES = {"create_publisher": "publisher", "create_subscription": "subscriber"}
+# Node method -> (kind, role)
+ROLES = {"create_publisher": ("topic", "publisher"), "create_subscription": ("topic", "subscriber"),
+         "create_service": ("service", "server"), "create_client": ("service", "client")}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
 
 
@@ -20,16 +23,46 @@ def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
     return {"path": path.relative_to(root).as_posix(), "line": line}
 
 
+@dataclass(frozen=True)
+class Expression:
+    """An expression with the place that gives its names a meaning: an offset in C++, a call in Python."""
+    text: str | ast.expr
+    file: CppFile | PyFile
+    position: int | PyCall
+    bindings: dict[str, Expression | None] | None = None  # helper parameters, None when the call omits one
+
+    @property
+    def source(self) -> str:
+        return self.text if isinstance(self.text, str) else ast.unparse(self.text)
+
+    def bind(self, values: dict[str, Expression | None]) -> Expression:
+        """Return the expression as seen by a caller that passes `values` to the function around it."""
+        if self.bindings is None:
+            return replace(self, bindings=values)
+        return replace(self, bindings={name: item and item.bind(values) for name, item in self.bindings.items()})
+
+
+def written_by(expression: Expression | None) -> frozenset[str]:
+    """Return the texts that the calling context supplies to an expression."""
+    if expression is None:
+        return frozenset()
+    if expression.bindings is None:
+        return frozenset([expression.source])
+    return frozenset().union(*map(written_by, expression.bindings.values()))
+
+
 @dataclass
 class Endpoint:
-    """A publisher or subscriber call. `topic` is None when source does not establish its name."""
+    """A call that creates a ROS endpoint. `name` is None when source does not establish it."""
     file: CppFile | PyFile
     position: int
+    kind: str
     role: str
-    interface: str | None
+    interface: Expression | None
     expression: str
     node: str | None
-    topic: str | None
+    name: str | None
+    qos: Expression | None = None  # empty text when the call leaves the ROS default
     is_helper: bool = False
 
 
