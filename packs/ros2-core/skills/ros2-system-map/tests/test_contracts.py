@@ -1,8 +1,14 @@
 """Services, actions, interface definitions, QoS settings and findings."""
 
+import json
+import re
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from test_static_map import CPP, NODE, builder, extract_sources
+from test_static_map import CPP, NODE, SKILL_ROOT, builder, extract_sources
 
 
 def endpoints(graph):
@@ -452,6 +458,48 @@ class B(Node):
   def f(self): self.create_service(Two, 'x', cb)
 """})
         self.assertEqual([f["type"] for f in graph["connections"][0]["findings"]], ["interface"])
+
+
+class PageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        cls.path = Path(cls.directory.name) / "out" / "map.html"
+        subprocess.run([sys.executable, str(SKILL_ROOT / "scripts" / "build_static_map.py"),
+                        str(SKILL_ROOT / "fixtures" / "contracts_ws"), str(cls.path)], check=True, capture_output=True)
+        cls.page = cls.path.read_text()
+        cls.graph = json.loads(cls.page.split('type="application/json">', 1)[1].split("</script>", 1)[0])
+
+    def test_fixture_findings(self):
+        self.assertEqual({(c["kind"], c["name"]): [(f["type"], f["level"]) for f in c["findings"]]
+                          for c in self.graph["connections"]},
+                         {("topic", "/battery"): [("qos", "error")], ("topic", "/state"): [("qos", "warning")],
+                          ("topic", "/log"): [("qos", "incomplete")], ("topic", "/mode"): [("interface", "error")],
+                          ("service", "/reset"): [], ("action", "/dock"): []})
+
+    def test_each_connection_shows_its_worst_finding(self):
+        edges = {name: (classes, note) for classes, name, note in
+                 re.findall(r'<path class="([^"]+)"[^>]*aria-label="\w+ (/\w+): [^"(]*(\([^"]*\))?"', self.page)}
+        self.assertEqual(edges["/battery"], ("edge error", "(error)"))
+        self.assertEqual(edges["/state"], ("edge warning", "(warning)"))
+        self.assertEqual(edges["/log"], ("edge incomplete", "(incomplete)"))
+        self.assertEqual(edges["/reset"], ("edge", ""))
+        self.assertIn("2 errors, 1 warning, 1 incomplete", self.page)
+
+    def test_all_evidence_links_resolve_from_the_page(self):
+        paths = []
+
+        def collect(item):
+            for key, child in item.items() if isinstance(item, dict) else enumerate(item) if isinstance(item, list) else ():
+                if key == "evidence":
+                    paths.append(child["path"])
+                else:
+                    collect(child)
+        collect(self.graph)
+        self.assertGreater(len(paths), 20)
+        for path in set(paths):
+            self.assertTrue((self.path.parent / path).resolve().is_file(), path)
 
 
 if __name__ == "__main__":
