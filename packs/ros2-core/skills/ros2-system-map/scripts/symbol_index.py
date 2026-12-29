@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CppFile, blank, cpp_bases, find_line
+from cpp_source import CPP_COMMENT_OR_LITERAL, CppFile, blank, cpp_bases, find_line
 from python_source import PyFile, dotted
 from ros_source import evidence
 
@@ -18,6 +19,8 @@ CPP_OPERATOR = re.compile(r"\boperator\s*(?:\(\s*\)|\[\s*\]|\"\"\s*\w+|[^\s\w(]+
 CPP_SCOPE = r"((?:\w+\s*(?:<[^<>]*>)?\s*::\s*)*)"
 CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?:<[\w:\s,*&]*>)?\s*(?=\()")
 CPP_CREATED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)|\bnew\s+([\w:]+)")
+CPP_LITERAL_OR_SPACE = re.compile(CPP_COMMENT_OR_LITERAL.pattern + r"|(?P<directive>#(?:[^\n]*\\\n)*[^\n]*)"
+                                  r"|(?P<nothing>(?<=[;,(){}\[\]=])\s+|\s+(?=[;,(){}\[\]=]))|(?P<space>\s+)", re.DOTALL)
 CPP_BEFORE_CALL = {"return", "co_return", "co_await", "co_yield", "throw", "else", "do", "case", "new", "and", "or", "not"}
 
 
@@ -34,6 +37,22 @@ class Symbol:
     bases: list[str] = field(default_factory=list)
     body: object = None  # Python syntax tree, or the C++ source range after the name
     id: str = ""
+    span: tuple[int, int] = (0, 0)  # C++ source range of the whole symbol
+
+    def code(self) -> str | None:
+        """Return a hash of the code that ignores comments, layout and position."""
+        if isinstance(self.file, PyFile):
+            try:
+                text = repr(python_code(self.body))
+            except RecursionError:
+                return None
+        else:
+            start, end = self.span
+            start += len(self.file.code[start:end]) - len(self.file.code[start:end].lstrip())
+            # Spaces can have a meaning in a literal and in a preprocessor directive; elsewhere they only separate words.
+            kept = {"nothing": lambda text: "", "space": lambda text: " ", "directive": lambda text: f"\n{text.rstrip()}\n"}
+            text = CPP_LITERAL_OR_SPACE.sub(lambda m: kept.get(str(m.lastgroup), str)(m.group()), self.file.source[start:end])
+        return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
     def owner(self) -> Symbol | None:
         """Return the class whose members a plain call in this symbol can reach."""
@@ -41,6 +60,14 @@ class Symbol:
         while item and item.kind != "class":
             item = item.parent
         return item
+
+
+def python_code(item: object) -> object:
+    """Return the content of a syntax tree. Empty fields are left out, because they differ between Python versions."""
+    if isinstance(item, ast.AST):
+        return [type(item).__name__, *([name, python_code(value)] for name, value in ast.iter_fields(item)
+                                       if value is not None and value != [])]
+    return [python_code(value) for value in item] if isinstance(item, list) else repr(item)
 
 
 def python_symbols(file: PyFile) -> list[Symbol]:
@@ -96,7 +123,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             scope, name, bases = declared.groups()
             symbol = Symbol(file, "class", name, prefix + re.sub(r"\s", "", scope) + name,
                             find_line(code, start + declared.start(2)), find_line(code, end - 1), parent=outer,
-                            bases=[base for base in cpp_bases(bases or "") if base])
+                            bases=[base for base in cpp_bases(bases or "") if base], span=(start, end))
             classes.append((start, end, symbol))
         elif not stack or outer and outer.kind == "class":
             function = functions.get((start, end))
@@ -112,7 +139,7 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
                 symbol = Symbol(file, "method" if outer else "function", name,
                                 prefix + (scope + "::" if scope else "") + name,
                                 find_line(code, start + named.start(2)), find_line(code, end - 1), scope=scope,
-                                parent=outer, body=(start + named.end(), end))
+                                parent=outer, body=(start + named.end(), end), span=(start, end))
         if symbol:
             found.append(symbol)
         stack.append((end, symbol))
@@ -132,7 +159,8 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             name = re.sub(r"\s+", " ", named.group(1)).replace("~ ", "~")
             position = begin + named.end(1)
             found.append(Symbol(file, "method", name, f"{outer.qualified}::{name}", find_line(code, position),
-                                find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end())))
+                                find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end()),
+                                span=(begin + 1, match.end())))
     return found
 
 
@@ -300,7 +328,7 @@ class SymbolIndex:
                 "calls": sorted(calls), "description": None,
                 "unresolved_calls": [{"name": name, "evidence": evidence(symbol.file.path, self.root, line)}
                                      for name, line in sorted(unresolved.items())],
-                "end_line": symbol.end_line, "evidence": evidence(symbol.file.path, self.root, symbol.line)})
+                "end_line": symbol.end_line, "code": symbol.code(), "evidence": evidence(symbol.file.path, self.root, symbol.line)})
         return records
 
 
@@ -311,6 +339,16 @@ def describe(symbols: list[dict[str, object]], descriptions: dict[str, str]) -> 
         if text := descriptions.get(str(symbol["id"])):
             symbol["description"] = {"text": text, "provenance": "model inferred"}
     return sorted(set(descriptions) - known)
+
+
+def reusable(symbols: list[dict[str, object]], earlier: list[dict[str, object]]) -> dict[str, str]:
+    """Return the descriptions of an earlier map, by id, for the symbols whose code is the same."""
+    def key(symbol: dict[str, object]) -> tuple[str, object]:
+        # The number of an overload depends on the code before it.
+        return re.sub(r"#\d+$", "", str(symbol["id"])), symbol["code"]
+
+    texts = {key(symbol): symbol["description"]["text"] for symbol in earlier if symbol["description"] and symbol["code"]}
+    return {str(symbol["id"]): texts[key(symbol)] for symbol in symbols if key(symbol) in texts}
 
 
 def undescribed(symbols: list[dict[str, object]]) -> list[dict[str, object]]:

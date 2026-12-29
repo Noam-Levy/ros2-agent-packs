@@ -26,7 +26,7 @@ from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, read_source
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
-from symbol_index import SymbolIndex, describe, undescribed
+from symbol_index import SymbolIndex, describe, reusable, undescribed
 
 
 SOURCE_SUFFIXES = CPP_SUFFIXES | {".py"}
@@ -262,6 +262,28 @@ def read_descriptions(paths: list[Path]) -> dict[str, str]:
     return found
 
 
+def read_earlier(path: Path) -> list[dict[str, object]]:
+    """Return the symbols of a page that this command wrote before."""
+    try:
+        page = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read {path}: {error}") from error
+    found = re.search(r'<script id="graph-data" type="application/json">(.*?)</script>', page, re.DOTALL)
+    try:
+        graph = json.loads(found.group(1)) if found else None
+    except (ValueError, RecursionError):
+        graph = None
+    symbols = graph.get("symbols", []) if isinstance(graph, dict) and "schema_version" in graph else None
+    if not isinstance(symbols, list) or not all(isinstance(item, dict) and isinstance(item.get("id"), str) and (
+            item.get("description") is None or isinstance(item["description"], dict)
+            and isinstance(item["description"].get("text"), str)) for item in symbols):
+        raise ValueError(f"{path} is not a system map page")
+    if "symbols" not in graph or not all("code" in item and "description" in item for item in symbols):
+        raise ValueError(f"{path} was made by an older version, which did not record the code of each symbol; "
+                         "its descriptions cannot be reused, so run the command without --earlier")
+    return symbols
+
+
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
     """Return the graph with every evidence path made relative to the folder of the page."""
     if isinstance(item, list):
@@ -279,6 +301,8 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="HTML file to write")
     parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
                         help="files that map symbol ids to model-written descriptions")
+    parser.add_argument("--earlier", type=Path, metavar="HTML",
+                        help="earlier page of this source tree; the descriptions of unchanged symbols are reused")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
     args = parser.parse_args()
@@ -287,11 +311,13 @@ def main() -> None:
         parser.error(f"source directory does not exist: {root}")
     try:
         descriptions = read_descriptions(args.descriptions)
+        earlier = read_earlier(args.earlier) if args.earlier else []
     except ValueError as error:
         parser.error(str(error))
     graph = extract(root)
     symbols, instances = graph["symbols"], graph["instances"]
-    for symbol_id in describe(symbols, descriptions):
+    reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
+    for symbol_id in describe(symbols, {**reused, **descriptions}):
         print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
     if args.undescribed:
@@ -304,6 +330,8 @@ def main() -> None:
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
+    if args.earlier:
+        print(f"{len(reused)} descriptions reused from {args.earlier}")
     print(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 
