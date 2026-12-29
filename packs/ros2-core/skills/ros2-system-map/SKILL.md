@@ -1,11 +1,11 @@
 ---
 name: ros2-system-map
-description: Build, explore, compare, and query an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, code symbols, and used external packages in selected source trees. Also use it to answer questions from an existing map, such as who uses a topic, what starts a node, or how data gets from one node to another, and to show what changed since an earlier map and what the changes can affect.
+description: Build, explore, compare, and query an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, code symbols, and used external packages in selected source trees. Also use it to answer questions from an existing map, such as who uses a topic, what starts a node, or how data gets from one node to another, to show what changed since an earlier map and what the changes can affect, and to compare the map with a snapshot of a running ROS graph.
 ---
 
 # ROS 2 system map
 
-Analyze only the source roots the user selected. This first version extracts package names, C++ and Python node implementations, statically written topic, service, and action endpoints, interface definitions, QoS settings, launch files with the node instances they configure and the final names of the nodes they start, and an index of functions and classes, then produces one self-contained HTML page. It does not launch processes or require ROS to be installed.
+Analyze only the source roots the user selected. This first version extracts package names, C++ and Python node implementations, statically written topic, service, and action endpoints, interface definitions, QoS settings, launch files with the node instances they configure and the final names of the nodes they start, and an index of functions and classes, then produces one self-contained HTML page. It does not launch processes or require ROS to be installed. A [runtime snapshot](#runtime-snapshot) of a running system can be compared with it.
 
 ## Generate the map
 
@@ -212,6 +212,34 @@ cp map.html earlier.html                                              # 5. keep 
 - An instance in a loop is one entry. A node that another node creates at runtime, such as a costmap, is not in the view.
 - ROS 2 Humble does not apply a remapping of an action name; it remaps only the topics and services of the action. The view does the same.
 
+## Runtime snapshot
+
+A snapshot is optional. Take one only when the user asks to compare the map with a system that is already running. Never start that system yourself.
+
+1. In a shell or container of this computer where ROS 2 is sourced, with the same `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`, and network settings as the running system, write the snapshot. The script is one file without other imports, so it can also be piped into a container:
+
+   ```bash
+   python3 <path-to-this-skill>/scripts/capture_runtime.py snapshot.json
+   docker exec -i <container> bash -c 'source /opt/ros/$ROS_DISTRO/setup.bash && python3 - /dev/stdout' < <path-to-this-skill>/scripts/capture_runtime.py > snapshot.json
+   ```
+
+2. Add `--runtime-snapshot snapshot.json` to the map command. This command does not need ROS. It refuses a file that is not a valid snapshot, with the reason.
+
+The capture creates one node and reads names, endpoints, types, and topic QoS from the ROS graph. It subscribes to no topic, calls no service, starts no process, and leaves out its own node. It records the capture time, ROS distribution, RMW, and domain id. It does not record the host, the user, addresses, or other environment variables; the name of this computer in an anonymous launch name becomes `HOST`. All other names stay as they are, also an anonymous name from another computer or container, so check them before you share the page.
+
+ROS does not tell when discovery is complete. The capture ends when the graph did not change for 4 s (`--quiet`), or after 30 s (`--timeout`); then `settled` is false. `waited` records the time. Even a settled snapshot can miss a node, and it shows one moment: an endpoint that a node creates later is not there.
+
+- `runtime` holds the observed `nodes`, `endpoints`, and `connections`, and one entry in `comparisons` for each launch view. The static data does not change.
+- An observed node matches a node of a launch view only when the full names are equal. The source view has no final names, so it is not compared. `alone` lists the other observed nodes: `runtime` is runtime only, `unknown` means that several nodes of the launch view have this name.
+- The `state` of a node is `matched`, `source` (expected but not observed), `off` (not started by default, and not observed), or `unknown` (its final name is unresolved or not unique). Do not guess which observed node an unresolved node is. When only one of several nodes with a name starts by default, that one is compared, and `note` says so; if the system ran with other launch arguments, its differences can be wrong.
+- The `state` of an endpoint of a matched node is `same`, `different`, `source` (not observed), `runtime` (not found in source), or `unknown`. `differences` has the values of both sides. `not_compared` lists the settings that one side does not give: ROS 2 Humble gives no history or depth, and QoS of services and actions is not read.
+- "Runtime only" for an endpoint means that the map did not find it in source. The [limitations](#scope-and-limitations) name calls that the map does not extract, such as `tf2_ros` broadcasters.
+- When several running nodes have the same full name, `count` is their number. ROS gives the topics of all of them, but the services and actions of only one.
+- What ROS adds is marked with `infrastructure`, and is no difference; the page shows the numbers. The canvas shows such an endpoint only when a project node uses the same name (`drawn`), for example a client of a lifecycle service. For nodes: names that start with `_`, and `launch_ros_<pid>`. For endpoints: `/rosout` publishers, `/parameter_events`, parameter services, `/clock` subscribers, lifecycle services and events, the topics and services inside an action, and hidden names. If source has such an endpoint, it is compared.
+- `unattributed` holds observed endpoints whose node was not known.
+
+In the page, the Layer control shows the static map, the snapshot, or both. "Both" needs a launch view; the overview lists the launch views that have observed nodes.
+
 ## Answer questions about a map
 
 Use the query command for a question about the system. It reads only the page, so it needs no source tree and no ROS. Do not read the page itself into your context: it can hold several megabytes.
@@ -259,7 +287,7 @@ python3 <path-to-this-skill>/scripts/query_map.py <page.html> <operation> [--lim
 
 ## Scope and limitations
 
-This version covers static communication, launch configuration, and code symbols. It does not yet cover runtime snapshots. In the source view, names from parameters, loops, or other expressions stay unresolved. A launch view also resolves names from parameters, constructor defaults, and variables with one value; a value that the code can change stays unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one file become one node. The QoS of services and actions is not read. A creation method that Python code stores in a variable and calls later is not recognised. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
+This version covers static communication, launch configuration, code symbols, and one optional runtime snapshot. The query command does not read the snapshot. In the source view, names from parameters, loops, or other expressions stay unresolved. A launch view also resolves names from parameters, constructor defaults, and variables with one value; a value that the code can change stays unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one file become one node. The QoS of services and actions is not read. A creation method that Python code stores in a variable and calls later is not recognised. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
 
 The symbol index holds every Python function and class, every C++ class and function that has a body, and every pure virtual function. It does not hold other C++ functions without a body in the source root, lambdas, or code that a macro generates. `calls` holds only the calls that source proves. A call through an object of unknown type, or to an overloaded name, is in `unresolved_calls` with its source line. A call to a name that no symbol in the source root has is not listed. The configuration of an instance does not show what a group with `scoped=False` changes, or the ROS arguments inside `arguments` and `ros_arguments`; the raw text is shown there, and the launch views apply them.
 

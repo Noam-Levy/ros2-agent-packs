@@ -35,6 +35,7 @@ from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_en
 from qos import SETTINGS, unknown
 from renderer import RENDERER_VERSION, render
 from ros_source import ClassGraph, evidence, map_evidence, read_source
+from runtime_snapshot import compare_runtime, read_snapshot
 from source_boundary import CPP_SUFFIXES, package_folder, package_name, source_files
 from symbol_index import SymbolIndex, describe, reusable, undescribed
 
@@ -321,6 +322,8 @@ def main() -> None:
                         help="write the external packages that the source uses, with version candidates, to this file")
     parser.add_argument("--external-sources", type=Path, metavar="DIR",
                         help="fetched files of external packages, one folder for each package, with their sources.json")
+    parser.add_argument("--runtime-snapshot", type=Path, metavar="JSON",
+                        help="file from capture_runtime.py; the observed nodes are compared with the launch views")
     args = parser.parse_args()
     root = args.source.resolve()
     if not root.is_dir():
@@ -329,6 +332,7 @@ def main() -> None:
         descriptions = read_descriptions(args.descriptions)
         earlier = read_earlier(args.earlier) if args.earlier else None
         revision = map_revision(root, args.output.parent.resolve(), args.environment)
+        observed = read_snapshot(args.runtime_snapshot) if args.runtime_snapshot else None
     except ValueError as error:
         parser.error(str(error))
     for item in revision["repositories"]:
@@ -356,6 +360,8 @@ def main() -> None:
     elif earlier:
         print(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
               "reused, but the map does not show the changes since then", file=sys.stderr)
+    if observed:
+        graph["runtime"] = compare_runtime(graph, observed)
     packages = graph["external_packages"]
     if args.external_uses:
         write_json(args.external_uses, {"packages": packages, "unresolved": graph["external_unresolved"],
@@ -374,6 +380,8 @@ def main() -> None:
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
     print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
+    if observed:
+        print(f"{sum(not node['infrastructure'] for node in observed['nodes'])} observed nodes read from {args.runtime_snapshot}")
     if args.earlier:
         print(f"{len(reused)} descriptions reused from {args.earlier}")
     if "comparison" in graph:

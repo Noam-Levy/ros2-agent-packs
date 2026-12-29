@@ -8,6 +8,7 @@ const search = byId('search'), results = byId('results');
 
 const nodes = new Map(graph.nodes.map(node => [node.id, node]));
 const endpoints = new Map(graph.endpoints.map(endpoint => [endpoint.id, endpoint]));
+for (const item of [...graph.runtime?.endpoints ?? [], ...graph.runtime?.unattributed ?? []]) item.observed = true;
 const launchViews = new Map((graph.launch_views ?? []).map(view => [view.id, view]));
 
 // Relative names connect in the root namespace, as in the graph. A private name stays private.
@@ -39,10 +40,10 @@ function launchScene(view) {
 }
 
 const sourceScene = makeScene(null, graph.nodes, [...graph.endpoints, ...graph.unattributed], graph.connections);
-let scene = sourceScene;
+let scene = sourceScene, layer = 'static';
 
 /** The boxes on the canvas that run a node implementation. */
-const boxesOf = id => scene.launch ? [...scene.nodes.values()].filter(node => node.implementation === id).map(node => node.id) : [id];
+const boxesOf = id => scene !== sourceScene ? [...scene.nodes.values()].filter(node => node.implementation === id).map(node => node.id) : [id];
 
 const instances = new Map((graph.instances ?? []).map(instance => [instance.id, instance]));
 const launchFiles = new Map((graph.launch_files ?? []).map(file => [file.id, file]));
@@ -90,19 +91,22 @@ const nodeName = node => node.file ? `${node.name} (${node.file})` : node.name;
 
 function endpointName(item) {
   if (item.name === null) return `<span class="warn">unresolved</span> ${code(item.expression ?? item.name_expression)}`;
+  if (item.observed) return observedName(item) + layerMark(item.state);
   // A name in source is not a name in a launch view.
-  if (scene.launch && !item.written) return code(item.name);
-  return select('channel', channelKey(item), item.name);
+  if (scene !== sourceScene && !item.written) return code(item.name);
+  return select('channel', channelKey(item), item.name) + layerMark(item.state);
 }
 
 function endpointNode(item) {
-  if (item.written) return launchedLink(scene.nodes.get(item.node));
+  if (item.written || item.observed) return launchedLink(scene.nodes.get(item.node)) + layerMark(item.state);
   return item.node ? select('node', item.node, item.node) : '<span class="warn">no known node</span>';
 }
 
+const placeOf = item => item.observed ? snapshotLabel() : source(item.evidence);
+
 function endpointItem(item, subject) {
   const type = item.interface ? code(item.interface) : 'unknown type';
-  return `${chip(item)} ${subject(item)}<div class="meta">${type}<br>${source(item.evidence)}</div>`;
+  return `${chip(item)} ${subject(item)}<div class="meta">${type}<br>${placeOf(item)}</div>`;
 }
 
 // Details panel: a section is a function from the entity to HTML, or to '' when it has nothing to show.
@@ -110,8 +114,9 @@ function endpointItem(item, subject) {
 const views = {
   overview: {
     find: () => graph,
-    title: () => scene.launch ? ['Launch view', scene.launch.id] : ['Map', 'Overview'],
-    sections: [overviewCounts, overviewChanges, overviewFindings, overviewLaunch, overviewRevision, overviewPackages],
+    title: () => scene.layer === 'runtime' ? ['Runtime layer', 'Observed nodes']
+      : scene.launch ? [scene.layer ? 'Launch view and runtime' : 'Launch view', scene.launch.id] : ['Map', 'Overview'],
+    sections: [overviewCounts, overviewChanges, overviewRuntime, overviewFindings, overviewLaunch, overviewRevision, overviewPackages],
   },
   changes: {
     find: () => graph.comparison,
@@ -126,7 +131,12 @@ const views = {
   launched: {
     find: id => scene.launch ? scene.nodes.get(id) : undefined,
     title: node => ['Launched node', launchedName(node)],
-    sections: [launchedState, launchedSource, launchedEndpoints],
+    sections: [launchedState, launchedComparison, launchedSource, launchedEndpoints],
+  },
+  observed: {
+    find: observedById,
+    title: node => ['Observed node', node.name],
+    sections: [observedState, observedEndpoints, observedMatches],
   },
   unattributed: {
     find: () => graph,
@@ -186,15 +196,19 @@ const views = {
   connection: {
     find: index => scene.links[index],
     title: link => [`${title(link.kind)} connection`, link.name],
-    sections: [connectionState, connectionFindings, connectionEnds, connectionInterface, connectionQos],
+    sections: [connectionLayers, connectionState, connectionFindings, connectionEnds, connectionInterface, connectionQos, connectionObserved],
   },
 };
+
+const countList = counts =>
+  `<dl class="counts">${counts.map(([name, count]) => `<div><dt>${name}</dt><dd>${count}</dd></div>`).join('')}</dl>`;
 
 function overviewCounts() {
   const off = [...scene.nodes.values()].filter(node => node.starts === false).length;
   const counts = [['nodes', scene.nodes.size - off], ['connections', scene.links.length]];
+  if (scene.layer) return countList(counts);
   if (!scene.launch) counts.unshift(['packages', graph.packages.length]);
-  return `<dl class="counts">${counts.map(([name, count]) => `<div><dt>${name}</dt><dd>${count}</dd></div>`).join('')}</dl>
+  return `${countList(counts)}
     ${scene.launch ? '<p>The nodes that this launch file starts, with their final names. The view uses the default of each launch argument.'
       + `${off ? ` With these defaults, ${counted(off, 'more node')} ${off === 1 ? 'does' : 'do'} not start.` : ''}</p>`
     : launchViews.size ? '<p>The canvas shows the node implementations in source. Choose a launch file under “View” to see what it starts.</p>' : ''}
@@ -203,7 +217,7 @@ function overviewCounts() {
 }
 
 function overviewPackages() {
-  if (scene.launch) return '';
+  if (scene !== sourceScene) return '';
   const count = name => counted(graph.nodes.filter(node => node.package === name).length, 'node');
   return section('Packages', graph.packages.map(name => `${select('package', name, name)} <small>${count(name)}</small>`));
 }
@@ -230,7 +244,7 @@ function nodeEndpoints(node) {
 
 function channelNote(channel) {
   if (channel.name.startsWith('~')) return '<p>This name is private to each node, so it is not connected.</p>';
-  return channel.links.length ? '' : '<p>No connection found in source.</p>';
+  return channel.links.length ? '' : `<p>No connection ${scene.layer === 'runtime' ? 'observed' : 'found in source'}.</p>`;
 }
 
 function channelEndpoints(channel) {
@@ -239,8 +253,8 @@ function channelEndpoints(channel) {
     .map(item => endpointItem(item, endpointNode)))).join('');
 }
 
-const boxName = id => scene.launch ? launchedName(scene.nodes.get(id)) : id;
-const endLabel = item => `${boxName(item.node)}:${item.evidence.line}`;
+const boxName = id => scene !== sourceScene ? launchedName(scene.nodes.get(id)) : id;
+const endLabel = item => boxName(item.node) + (item.observed ? '' : `:${item.evidence.line}`);
 
 function channelConnections(channel) {
   return section('Connections', channel.links.map(link =>
@@ -416,9 +430,9 @@ function instanceLaunch(instance) {
 
 const launchedName = node => node.name ?? `${node.expression} (unresolved)`;
 const stateLabel = node => node.starts === true ? '' : ` <span class="warn">${node.starts === null ? 'conditional' : 'not started by default'}</span>`;
-const launchedLink = node => select('launched', node.id, launchedName(node)) + stateLabel(node);
+const launchedLink = node => node.observed ? observedLink(node) : select('launched', node.id, launchedName(node)) + stateLabel(node);
 const given = item => !item ? 'nothing' : item.value === '' ? '(empty)' : item.value === null ? unresolvedText(item) : code(item.value);
-const showView = (id, text) => `<button type="button" class="link" data-view="${escape(id)}">${escape(text)}</button>`;
+const showView = (id, text, wanted = '') => `<button type="button" class="link" data-view="${escape(id)}" data-layer="${wanted}">${escape(text)}</button>`;
 const conditionItem = item => `${code(item.text)} <small>${item.holds === null ? 'not decided in source'
   : `${item.holds ? 'true' : 'false'} with the default arguments`}</small>`;
 
@@ -467,7 +481,7 @@ function stepText(step) {
 
 function launchedEndpoints(node) {
   if (!node.implementation) return '';
-  const own = scene.endpoints.filter(item => item.node === node.id);
+  const own = scene.endpoints.filter(item => item.node === node.id && item.written);
   return section('Endpoints', own.map(item => endpointItem(item, endpointName)
     + `<div class="meta">In source: ${code(item.written.name ?? item.written.name_expression)}
       ${[...item.steps.map(stepText), ...(item.reason ? [`Unresolved: ${escape(item.reason)}`] : [])].map(text => `<br>${text}`).join('')}</div>`))
@@ -559,16 +573,16 @@ const levelLabel = level => `<span class="${(levels[level] ?? levels.incomplete)
 function overviewFindings() {
   const entries = level => scene.links.flatMap(link => findingsOf(link).filter(item => item.level === level).map(item =>
     `${select('connection', link.index, link.name)} <small>${escape(boxName(link.from.node))} → ${escape(boxName(link.to.node))}</small>
-    <div class="meta">${escape(item.message)}</div>`));
-  const folded = (items, text) => items.length ? `<details><summary>${items.length} ${text}</summary>${list(items)}</details>` : '';
+    <div class="meta">${item.layer ? `${title(item.layer)}: ` : ''}${escape(item.message)}</div>`));
+  const more = (items, text) => folded(`${items.length} ${text}`, items);
   return section('Errors: these cannot communicate', entries('error'))
-    + folded(entries('warning'), 'with a warning: compatible, but the QoS is not equal')
-    + folded(entries('incomplete'), 'not established from source');
+    + more(entries('warning'), 'with a warning: compatible, but the QoS is not equal')
+    + more(entries('incomplete'), `not established${scene.layer === 'runtime' ? '' : ' from source'}`);
 }
 
 function connectionFindings(link) {
   return findingsOf(link).map(item =>
-    `<div class="finding ${(levels[item.level] ?? levels.incomplete)[0]}">${levelLabel(item.level)}<br>${escape(item.message)}</div>`).join('');
+    `<div class="finding ${(levels[item.level] ?? levels.incomplete)[0]}">${levelLabel(item.level)}${item.layer ? ` ${item.layer}` : ''}<br>${escape(item.message)}</div>`).join('');
 }
 
 function interfaceDefinition(item) {
@@ -586,13 +600,15 @@ function connectionInterface({from, to}) {
 }
 
 const provenance = {explicit: 'written in source', profile: 'from a named Humble profile', default: 'ROS 2 Humble default',
-  unknown: 'not established', 'not used': 'not used with keep_all'};
+  unknown: 'not established', 'not used': 'not used with keep_all', observed: 'observed at runtime'};
 
 function qosSettings(item) {
   const rows = Object.entries(item.qos.settings).map(([name, setting]) => {
-    const value = setting.value === null ? (setting.provenance === 'unknown' ? 'unknown' : '–')
+    const value = setting.value === null ? (setting.provenance === 'not used' ? '–' : 'unknown')
       : typeof setting.value === 'number' && name !== 'depth' ? `${setting.value} s` : setting.value;
     const {source: written, evidence, provenance: origin} = setting;
+    if (origin === 'observed') return `<tr><th scope="row">${escape(name.replaceAll('_', ' '))}</th><td>${code(value)}<div class="meta">
+      ${setting.value === null ? 'ROS does not give this value' : provenance.observed}</div></td></tr>`;
     // The endpoint already links its own line and shows its own expression.
     const text = origin === 'default' || written === item.qos.expression ? '' : `: ${code(written || 'no QoS argument')}`;
     const place = origin === 'default' || evidence.path === item.evidence.path && evidence.line === item.evidence.line
@@ -600,7 +616,7 @@ function qosSettings(item) {
     return `<tr><th scope="row">${escape(name.replaceAll('_', ' '))}</th><td>${code(value)}<div class="meta">
       ${escape(provenance[origin] ?? origin)}${text}${place}</div></td></tr>`;
   });
-  return `<h3>${escape(title(item.role))} QoS</h3><p>${item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
+  return `<h3>${escape(title(item.role))} QoS</h3><p>${item.observed ? snapshotLabel() : item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
     <table class="settings">${rows.join('')}</table>`;
 }
 
@@ -621,8 +637,8 @@ function related(kind, key) {
     found.node.add(link.from.node).add(link.to.node);
   });
   const addBoxes = id => boxesOf(id).forEach(box => found.node.add(box));
-  if (kind === 'node' || kind === 'launched') {
-    const own = kind === 'node' ? boxesOf(entity.id) : [entity.id];
+  if (['node', 'launched', 'observed'].includes(kind)) {
+    const own = kind === 'node' ? boxesOf(entity.id) : [entity.id].filter(id => scene.nodes.has(id));
     if (!own.length) return null;
     own.forEach(id => found.node.add(id));
     addLinks(scene.links.filter(link => own.includes(link.from.node) || own.includes(link.to.node)));
@@ -635,8 +651,10 @@ function related(kind, key) {
   } else if (kind === 'package') {
     found.package.add(entity);
     scene.nodes.forEach(node => node.package === entity && found.node.add(node.id));
-    if (!found.node.size && (scene.launch || externals.has(entity))) return null;
+    if (!found.node.size && (scene !== sourceScene || externals.has(entity))) return null;
   } else if (kind === 'change') {
+    // The changes are changes of the source.
+    if (scene.layer === 'runtime') return null;
     addChange(found, entity, addBoxes);
     if (!found.node.size && !found.channel.size) return null;
   } else {
@@ -653,7 +671,7 @@ function related(kind, key) {
 
 /** Add the boxes of node instances: themselves in a launch view, and their implementations in the source view. */
 function addInstances(found, items) {
-  if (scene.launch) {
+  if (scene !== sourceScene) {
     const ids = new Set(items.map(item => item.id));
     scene.nodes.forEach(node => ids.has(node.instance) && found.node.add(node.id));
   } else items.forEach(item => item.implementations.forEach(id => found.node.add(id)));
@@ -665,7 +683,7 @@ function paint() {
   for (const element of canvas.querySelectorAll('[role=button]')) {
     const {select: kind, key} = element.dataset;
     const selected = kind === selection.kind && key === selection.key;
-    element.classList.toggle('on', Boolean(active?.[kind === 'launched' ? 'node' : kind].has(key)));
+    element.classList.toggle('on', Boolean(active?.[['launched', 'observed'].includes(kind) ? 'node' : kind].has(key)));
     element.classList.toggle('selected', selected);
     element.setAttribute('aria-pressed', selected);
   }
@@ -703,27 +721,34 @@ function choose(kind, key, {move = false} = {}) {
 const drawings = new Map([['', canvas], ...[...byId('drawings').content.children].map(item => [item.dataset.view, item])]
   .map(([id, item]) => [id, {size: item.getAttribute('viewBox').split(' ').slice(2).map(Number), parts: [...item.childNodes]}]));
 
-/** Show the source view, or the view of a launch file. A selection that the new view also has stays. */
-function switchView(id) {
+/** Show a layer of the source view or of a launch view. A selection that the new view also has stays. */
+function switchView(id, wanted = layer) {
   const {kind, key} = selection;
-  scene = id ? launchScene(launchViews.get(id)) : sourceScene;
-  [drawingWidth, drawingHeight] = drawings.get(id).size;
-  canvas.replaceChildren(...drawings.get(id).parts);
-  markChanges(id);
+  layer = wanted === 'both' && !hasOverlay(id) ? 'static' : wanted;
+  scene = layer === 'runtime' ? runtimeScene() : layer === 'both' ? overlayScene(launchViews.get(id))
+    : id ? launchScene(launchViews.get(id)) : sourceScene;
+  const drawing = drawings.get({static: id, runtime: 'runtime:', both: `both:${id}`}[layer]);
+  [drawingWidth, drawingHeight] = drawing.size;
+  canvas.replaceChildren(...drawing.parts);
+  updateLayers(id);
+  if (layer !== 'runtime') markChanges(id);
   if (byId('view')) byId('view').value = id;
   search.value = '';
   matches = null;
-  if (['launched', 'connection'].includes(kind) || views[kind].find(key) === undefined) choose('overview', '');
+  if (['launched', 'observed', 'connection'].includes(kind) || views[kind].find(key) === undefined) choose('overview', '');
   else choose(kind, key);
   start();
 }
 
 byId('view')?.addEventListener('change', event => switchView(event.target.value));
+for (const input of document.querySelectorAll('[name=layer]')) {
+  input.addEventListener('change', () => switchView(byId('view')?.value ?? '', input.value));
+}
 
 document.addEventListener('click', event => {
   const switched = event.target.closest('[data-view]');
   if (switched) {
-    switchView(switched.dataset.view);
+    switchView(switched.dataset.view, switched.dataset.layer || (layer === 'runtime' ? 'static' : layer));
     byId('view').focus();
     return;
   }
@@ -746,7 +771,7 @@ function runSearch() {
   }
   const has = value => value.toLowerCase().includes(text);
   const foundNodes = graph.nodes.filter(node => has(node.id));
-  const foundLaunched = scene.launch ? [...scene.nodes.values()].filter(node => has(launchedName(node))) : [];
+  const foundLaunched = scene !== sourceScene ? [...scene.nodes.values()].filter(node => has(launchedName(node))) : [];
   const unresolved = scene.endpoints.filter(item => item.name === null && has(item.expression ?? item.name_expression));
   const foundPackages = [...graph.packages.filter(has), ...[...externals.values()]
     .filter(item => has(item.name) || item.uses.some(use => has(use.name))).map(item => item.name)];
@@ -771,8 +796,9 @@ function runSearch() {
   results.innerHTML = `<p>${count}</p>`
     + section('Topics, services and actions', foundChannels.map(([key, channel]) =>
       `${select('channel', key, channel.name)} <small>${escape(channel.kind)}</small>`))
-    + section('Launched nodes', foundLaunched.map(launchedLink))
-    + section(scene.launch ? 'Node implementations' : 'Nodes', foundNodes.map(node => `${select('node', node.id, nodeName(node))} <small>${escape(node.package)}</small>${node.external ? ` ${externalState(node.package)}` : ''}`))
+    + section('Launched nodes', foundLaunched.filter(node => !node.observed).map(launchedLink))
+    + section('Observed nodes', foundLaunched.filter(node => node.observed).map(launchedLink))
+    + section(scene !== sourceScene ? 'Node implementations' : 'Nodes', foundNodes.map(node => `${select('node', node.id, nodeName(node))} <small>${escape(node.package)}</small>${node.external ? ` ${externalState(node.package)}` : ''}`))
     + section('Unresolved names', unresolved.map(item =>
       `${select(!item.node ? 'unattributed' : item.written ? 'launched' : 'node', item.node ?? '', item.expression ?? item.name_expression)}
       <small>${escape(item.node ? boxName(item.node) : 'no known node')}</small>`))

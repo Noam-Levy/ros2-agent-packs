@@ -29,7 +29,7 @@ function revisionText(revision) {
 }
 
 function overviewRevision() {
-  if (scene.launch || !graph.revision) return '';
+  if (scene !== sourceScene || !graph.revision) return '';
   return `<h3>This map</h3>${revisionText(graph.revision)}`;
 }
 

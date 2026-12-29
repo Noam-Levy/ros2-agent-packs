@@ -9,9 +9,10 @@ from collections import Counter
 from pathlib import Path
 
 from layout import CHANNEL, NODE, Box, Item, groups, layered, page_width, shelves
+from runtime_page import STATES, layer_legend, layer_switch, observed_drawing, overlay_drawing
 
 
-RENDERER_VERSION = "2.5.0"
+RENDERER_VERSION = "2.6.0"
 # The kinds with their own style in viewer.css, and the roles at the two ends of a connection.
 KINDS = {"topic": "publisher → subscriber", "service": "client → server", "action": "client → server"}
 MARGIN, HEADING, FRAME_PADDING = 32, 44, 14
@@ -91,12 +92,18 @@ class Canvas:
         self.unresolved = Counter(str(e["node"]) for e in graph["endpoints"] if e["name"] is None)
         self.endpoints = Counter(str(e["node"]) for e in graph["endpoints"])
         owner = {str(e["id"]): str(e["node"]) for e in graph["endpoints"]}
+        states = {str(e["id"]): e.get("state", "both") for e in graph["endpoints"]}
         self.links: dict[tuple[Item, Item], list[int]] = {}
+        # Whether the endpoints at the node end of a line are in both layers of an overlay.
+        self.layers: dict[tuple, set[str]] = {}
         for number, connection in enumerate(graph["connections"]):
             channel = (CHANNEL, str(connection["kind"]), str(connection["name"]))
             source, target = ((NODE, owner[str(connection[end])]) for end in ("source", "target"))
             self.links.setdefault((source, channel), []).append(number)
             self.links.setdefault((channel, target), []).append(number)
+            for link, end in (((source, channel), "source"), ((channel, target), "target")):
+                for key in (link, channel):
+                    self.layers.setdefault(key, set()).add(states[str(connection[end])])
         self.kinds = sorted({channel[1] for link in self.links for channel in link if channel[0] == CHANNEL},
                             key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
         self.findings: dict[Item, Counter[str]] = {}
@@ -114,7 +121,9 @@ class Canvas:
 
     def finding_note(self, channel: Item) -> str:
         counts = self.findings[channel]
-        return ", ".join(counted(counts[level], level) for level in ("error", "warning") if counts[level])
+        layers = self.layers[channel]
+        layer = [STATES[state] for state in layers if len(layers) == 1 and state in STATES]
+        return ", ".join([*layer, *(counted(counts[level], level) for level in ("error", "warning") if counts[level])])
 
     def subtitle(self, node_id: str, connected: bool) -> str:
         node = self.nodes[node_id]
@@ -135,7 +144,8 @@ class Canvas:
         warning = f'<tspan class="warn"> · {note}</tspan>' if note else ""
         label = ", ".join(filter(None, (f"Node {node['name']}", node.get("file"), node.get("runs") or f"package {node['package']}",
                                         "external" if node.get("external") else "", note)))
-        classes = ["node", *(["external"] if node.get("external") else []), *{None: ["conditional"], False: ["off"]}.get(node.get("starts", True), [])]
+        classes = ["node", *(["external"] if node.get("external") else []), *{None: ["conditional"], False: ["off"]}.get(node.get("starts", True), []),
+                   *([f"layer-{node['state']}"] if node.get("state") in STATES else [])]
         return control(node.get("kind", "node"), node_id, label, " ".join(classes), rectangle(box, 8)
                        + f'<text x="{box.x + 14:g}" y="{box.y + 22:g}">{quote(shorten(str(node["name"])))}</text>'
                        f'<text class="sub" x="{box.x + 14:g}" y="{box.y + 40:g}">'
@@ -158,6 +168,8 @@ class Canvas:
         select, key = ("connection", numbers[0]) if len(numbers) == 1 else ("channel", f"{kind} {name}")
         data = path_data(points)
         classes = f"line kind-{style(kind)}" + (" conditional" if all(self.conditional[number] for number in numbers) else "")
+        if "both" not in (layers := self.layers[link]):
+            classes += f" layer-{min(layers)}"
         return (f'<g class="{classes}"><path class="hit" d="{data}" data-select="{select}" '
                 f'data-key="{quote(key)}"/><path class="edge" data-connections="{" ".join(map(str, numbers))}" d="{data}" '
                 f'marker-end="url(#arrow-{style(kind)})"/></g>')
@@ -220,8 +232,11 @@ class Canvas:
         return package, (max(box.x for box in last) + width + FRAME_PADDING, last[-1].y + NODE_HEIGHT + FRAME_PADDING), boxes
 
     def add_frame(self, package: str, frame: Box, boxes: dict[str, Box]) -> None:
-        self.items.append(control("package", package, f"Package {package}", "package", rectangle(frame, 12)
-                                  + f'<text x="{frame.x + FRAME_PADDING:g}" y="{frame.y + 24:g}">{quote(shorten(package))}</text>'))
+        content = (rectangle(frame, 12)
+                   + f'<text x="{frame.x + FRAME_PADDING:g}" y="{frame.y + 24:g}">{quote(shorten(package))}</text>')
+        # Observed nodes have no package to select.
+        self.items.append(f'<g class="package">{content}</g>' if self.nodes[next(iter(boxes))].get("kind") == "observed" else
+                          control("package", package, f"Package {package}", "package", content))
         self.items.extend(self.node(node_id, box.moved(frame.x, frame.y), False) for node_id, box in boxes.items())
         self.grow(frame)
 
@@ -270,12 +285,16 @@ def view_switch(graph: dict[str, object]) -> str:
 def render(graph: dict[str, object]) -> str:
     canvas = Canvas({**graph, "nodes": sorted(graph["nodes"], key=lambda node: str(node["id"]))})
     views = {str(view["id"]): Canvas(launched(view, graph)) for view in graph.get("launch_views", ())}
+    if runtime := graph.get("runtime"):
+        views["runtime:"] = Canvas(observed_drawing(runtime))
+        views.update({f"both:{view['id']}": Canvas(overlay_drawing(launched(view, graph), view, runtime)) for view in graph["launch_views"]})
     canvases = [canvas, *views.values()]
     kinds = sorted({kind for item in canvases for kind in item.kinds},
                    key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
     drawings = "".join(item.svg(f'data-view="{quote(name)}"') for name, item in views.items())
     assets = Path(__file__).parent
-    css, changes, script = ((assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "changes.js", "viewer.js"))
+    css, changes, script, runtime_script = (
+        (assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "changes.js", "viewer.js", "runtime.js"))
     missing = len(graph["unattributed"])
     unattributed = (f'<button type="button" data-select="unattributed" data-key="">{counted(missing, "endpoint")} '
                     'without a known node</button>') if missing else ""
@@ -294,7 +313,7 @@ def render(graph: dict[str, object]) -> str:
 <body>
 <header>
 <h1>ROS 2 system map</h1>
-{view_switch(graph)}<div class="search" role="search">
+{view_switch(graph)}{layer_switch(runtime)}<div class="search" role="search">
 <input id="search" type="search" placeholder="Search nodes, topics, launch files, code" aria-label="Search nodes, packages, topics, services, actions, launch files, functions and classes" autocomplete="off" spellcheck="false" aria-controls="results">
 <div id="results" hidden></div>
 </div>
@@ -310,7 +329,7 @@ def render(graph: dict[str, object]) -> str:
 <button type="button" id="fit" title="Show the whole graph (0)">Fit</button>
 <button type="button" id="focus" title="Show the selection (F)" disabled>Focus</button>
 </div>
-{arrows(kinds)}<ul id="legend" aria-label="Legend">{legend(canvases, kinds)}{marks}</ul>
+{arrows(kinds)}<ul id="legend" aria-label="Legend">{legend(canvases, kinds)}{marks}{layer_legend(runtime)}</ul>
 <details id="help"><summary>Help</summary><div><p>Drag to pan. Scroll or pinch to zoom.</p>
 <p>On the canvas: <kbd>Tab</kbd> next box, <kbd>Enter</kbd> select, arrows pan, <kbd>+</kbd> <kbd>−</kbd> zoom, <kbd>0</kbd> fit, <kbd>F</kbd> focus on the selection, <kbd>D</kbd> details, <kbd>Esc</kbd> clear.</p></div></details>
 </div>
@@ -326,6 +345,6 @@ def render(graph: dict[str, object]) -> str:
 <script>
 {changes}</script>
 <script>
-{script}</script>
+{script}{runtime_script}</script>
 </body></html>
 '''
