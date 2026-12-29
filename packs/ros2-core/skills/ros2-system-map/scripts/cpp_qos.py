@@ -216,23 +216,19 @@ class CppQos:
         return ""
 
     def name(self, expression: Expression, name: str, kind: str, level: int) -> State | None:
-        if expression.bindings is not None and name in expression.bindings:
-            value = expression.bindings[name]
-            return self.read(value, kind, level + 1) if value else None
         file, position = expression.file, expression.position
         function = min((item for item in file.functions if item[1] <= position < item[2]), default=None, key=lambda i: i[0])
-        if function:
-            found, state = self.local(expression, name, kind, function[1], level)
-            if found:
-                return state
-        if not function or name not in function[3].parameters:
-            short = name.split("::")[-1]
-            visible = self.visible(file)
-            for files in ([file], visible[1:], [item for item in self.headers if item not in visible]):
-                if values := self.constants(files, short):
-                    if len({str(value.text) for value in values}) == 1:
-                        return self.read(values[0], kind, level + 1)
-                    return None
+        if function and name in function[3].parameters:
+            value = (expression.bindings or {}).get(name)
+            given = self.read(value, kind, level + 1) if value else unknown(kind, name, file, line_of(expression))
+            body = next(start + len(header) for header, start, end, _ in file.blocks if (start, end) == function[1:3])
+            return self.local(expression, name, kind, body, level, given)
+        if function and (state := self.local(expression, name, kind, function[1], level)):
+            return state
+        visible = self.visible(file)
+        for files in ([file], visible[1:], [item for item in self.headers if item not in visible]):
+            if values := self.constants(files, name.split("::")[-1]):
+                return self.read(values[0], kind, level + 1) if len({value.text for value in values}) == 1 else None
         return None
 
     def constants(self, files: list[CppFile], name: str) -> list[Expression]:
@@ -247,10 +243,10 @@ class CppQos:
                 found.append(Expression(match.group(1).strip(), file, match.start(1)))
         return found
 
-    def local(self, expression: Expression, name: str, kind: str, start: int, level: int) -> tuple[bool, State | None]:
-        """Follow a local variable from its declaration to the place where the expression uses it."""
+    def local(self, expression: Expression, name: str, kind: str, start: int, level: int,
+              state: State | None = None) -> State | None:
+        """Follow a parameter or a local variable to the place where the expression uses it. None: not declared here."""
         file, position = expression.file, expression.position
-        found, state = False, None
         for match in re.finditer(rf"(?<![\w.:])(?<!->){re.escape(name)}\b", file.code[start:position]):
             at, end = start + match.start(), start + match.end()
             here = replace(expression, position=at)
@@ -261,10 +257,9 @@ class CppQos:
                 and not re.search(r"\b(?:if|else|for|while|do|case|default)\b", prefix)
             if declared := self.declaration(file, at, end):
                 if body and body[0] <= position < body[1]:
-                    found = True
                     state = self.read(replace(here, text=declared[0]), kind, level + 1) if always else nothing
                 continue
-            if not found:
+            if state is None:
                 continue
             after = file.source[end:]
             called = re.search(r"(\w+)\s*(?:<[^<>]*>)?\s*\([^()]*$", prefix)
@@ -281,4 +276,4 @@ class CppQos:
             else:
                 continue
             state = new if always else join(state, new)
-        return found, state
+        return state

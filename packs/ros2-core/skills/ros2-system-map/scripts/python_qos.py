@@ -68,13 +68,12 @@ def python_qos(expression: Expression, kind: str = "qos", level: int = 0) -> Sta
 
 
 def read_name(expression: Expression, name: str, kind: str, level: int) -> State | None:
-    if expression.bindings is not None and name in expression.bindings:
-        value = expression.bindings[name]
-        return python_qos(value, kind, level + 1) if value else None
     use, tree = expression.position, expression.file.tree
     function = use.function
     if function and any(isinstance(item, ast.arg) and item.arg == name for item in ast.walk(function.args)):
-        return None
+        value = (expression.bindings or {}).get(name)
+        given = python_qos(value, kind, level + 1) if value else unknown(kind, name, expression.file, use.call.lineno)
+        return follow(function.body, use.call, given, expression, name, kind, level)[0]
     if function and any(isinstance(item, ast.Name) and item.id == name and isinstance(item.ctx, ast.Store)
                         for item in own_statements(function)):
         body, stop = function.body, use.call

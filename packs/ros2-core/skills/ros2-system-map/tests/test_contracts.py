@@ -86,6 +86,23 @@ session.create_client('s3', 'eu')
         self.assertEqual({(e["kind"], e["role"], e["name"]) for e in graph["unattributed"]},
                          {("service", "client", "/plugin"), ("service", "server", "/x")})
 
+    def test_helper_with_two_services_keeps_both(self):
+        graph = extract_sources({
+            "a.cpp": CPP % """A() { add("/start", "/stop"); }
+  void add(const std::string & one, const std::string & two) { create_service<S>(one, cb); create_service<S>(two, cb); }""",
+            "b.py": NODE + """
+class B(Node):
+  def f(self): self.add('/start', '/stop')
+  def add(self, one, two): self.create_client(S, one); self.create_client(S, two)
+"""})
+        self.assertEqual(endpoints(graph), {("service", role, name, node) for role, node in (("server", "A"), ("client", "B"))
+                                            for name in ("/start", "/stop")})
+
+    def test_service_helper_that_is_also_called_on_another_object_stays_visible(self):
+        graph = extract_sources({"a.cpp": CPP % """A() { add("/a"); other->add("/b"); }
+  void add(const std::string & name) { create_service<S>(name, cb); }"""})
+        self.assertEqual({e["name"] for e in graph["endpoints"]}, {"/a", None})
+
     def test_page_names_the_kind_of_each_connection(self):
         page = builder.render(extract_sources({"n.py": NODE + """
 class A(Node):
@@ -309,6 +326,22 @@ class CppQosTests(unittest.TestCase):
         self.assertEqual(found["subscriber", "/helper"]["depth"]["value"], 3)
         self.assertEqual(found["publisher", "/default"]["depth"]["value"], 2)
         self.assertEqual(found["subscriber", "/default"]["depth"]["value"], 9)
+
+    def test_a_helper_can_change_the_qos_it_receives(self):
+        graph = extract_sources({
+            "a.cpp": CPP % """
+  A() { add("/x", rclcpp::QoS(5)); }
+  void add(const std::string & topic, rclcpp::QoS qos) { qos.best_effort(); create_publisher<M>(topic, qos); }""",
+            "b.py": NODE + """
+class B(Node):
+  def f(self): self.add('/y', 3)
+  def add(self, topic, depth):
+    if depth > 1: depth = 1
+    self.create_publisher(M, topic, depth)
+"""})
+        self.assertEqual({key: qos(graph, "/x")[key] for key in ("depth", "reliability")},
+                         {"depth": (5, "explicit"), "reliability": ("best_effort", "explicit")})
+        self.assertEqual(qos(graph, "/y")["depth"], (None, "unknown"))
 
     def test_two_settings_in_one_helper_stay_separate(self):
         graph = extract_sources({"a.cpp": CPP % """
