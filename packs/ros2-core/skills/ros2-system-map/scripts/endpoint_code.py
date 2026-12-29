@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import Counter
 from dataclasses import replace
 
 from cpp_source import ACTIONS, CPP_QUALIFIER, IMAGE_FUNCTIONS, IMAGE_METHODS, CppFile, arguments, closing, find_line
@@ -14,10 +15,14 @@ from symbol_index import Symbol, SymbolIndex
 
 CREATORS = {*ROLES, *IMAGE_FUNCTIONS, *ACTIONS, *IMAGE_METHODS}
 PY_CREATORS = {*ROLES, "ActionServer", "ActionClient"}
+PY_CALLBACKS = {"create_subscription": 2, "create_service": 2, "ActionServer": 3}
+PY_CALLBACK_KEYWORDS = {"callback", "execute_callback", "goal_callback", "handle_accepted_callback", "cancel_callback"}
 SENDERS = "publish|publishCamera|async_send_request|async_send_goal"
 PY_SENDERS = {"publish", "call", "call_async", "send_goal", "send_goal_async"}
 CPP_LAMBDA = re.compile(r"\[[^\[\]]*\]\s*(?:\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*)?(?:(?:mutable|noexcept)\s*)*(?:->\s*[\w:<>*&\s]+)?$")
-CPP_DECLARES = r"(?<!\breturn)(?<!\bthrow)[\w>&*]\s+[&*]*{name}\s*[=;({{,)]"
+CPP_DECLARES = (r"(?:(?<=[\w>])(?<!\breturn)(?<!\bthrow)(?<!\belse)(?<!\bdo)\s+|[\w>]\s*[&*]\s*|\bauto\s*&&\s*){name}\s*(?:[=;({{,)]|:(?!:))"
+                r"|\bauto\s*&{{0,2}}\s*\[[^\]]*\b{name}\b[^\]]*\]")
+CPP_REPLACES = r"\b{name}\s*=(?!=)\s*(?!nullptr\b)|\b(?:swap|exchange|tie)\s*\([^()]*\b{name}\b|\b{name}\s*\.\s*swap\b"
 
 
 class EndpointCode:
@@ -49,12 +54,30 @@ class EndpointCode:
         return {"symbol": symbol.id, "calls": None, "evidence": self.place(symbol.file, symbol.line)}
 
     def unnamed(self, around: Symbol, line: int, column: int, body: object) -> dict[str, object]:
-        inner = replace(around, body=body)
-        find = self.index.python_calls if isinstance(around.file, PyFile) else self.index.cpp_calls
-        return {"symbol": f"{around.id}::lambda@{line}:{column}", "calls": sorted({found.id for _, _, found in find(inner) if found}),
+        return {"symbol": f"{around.id}::lambda@{line}:{column}", "calls": sorted(self.direct_calls(replace(around, body=body))),
                 "evidence": self.place(around.file, line)}
 
-    # C++
+    def direct_calls(self, symbol: Symbol) -> set[str]:
+        """Return what a function calls itself. A lambda in it can run later or never, so its calls do not count."""
+        if isinstance(symbol.file, PyFile):
+            find, lambdas = self.index.python_calls, [self.python_body(each) for each, inner in self.python_nodes(symbol.body)
+                                                      if isinstance(each, ast.Lambda) and inner is None]
+        else:
+            start, end = symbol.body
+            inside = [item for item in self.cpp_lambdas(symbol.file) if start <= item[0] and item[2] <= end and item[1:] != (start, end)]
+            find, lambdas = self.index.cpp_calls, [item[1:] for item in inside if not any(
+                other[1] <= item[0] and item[2] < other[2] for other in inside)]
+        calls = Counter(found.id for _, _, found in find(symbol) if found)
+        for body in lambdas:
+            calls.subtract(found.id for _, _, found in find(replace(symbol, body=body)) if found)
+        return {name for name, count in calls.items() if count > 0}
+
+    def add_deferred_calls(self, records: list[dict[str, object]]) -> list[dict[str, object]]:
+        """Name, for each symbol, the calls that only a lambda in it makes."""
+        for symbol, record in zip(self.index.symbols, records):
+            if symbol.kind != "class" and record["calls"] and (deferred := set(record["calls"]) - self.direct_calls(symbol)):
+                record["deferred_calls"] = sorted(deferred)
+        return records
 
     def cpp_function(self, file: CppFile, position: int) -> Symbol | None:
         return min((item for item in self.functions.get(file.path, ()) if item.span[0] <= position < item.span[1]),
@@ -92,8 +115,15 @@ class EndpointCode:
 
     def cpp_callbacks(self, item: Endpoint) -> list[dict[str, object]]:
         creation = self.cpp_creation(item)
-        return [found for position, text in creation[2] if (found := self.cpp_callback(item.file, creation[0], position, text))] \
-            if creation else []
+        if not creation:
+            return []
+        around, start, given = creation
+        is_image = "image_transport" in item.file.code[start:item.position] and item.file.code.startswith("create_", item.position)
+        # The QoS or the queue size stands between the name of a topic and its callback.
+        first = next((i for i, (_, text) in enumerate(given) if text == item.expression), len(given)) + (
+            2 if item.kind == "topic" and not is_image else 1)
+        return [found for position, text in given[first:first + (3 if item.kind == "action" else 1)]
+                if (found := self.cpp_callback(item.file, around, position, text))]
 
     def cpp_callback(self, file: CppFile, around: Symbol, position: int, text: str, is_variable: bool = False) -> dict[str, object] | None:
         if text.startswith("["):
@@ -107,7 +137,11 @@ class EndpointCode:
         name = re.fullmatch(r"(?:std::bind\s*\(\s*)?&?\s*(\w+)\s*(?:,.*)?", text, re.DOTALL)
         if not name or "," in text and not text.startswith("std::bind"):
             return None
-        assigned = list(re.finditer(rf"\b{name.group(1)}\s*=(?!=)\s*", file.code[around.span[0]:around.span[1]]))
+        body = file.code[slice(*around.span)]
+        assigned = list(re.finditer(rf"\b{name.group(1)}\s*=(?!=)\s*", body))
+        declared = len(re.findall(CPP_DECLARES.format(name=name.group(1)), body))
+        if declared > 1 or declared and not assigned:
+            return None
         if assigned and not is_variable:
             start = around.span[0] + assigned[0].end()
             end = file.code.find(";", start)
@@ -129,7 +163,10 @@ class EndpointCode:
         if not name:
             return []
         body = file.code[around.span[0]:around.span[1]]
-        if assigned and (assigned.group(1) or re.search(CPP_DECLARES.format(name=name), body)):
+        declared = len(re.findall(CPP_DECLARES.format(name=name), body))
+        if assigned and not assigned.group(3) and declared:
+            if declared > 1:
+                return []
             regions = [(file, around.span)]
         else:
             cls = file.at(file.classes, item.position)
@@ -142,7 +179,7 @@ class EndpointCode:
         found, values = [], 0 if assigned else 1
         for other, (first, last) in regions:
             text = other.code[first:last]
-            values += len(re.findall(rf"\b{name}\s*=(?!=)\s*(?!nullptr\b)", text))
+            values += len(re.findall(CPP_REPLACES.format(name=name), text))
             for match in re.finditer(rf"(?:(?<![\w.>])|(?<=this->)){name}\s*(?:\.|->)\s*(?:{SENDERS})\s*\(", text):
                 found.append(self.cpp_place(other, first + match.start()))
         # With a second value, a call can send through another endpoint.
@@ -154,21 +191,23 @@ class EndpointCode:
         return {"symbol": self.cpp_lambda(file, around, inner)["symbol"] if inner else around.id,
                 "evidence": self.place(file, find_line(file.code, position))}
 
-    # Python
-
     def python_function(self, item: Endpoint) -> Symbol | None:
         function = item.call[0].function
         return next((symbol for symbol in self.functions.get(item.file.path, ()) if symbol.body is function), None)
 
     def python_lambda(self, around: Symbol, item: ast.Lambda) -> dict[str, object]:
-        body = ast.FunctionDef(name="lambda", args=item.args, body=[ast.Expr(item.body)], decorator_list=[])
-        return self.unnamed(around, item.lineno, item.col_offset + 1, body)
+        return self.unnamed(around, item.lineno, item.col_offset + 1, self.python_body(item))
+
+    def python_body(self, item: ast.Lambda) -> ast.FunctionDef:
+        return ast.FunctionDef(name="lambda", args=item.args, body=[ast.Expr(item.body)], decorator_list=[])
 
     def python_callbacks(self, item: Endpoint) -> list[dict[str, object]]:
         call, around = item.call[0].call, self.python_function(item)
-        if not around or dotted(call.func).split(".")[-1] not in PY_CREATORS:
+        index = PY_CALLBACKS.get(dotted(call.func).split(".")[-1])
+        if not around or index is None:
             return []
-        values = [*call.args, *(keyword.value for keyword in call.keywords)]
+        values = [] if any(isinstance(arg, ast.Starred) for arg in call.args) else call.args[index:index + 1]
+        values += [keyword.value for keyword in call.keywords if keyword.arg in PY_CALLBACK_KEYWORDS]
         return [found for value in values if (found := self.python_callback(item.file, around, value))]
 
     def python_callback(self, file: PyFile, around: Symbol, value: ast.expr) -> dict[str, object] | None:
@@ -178,47 +217,59 @@ class EndpointCode:
             return self.python_lambda(around, value)
         receiver, _, name = dotted(value).rpartition(".") if isinstance(value, (ast.Name, ast.Attribute)) else ("?", "", "")
         if receiver == "self":
-            found = self.index.member(around.owner(), name)[1]
+            owner = around.owner()
+            found = None if owner and python_bindings(owner.body, value) else self.index.member(owner, name)[1]
         elif receiver:
             return None
-        elif nested := self.index.members.get((around.id, name)):
-            found = nested[0] if len(nested) == 1 else None
-        elif any(isinstance(item, ast.Name) and item.id == name and isinstance(item.ctx, ast.Store) or isinstance(item, ast.arg) and item.arg == name
-                 for item in ast.walk(around.body)):
-            return None
         else:
-            found = self.index.python_name(file, file.full_name(value))
+            scope, found = around, None
+            while scope and scope.kind != "class" and not found:
+                if python_bindings(scope.body, value):
+                    return None
+                nested = self.index.members.get((scope.id, name), [])
+                if len(nested) > 1:
+                    return None
+                found, scope = nested[0] if nested else None, scope.parent
+            found = found or self.index.python_name(file, file.full_name(value))
         return self.named(found) if found and found.kind != "class" else None
 
     def python_sends(self, item: Endpoint) -> list[dict[str, object]]:
         call, around = item.call[0].call, self.python_function(item)
         if not around or dotted(call.func).split(".")[-1] not in PY_CREATORS:
             return []
-        targets = [ast.unparse(target) for each in own_statements(around.body) if isinstance(each, (ast.Assign, ast.AnnAssign))
+        targets = [target for each in own_statements(around.body) if isinstance(each, (ast.Assign, ast.AnnAssign))
                    and each.value is call for target in (each.targets if isinstance(each, ast.Assign) else [each.target])]
-        if len(targets) != 1 or not re.fullmatch(r"(?:self\.)?\w+", targets[0]):
+        if len(targets) != 1 or not re.fullmatch(r"(?:self\.)?\w+", ast.unparse(targets[0])):
             return []
-        name, owner = targets[0], around.owner()
-        if name.startswith("self."):
-            functions = [symbol for symbol in self.functions[item.file.path] if owner and symbol.owner() is owner]
-        else:
-            functions = [symbol for symbol in self.functions[item.file.path] if symbol is around or symbol.parent is around
-                         and not any(isinstance(each, ast.arg) and each.arg == name for each in ast.walk(symbol.body))]
-        found, values = [], 0
-        for symbol in functions:
-            for each, inner in self.python_nodes(symbol):
-                if isinstance(each, (ast.Assign, ast.AnnAssign)) and each.value and not (
-                        isinstance(each.value, ast.Constant) and each.value.value is None):
-                    values += name in {ast.unparse(target) for target in (each.targets if isinstance(each, ast.Assign) else [each.target])}
+        name, owner = ast.unparse(targets[0]), around.owner()
+        is_member = name.startswith("self.")
+        # With a second value, a call can send through another endpoint.
+        if is_member and not owner or python_bindings(owner.body if is_member else around.body, targets[0]) != 1:
+            return []
+        found = []
+        for symbol in self.functions[item.file.path]:
+            if not (symbol.owner() is owner if is_member else symbol is around or symbol.parent is around):
+                continue
+            for each, inner in self.python_nodes(symbol.body):
                 if isinstance(each, ast.Call) and isinstance(each.func, ast.Attribute) and each.func.attr in PY_SENDERS \
                         and ast.unparse(each.func.value) == name:
                     found.append({"symbol": self.python_lambda(symbol, inner)["symbol"] if inner else symbol.id,
                                   "evidence": self.place(item.file, each.lineno)})
-        return sorted(found, key=lambda place: place["evidence"]["line"]) if values == 1 else []
+        return sorted(found, key=lambda place: place["evidence"]["line"])
 
-    def python_nodes(self, symbol: Symbol):
+    def python_nodes(self, function: ast.AST):
         """Yield (syntax tree node, the lambda around it or None) for one function."""
-        for each in own_statements(symbol.body):
+        for each in own_statements(function):
             yield each, None
             if isinstance(each, ast.Lambda):
                 yield from ((child, each) for child in ast.walk(each.body))
+
+
+def python_bindings(scope: ast.AST, target: ast.expr) -> int:
+    """Count the places in a function or class that give a name a value other than None, also as a parameter."""
+    name, empty = ast.unparse(target), set()
+    for item in ast.walk(scope):
+        if isinstance(item, (ast.Assign, ast.AnnAssign)) and (item.value is None or isinstance(item.value, ast.Constant) and item.value.value is None):
+            empty |= {id(each) for each in (item.targets if isinstance(item, ast.Assign) else [item.target])}
+    return sum(isinstance(item, ast.arg) and item.arg == name or isinstance(item, (ast.Name, ast.Attribute)) and isinstance(item.ctx, ast.Store)
+               and id(item) not in empty and ast.unparse(item) == name for item in ast.walk(scope))

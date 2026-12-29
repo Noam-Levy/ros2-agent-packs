@@ -249,7 +249,7 @@ def read_tree(root: Path) -> Tree:
              "interfaces": [{"name": name, "external": not definitions, "definitions": definitions}
                             for name, definitions in sorted(interfaces.items())],
              "launch_files": [file.record for file in launch], "instances": instances,
-             "symbols": symbols.records(node_ids), "unattributed": unattributed}
+             "symbols": endpoint_code.add_deferred_calls(symbols.records(node_ids)), "unattributed": unattributed}
     known = {*folders, *(name for path in tests if path.name == "package.xml" and (name := package_name(path)))}
     return Tree(root, graph, implementations, python, cpp, known)
 

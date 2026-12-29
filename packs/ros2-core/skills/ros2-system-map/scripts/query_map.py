@@ -10,7 +10,7 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
-from query_graph import OUT, Code, Paths, QueryError, View, best_matches, is_broken, read_graph, topic_name
+from query_graph import NO_MATCH, OUT, Code, Paths, QueryError, View, best_matches, is_broken, read_graph, topic_name
 
 
 KINDS = {("topic", "publisher"): "Publishes", ("topic", "subscriber"): "Subscribes", ("service", "server"): "Serves services",
@@ -44,16 +44,14 @@ def value(setting: dict | None) -> str:
 
 
 class Answer:
-    def __init__(self, graph: dict, view: str | None, limit: int) -> None:
+    def __init__(self, graph: dict, limit: int) -> None:
         self.graph, self.limit, self.lines = graph, limit, []
         self.source = View(graph, None)
         self.launch = [View(graph, item) for item in graph["launch_views"]]
         self.code = Code(graph)
-        self.chosen = self.choose_view(view) if view else None
+        self.chosen: View | None = None
         self.root = self.source_root()
         self.others: list[View] = []  # launch views that also have the name of a question about the source view
-
-    # Text
 
     def source_root(self) -> str:
         """Return the folder of the source, as the page writes it."""
@@ -87,14 +85,13 @@ class Answer:
         self.add("View: source (names as the code writes them, without launch files)" if view.is_source else
                  f"View: launch {show(view.id)} (final names, with the default launch arguments)")
 
-    # Choosing
-
-    def choose_view(self, text: str) -> View:
+    def choose_view(self, text: str) -> None:
         level, found = best_matches(text, [(["source"], self.source), *(([view.id], view) for view in self.launch)])
-        if len(found) == 1:
-            return found[0]
-        names = [show(view.id) for view in found or [self.source, *self.launch]]
-        raise QueryError("\n  ".join([f"{'Several views match' if found else 'No view matches'} {show(text)}. Use --view with one of:", *names]))
+        if len(found) != 1:
+            self.add(f"{'Several views match' if found else 'No view matches'} {show(text)}. Use --view with one of:")
+            self.items(found or [self.source, *self.launch], lambda view: show(view.id), 1)
+            raise QueryError()
+        self.chosen = found[0]
 
     def pick(self, find) -> tuple[View, object]:
         """Return the view that has the best match, and the match. `find(view)` returns (how loose, matches)."""
@@ -109,16 +106,13 @@ class Answer:
         if len(found) == 1:
             self.add("Not in the source view with this name; this answer is from the one launch view that has it.")
             return found[0]
-        lines = [f"This name is in {len(found)} launch views and not in the source view. Choose one with --view:"]
-        lines += [f"  {show(view.id)}" for view, _ in found[:self.limit]]
-        if len(found) > self.limit:
-            lines.append(f"  ... {len(found) - self.limit} more not shown; --limit {len(found)} shows all")
-        if results[0][1] < 9:
-            near = [item if isinstance(item, str) else item["label"] for item in results[0][2] if isinstance(item, (str, dict))]
-            if near:
-                lines.append(f"The nearest in the source view: {', '.join(map(show, near[:5]))}"
-                             + (f" and {len(near) - 5} more" if len(near) > 5 else ""))
-        raise QueryError("\n".join(lines))
+        self.add(f"This name is in {len(found)} launch views and not in the source view. Choose one with --view:")
+        self.items(found, lambda item: show(item[0].id), 1)
+        near = [item if isinstance(item, str) else item["label"] for item in results[0][2] if isinstance(item, (str, dict))]
+        if near:
+            self.add("The nearest in the source view:")
+            self.items(near, show, 1, 4)
+        raise QueryError()
 
     def mention_others(self) -> None:
         if self.others:
@@ -146,18 +140,14 @@ class Answer:
             return active[0]
         if len(found) == 1:
             return found[0]
-        lines = [f"{len(found)} matches for the {what} {show(query)} in the view {show(view.id)}. Ask again with one of these:"]
-        lines += [f"  {self.candidate(item)}" for item in found[:self.limit]]
-        if len(found) > self.limit:
-            lines.append(f"  ... {len(found) - self.limit} more not shown; --limit {len(found)} shows all")
-        raise QueryError("\n".join(lines))
+        self.add(f"{len(found)} matches for the {what} {show(query)} in the view {show(view.id)}. Ask again with one of these:")
+        self.items(found, self.candidate, 1)
+        raise QueryError()
 
     def candidate(self, item: dict) -> str:
         if "instance" in item:
             return f"{item['id']}  {self.label(item)}  {self.runs(item)}{self.starts(item)}"
         return f"{show(item['id'], 300)}" + (f"  {self.at(item['evidence'])}" if "evidence" in item else "")
-
-    # Parts
 
     def label(self, node: dict) -> str:
         return show(node["label"]) + ("" if "instance" not in node or node["name"] else " (name unresolved)")
@@ -240,8 +230,6 @@ class Answer:
         if not links and endpoint["name"]:
             self.add("no known partner", depth)
 
-    # Operations
-
     def summary(self) -> None:
         graph = self.graph
         self.add(f"{len(graph['packages'])} packages, {len(graph['nodes'])} node implementations, {len(graph['symbols'])} functions and classes, "
@@ -321,11 +309,12 @@ class Answer:
                     self.handlers(item, 3)
                 self.items(part, line, 2, 2)
             self.findings(view, [item for item in view.connections if (item["kind"], item["name"]) == (kind, name)], 1)
-            fits = {None, *(item["interface_type"] for item in group)}
+            fits = {item["interface_type"] for item in group}
             hidden = [item for item in view.endpoints.values() if item["name"] is None and view.active(item["node"])]
             # No launch view has an endpoint without a known node, so its final name is not known there.
             hidden += [item for item in self.source.unattributed if item["name"] is None or not view.is_source and item["interface_type"]]
-            hidden = [item for item in hidden if item["kind"] == kind and item["interface_type"] in fits]
+            hidden = [item for item in hidden if item["kind"] == kind
+                      and (None in fits or item["interface_type"] is None or item["interface_type"] in fits)]
             if hidden:
                 self.add(f"{len(hidden)} endpoints can also use it: their type fits, but their name or node is not resolved:", 1)
                 self.items(hidden, lambda item: self.use(view, item), 2, 4)
@@ -370,30 +359,38 @@ class Answer:
             level, nodes = view.find_nodes(query)
             other, names = view.find_topics(query)
             best = min(level, other)
-            return best, [*(nodes if level == best < 9 else []), *([{"id": name, "topic": True} for name in names] if other == best < 9 else [])]
+            return best, [*(nodes if level == best < NO_MATCH else []), *([{"id": name, "topic": True} for name in names] if other == best < NO_MATCH else [])]
 
         def both(view: View) -> tuple[int, list[list[dict]]]:
             ends = [either(view, query) for query in (first, last)]
-            return (9 if any(level == 9 for level, _ in ends) else max(level for level, _ in ends)), [found for _, found in ends]
+            return (NO_MATCH if any(level == NO_MATCH for level, _ in ends) else max(level for level, _ in ends)), [found for _, found in ends]
 
         view, ends = self.pick(both)
         self.head(view)
         start, end = (self.one(view, found, query, "node or topic") for found, query in zip(ends, (first, last)))
-        paths = Paths(view, self.code)
+        paths = Paths(view, self.code, False)
         starts = paths.ends(start["id"], "topic" not in start, {"subscriber", "server"})
         stops = paths.ends(end["id"], "topic" not in end, OUT)
         names = [show(item["id"]) if "topic" in item else self.label(item) for item in (start, end)]
-        found, more = paths.search(starts, stops, max(1, self.limit // 7))
+        size = max(1, self.limit // 7)
+        found, more = paths.search(starts, stops, size)
+        left_out = "paths with a connection that cannot work, " if found else ""
+        if not found:
+            paths = Paths(view, self.code, True)
+            found, more = paths.search(starts, stops, size)
         if found:
             self.add(f"{len(found)} possible path{'s' if len(found) > 1 else ''} from {names[0]} to {names[1]}. "
                      "This is read from source, not observed: a step shows that data can pass, not that it does.")
             for number, item in enumerate(found, 1):
                 self.show_path(paths, number, item, starts, stops)
             if more:
-                self.add(f"There are more paths; --limit {self.limit * 2} shows more.")
-            self.add("Not listed: paths that visit a node twice, and answers of services and actions, which go from server to client.")
+                self.add(f"There are more paths, and they are not counted; --limit {14 * size} shows up to {2 * size}." if len(found) == size else
+                         "The search was stopped, because this view has too many connections. There can be more paths.")
+            self.add(f"Not listed: {left_out}paths that visit a node twice, and answers of services and actions, which go from server to client.")
         else:
             self.no_path(paths, names, starts, stops)
+            if more:
+                self.add("The search was stopped, because this view has too many connections. A path can exist.", 1)
             back = paths.ends(end["id"], "topic" not in end, {"subscriber", "server"}), paths.ends(start["id"], "topic" not in start, OUT)
             if start != end and back[1].keys() & paths.reach(back[0]).keys():
                 self.add("There is a path in the opposite direction; ask for it with the two names exchanged.", 1)
@@ -401,8 +398,8 @@ class Answer:
 
     def show_path(self, paths: Paths, number: int, item: tuple, starts: dict, stops: dict) -> None:
         view, (nodes, edges) = paths.view, item
-        received: list[list[dict]] = [starts[nodes[0]], *(paths.outs(links, "target") for links in edges)]
-        sent = [*(paths.outs(links, "source") for links in edges), stops[nodes[-1]]]
+        received: list[list[dict]] = [starts[nodes[0]], *(paths.endpoints_at(links, "target") for links in edges)]
+        sent = [*(paths.endpoints_at(links, "source") for links in edges), stops[nodes[-1]]]
         links = [paths.inside(first, second) if first and second else None for first, second in zip(received, sent)]
         assumed = sum(link is not None and link[2] is None for link in links)
         broken = sum(all(map(is_broken, group)) for group in edges)
@@ -418,7 +415,7 @@ class Answer:
                         f"{self.function(step['symbol'])} {self.at(step['evidence'])}" for step in link[2][:-1])
                     + f" -> sends at {self.at(link[2][-1]['evidence'])}" if link[2] else f"assumed: same node. Not proved: {link[3]}"), 1)
             if i < len(edges):
-                target = next((other for other in (links[i + 1] or [None])[:1] if other), None) or received[i + 1][0]
+                target = links[i + 1][0] if links[i + 1] else received[i + 1][0]
                 self.add(f"{self.name(out)} ({self.interface(out)}): {self.owner(view, out)} {self.at(out['evidence'])} -> "
                          f"{self.owner(view, target)} {self.at(target['evidence'])}", 1)
                 if all(map(is_broken, edges[i])):
@@ -462,10 +459,12 @@ class Answer:
             *(([*item["implementations"], *[(item[key] or {}).get(part) for key in ("name", "executable", "plugin") for part in ("value", "default")]],
                item) for item in instances)])
         starts = [item for item in found if "launch_file" in item]
-        if starts and len({tuple(item["implementations"]) for item in starts}) > 1 and level > 1 or len(found) > len(starts) and len(found) > 1:
-            names = [show(item["implementations"][0] if item.get("implementations") else item["id"], 300) for item in found]
-            raise QueryError("\n  ".join([f"{len(set(names))} launch files or nodes match {show(query)}. Ask again with one of these:",
-                                          *sorted(set(names))[:self.limit]]))
+        is_mixed = level > 1 and len({tuple(item["implementations"]) for item in starts}) > 1
+        if is_mixed or len(found) > max(1, len(starts)):
+            names = sorted({item["implementations"][0] if item.get("implementations") else item["id"] for item in found})
+            self.add(f"{len(names)} launch files or nodes match {show(query)}. Ask again with one of these:")
+            self.items(names, lambda name: show(name, 300), 1)
+            raise QueryError()
         if not found:
             raise QueryError(f"No launch file, and no node that a launch file starts, matches {show(query)}. "
                              "A launch file outside the source can start it.")
@@ -484,8 +483,7 @@ class Answer:
                 self.items(file[key], line, 2, 2)
         own = [item for item in instances if item["launch_file"] == file["id"]]
         self.add(f"Starts ({len(own)}):", 1)
-        self.items(own, lambda item: f"{value(item['plugin'] or item['executable'])} of package {value(item['package'])}, name {value(item['name'])}"
-                   f"{self.conditions(item)} {self.at(item['evidence'])}", 2)
+        self.items(own, self.started, 2)
         self.add("Launch views that use this file:", 1)
         self.items([view for view, record in zip(self.launch, self.graph["launch_views"]) if file["id"] in record["files"]],
                    lambda view: show(view.id), 2, 4)
@@ -493,9 +491,12 @@ class Answer:
     def conditions(self, item: dict) -> str:
         return "".join(f", when {show(text)}" for text in item["conditions"]) + "".join(f", in the loop {show(text)}" for text in item["loops"])
 
+    def started(self, item: dict) -> str:
+        return (f"{value(item['plugin'] or item['executable'])} of package {value(item['package'])}, name {value(item['name'])}"
+                f"{self.conditions(item)} {self.at(item['evidence'])}")
+
     def instance(self, item: dict) -> None:
-        self.add(f"{value(item['plugin'] or item['executable'])} of package {value(item['package'])}, name {value(item['name'])}"
-                 f"{self.conditions(item)} {self.at(item['evidence'])}", 1)
+        self.add(self.started(item), 1)
         self.add("code: " + (", ".join(map(show, item["implementations"])) or f"not known: {show(item['implementation_note'])}"), 2)
         for part in filter(None, [item["namespace"], *item["pushed_namespaces"]]):
             self.add(f"namespace {value(part)}{self.conditions({'conditions': part.get('conditions', []), 'loops': []})}", 2)
@@ -584,7 +585,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("page", type=Path, help="HTML page that build_static_map.py wrote")
     options = argparse.ArgumentParser(add_help=False)
-    options.add_argument("--view", help="`source`, or a launch file (a part of its path is enough)")
     options.add_argument("--limit", type=int, default=20, help="number of items in a list; nested lists show a part of it (default: 20)")
     operations = parser.add_subparsers(dest="operation", required=True)
     for name, words, text in (
@@ -597,6 +597,8 @@ def main() -> int:
             ("unresolved", ("name?",), "what the map does not know, for one node or for a view"),
             ("symbol", ("name",), "a function or class: callers, calls, and the topics it handles")):
         operation = operations.add_parser(name, help=text, description=text, parents=[options])
+        if name in {"node", "topic", "path", "problems", "unresolved"}:
+            operation.add_argument("--view", help="`source`, or a launch file (a part of its path is enough)")
         for word in words:
             operation.add_argument(word.rstrip("?"), **({"nargs": "?"} if word.endswith("?") else {}))
     args = vars(parser.parse_args())
@@ -605,7 +607,9 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     answer, code = None, 0
     try:
-        answer = Answer(read_graph(args["page"]), args["view"], args["limit"])
+        answer = Answer(read_graph(args["page"]), args["limit"])
+        if args.get("view"):
+            answer.choose_view(args["view"])
         words = [args[name] for name in ("name", "from", "to") if name in args]
         {"launch": answer.launch_files}.get(args["operation"], getattr(answer, args["operation"], None))(*words)
     except QueryError as error:

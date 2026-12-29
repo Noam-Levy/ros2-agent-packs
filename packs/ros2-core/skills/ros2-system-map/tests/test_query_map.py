@@ -203,6 +203,48 @@ class Plugin:
         self.assertIn("subscribes unresolved name self.scan_topic  sensor_msgs/msg/LaserScan [robot/robot.py:8]", self.ask("topic", "scan", code=1))
 
 
+class DenseTests(PageTests):
+    files = {"robot/robot.py": "from rclpy.node import Node\nfrom std_msgs.msg import String, Int32\n" + "".join(f"""\
+class N{i}(Node):
+    def __init__(self):
+        super().__init__('n{i}')
+        self.create_subscription(String, 'bus', print, 1)
+        self.create_publisher(String, 'bus', 1)
+        {"self.create_publisher(Int32, 'last', 1)" if i == 5 else "pass"}
+""" for i in range(12)) + """\
+class End(Node):
+    def __init__(self):
+        super().__init__('end')
+        self.create_subscription(String, 'last', print, 1)
+"""}
+
+    def test_a_broken_path_is_found_among_many_connections(self):
+        self.assertIn("Path 1: 1 connections, 0 assumed steps, 1 BROKEN connections", self.ask("path", "N5", "End"))
+
+    def test_more_paths_are_announced_with_a_limit_that_shows_them(self):
+        self.assertIn("--limit 14 shows up to 2", self.ask("path", "N1", "N2", "--limit", "1"))
+        self.assertIn("Path 2:", self.ask("path", "N1", "N2", "--limit", "14"))
+
+
+class DeferredTests(PageTests):
+    files = {"robot/robot.py": """\
+from rclpy.node import Node
+from std_msgs.msg import String
+class Later(Node):
+    def __init__(self):
+        super().__init__('later')
+        self.create_subscription(String, 'go', self.on_go, 1)
+        self.pub = self.create_publisher(String, 'done', 1)
+    def on_go(self, msg):
+        self.create_timer(5.0, lambda: self.tick())
+    def tick(self):
+        self.pub.publish(String())
+"""}
+
+    def test_a_call_in_a_lambda_is_not_a_chain_of_calls(self):
+        self.assertIn("inside robot/Later: assumed: same node", self.ask("path", "go", "done"))
+
+
 class LaunchViewTests(PageTests):
     launch = """\
 from launch import LaunchDescription
@@ -244,9 +286,10 @@ def generate_launch_description():
         self.assertIn("3 places start Camera", answer)
         self.assertIn("parameter rate = 5 [robot/launch/one.launch.py:5]", answer)
         self.assertIn("Starts (2):", self.ask("launch", "two.launch.py"))
+        self.assertIn("1 more not shown; --limit 3 shows all", self.ask("launch", "launch", "--limit", "2", code=1))
 
     def test_an_unknown_view_lists_the_views(self):
-        answer = query(self.page, "summary", "--view", "none")
+        answer = query(self.page, "problems", "--view", "none")
         self.assertEqual(answer.returncode, 1)
         self.assertIn("robot/launch/three.launch.py", answer.stdout + answer.stderr)
 
@@ -300,6 +343,52 @@ public:
 };
 """), {"bound": ["Arm::on_bound"], "inline": ["Arm::Arm::lambda@5:47"], "variable": ["Arm::Arm::lambda@6:20"], "other": [],
        "out": ["Arm::Arm::lambda@5:47", "Arm::on_bound"], "first": [], "second": []})
+
+    def test_cpp_names_that_another_declaration_hides(self):
+        self.assertEqual(self.endpoints("arm.cpp", """\
+void on(const M & m) {}
+class Arm : public rclcpp::Node {
+public:
+  Arm(Callback on) : Node("arm") {
+    a_ = create_subscription<M>("parameter", 10, on);
+    one_ = create_publisher<M>("one", 10);
+    two_ = create_publisher<M>("two", 10);
+    three_ = create_publisher<M>("three", 10);
+  }
+  void loop() { for (auto & one_ : others_) one_->publish(1); }
+  void pair() { for (auto & [name, one_] : others_) { one_->publish(1); } }
+  void swap() { std::swap(two_, other_); two_->publish(1); }
+  void check() { if (ready && three_) { three_->publish(1); } }
+};
+"""), {"parameter": [], "one": [], "two": [], "three": ["Arm::check"]})
+
+    def test_python_names_that_another_binding_hides(self):
+        self.assertEqual(self.endpoints("arm.py", """\
+from rclpy.node import Node
+def callback(msg):
+    pass
+class Arm(Node):
+    def __init__(self, callback):
+        super().__init__('arm')
+        self.create_subscription(M, 'property', self.on, self.qos)
+        self.create_subscription(M, 'parameter', callback, 1)
+        self.replaced = self.on
+        self.create_subscription(M, 'replaced', self.replaced, 1)
+        self.a = self.create_publisher(M, 'a', 1)
+        self.a, self.b = self.b, self.a
+        pub = self.create_publisher(M, 'loop', 1)
+        for pub in self.others:
+            pub.publish(1)
+        def inner():
+            self.create_subscription(M, 'inner', callback, 1)
+    @property
+    def qos(self):
+        return 1
+    def replaced(self, msg):
+        pass
+    def on(self, msg):
+        self.a.publish(msg)
+"""), {"property": ["Arm.on"], "parameter": [], "replaced": [], "a": [], "loop": [], "inner": []})
 
     def test_python_nested_functions_and_reassigned_variables(self):
         self.assertEqual(self.endpoints("arm.py", """\

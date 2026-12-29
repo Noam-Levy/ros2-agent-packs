@@ -11,6 +11,7 @@ from typing import Iterable
 
 
 OUT = {"publisher", "client"}
+NO_MATCH = 9
 MAX_STEPS = 20000  # partial paths; a graph where every node talks to every other one has too many
 
 
@@ -38,7 +39,7 @@ def topic_name(name: str) -> str:
 
 
 def best_matches(query: str, items: Iterable[tuple[list, dict]]) -> tuple[int, list[dict]]:
-    """Return (how loose the match is, the items) for the closest kind of match; 0 is an exact name, 9 is no match."""
+    """Return (how loose the match is, the items) for the closest kind of match; 0 is an exact name."""
     def last(text: str) -> str:
         return re.split(r"::|[/.]", text.partition("@")[0])[-1]
 
@@ -53,7 +54,7 @@ def best_matches(query: str, items: Iterable[tuple[list, dict]]) -> tuple[int, l
     for level, test in enumerate(tests):
         if found := [item for keys, item in items if any(test(str(key)) for key in keys if key)]:
             return level, found
-    return 9, []
+    return NO_MATCH, []
 
 
 class View:
@@ -122,7 +123,8 @@ class Code:
                 current = chain[-1]["symbol"]
                 if current in targets:
                     return [*chain, targets[current]], ""
-                calls = callback["calls"] if len(chain) == 1 and callback["calls"] is not None else self.symbols[current]["calls"]
+                symbol = self.symbols.get(current, callback)  # a lambda is no symbol; only the callback itself can be one here
+                calls = [name for name in symbol["calls"] if name not in symbol.get("deferred_calls", ())]
                 for name in calls:
                     if name not in seen:
                         seen.add(name)
@@ -133,11 +135,14 @@ class Code:
 class Paths:
     """Search for paths that follow the data: publisher to subscriber, client to server."""
 
-    def __init__(self, view: View, code: Code) -> None:
+    def __init__(self, view: View, code: Code, with_broken: bool) -> None:
+        """Broken connections are left out when `with_broken` is false."""
         self.view, self.code = view, code
         self.edges: dict[str, dict[tuple, list[dict]]] = {}
         self.known: dict[tuple, tuple] = {}
         for item in view.connections:
+            if is_broken(item) and not with_broken:
+                continue
             source, target = view.endpoints[item["source"]]["node"], view.endpoints[item["target"]]["node"]
             self.edges.setdefault(source, {}).setdefault((target, item["kind"], item["name"]), []).append(item)
 
@@ -175,21 +180,20 @@ class Paths:
             self.known[key] = next((item for item in links if item[2]), links[0])
         return self.known[key]
 
-    def outs(self, links: list[dict], end: str) -> list[dict]:
+    def endpoints_at(self, links: list[dict], end: str) -> list[dict]:
         return list({item[end]: self.view.endpoints[item[end]] for item in links}.values())
 
     def search(self, start: dict[str, list[dict]], end: dict[str, list[dict]], limit: int) -> tuple[list[tuple], bool]:
         """Return the best paths, and whether there can be more. No path visits a node twice, but it can return to its start.
 
-        A path is (nodes, [links between them]). Paths without a broken connection are first, then short paths,
-        then paths with few assumed steps.
+        A path is (nodes, [links between them]). Short paths are first, then paths with few assumed steps.
         """
         distance, found, steps = self.reach(end, True), [], 0
         is_loop = any(node in end and not start[node] and not end[node] for node in start)
-        heap = [(0, distance[node], 0, (node,), ()) for node in start if node in distance]
+        heap = [(distance[node], 0, (node,), ()) for node in start if node in distance]
         heapq.heapify(heap)
         while heap:
-            broken, _, assumed, nodes, keys = heapq.heappop(heap)
+            _, assumed, nodes, keys = heapq.heappop(heap)
             node, steps = nodes[-1], steps + 1
             if steps > MAX_STEPS:
                 return found, True
@@ -198,19 +202,18 @@ class Paths:
                     return found, True
                 found.append((nodes, [self.edges[nodes[i]][key] for i, key in enumerate(keys[:-1])]))
                 continue
-            received = self.outs(self.edges[nodes[-2]][keys[-1]], "target") if keys else start[node]
+            received = self.endpoints_at(self.edges[nodes[-2]][keys[-1]], "target") if keys else start[node]
             if node in end and (keys or not is_loop):
                 last = received and end[node] and self.inside(received, end[node])[2] is None
-                heapq.heappush(heap, (broken, len(keys), assumed + bool(last), nodes, (*keys, None)))
+                heapq.heappush(heap, (len(keys), assumed + bool(last), nodes, (*keys, None)))
                 if not end[node]:
                     continue
             for key, links in sorted(self.edges.get(node, {}).items()):
                 target = key[0]
                 if target not in distance or target in nodes and not (is_loop and target == nodes[0]):
                     continue
-                guess = bool(received) and self.inside(received, self.outs(links, "source"))[2] is None
-                bad = all(is_broken(item) for item in links)
-                heapq.heappush(heap, (broken + bad, len(keys) + 1 + distance[target], assumed + guess, (*nodes, target), (*keys, key)))
+                guess = bool(received) and self.inside(received, self.endpoints_at(links, "source"))[2] is None
+                heapq.heappush(heap, (len(keys) + 1 + distance[target], assumed + guess, (*nodes, target), (*keys, key)))
         return found, False
 
 
