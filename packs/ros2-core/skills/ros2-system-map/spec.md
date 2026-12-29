@@ -38,7 +38,7 @@ Static analysis is the baseline. Users may add an optional, read-only runtime gr
 ## Implementation Decisions
 
 - The first reader is a developer who is new to the codebase; the second is a coding agent. When they need different things, the page serves the first and the query command serves the second.
-- A launch view shows the nodes that one top-level launch file starts, with its includes, connected by their final names: namespaces, remappings, and parameter values are applied. Nodes of different top-level launch files are never connected to each other, because they can be alternatives. A name that these facts do not decide stays unresolved. The source view, with the names in the code, stays available.
+- Each launch file has a launch view: the nodes that it starts, with its includes, connected by their final names: namespaces, remappings, and parameter values are applied. Nodes of different launch views are never connected to each other, because they can be alternatives. A name that these facts do not decide stays unresolved. The source view, with the names in the code, stays available.
 - Test code is not read. It gives no nodes, connections, symbols, or descriptions, and the page has no control or count for it. The skill documentation states this.
 - Classes with the same name in one package are separate nodes, told apart by their source file.
 - The skill belongs to `ros2-core` and is invoked on demand. CI may invoke the same workflow; map generation is not tied to a workspace build.

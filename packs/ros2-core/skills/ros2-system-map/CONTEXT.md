@@ -34,7 +34,7 @@ An optional observation of a running ROS graph, labeled with the environment and
 The full name of a node, topic, service, or action after launch namespaces, remappings, and parameter values are applied. _Avoid_: resolved name, real name.
 
 **Launch view**:
-The node instances that one top-level launch file starts, directly and through its includes, connected by their final names. A top-level launch file is one that no other launch file in the source boundary includes.
+The node instances that one launch file starts when it is run by itself, directly and through its includes, connected by their final names. A top-level launch file is one that no other launch file in the source boundary includes.
 
 **Runtime-only node**:
 An observed node whose full name does not equal the full name of any node instance in the static topology. It is shown in its own group and is never matched by similarity.
