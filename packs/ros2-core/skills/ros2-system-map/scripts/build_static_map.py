@@ -12,7 +12,9 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from xml.etree import ElementTree
 
 
 CPP_CLASS = re.compile(
@@ -21,7 +23,10 @@ CPP_MEMBER = re.compile(r"(\w+)(?:<[^<>]*>)?::~?\w+\s*\(")
 CPP_NAMESPACE = re.compile(r"\bnamespace\b|\bextern\s*$")
 CPP_QUALIFIER = re.compile(r"(?:\w+(?:\(\))?\s*(?:\.|->)\s*|\w+(?:<[^<>;]*>)?\s*::\s*)+$")
 CPP_CONSTANT = re.compile(
-    r'(?:\bconst(?:expr)?\b[^;={}()"]*?\b(\w+)\s*(?:\[\s*\])?\s*[={(]\s*|#\s*define\s+(\w+)\s+)"([^"\\]*)"\s*(?=[;})\n])')
+    r'\bconst(?:expr)?\b[^;={}()"]*?\b(\w+)\s*(?:\[\s*\])?\s*'
+    r'(?:=\s*"([^"\\]*)"|\{\s*"([^"\\]*)"\s*\}|\(\s*"([^"\\]*)"\s*\))\s*;'
+    r'|#[ \t]*define[ \t]+(\w+)[ \t]+"([^"\\]*)"[ \t]*(?=\n|$)')
+CPP_DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.MULTILINE)
 # A quote after a hex digit is a C++ digit separator (1'000), not a character literal.
 CPP_COMMENT_OR_LITERAL = re.compile(
     r"//[^\n]*|/\*.*?\*/|R\"([^\s()\\]{0,16})\(.*?\)\1\"|\"(?:\\.|[^\"\\\n])*\"|(?<![0-9a-fA-F])'(?:\\.|[^'\\\n])*'",
@@ -34,15 +39,17 @@ CPP_NODE_VARIABLE = re.compile(
     rf"|\b{CPP_NODE_TYPE}\s+(\w+)\s*[({{]\s*)\"([^\"]+)\"\s*[,)}}]")
 CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
 CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
+CPP_SPECIFIERS = {"decltype", "alignas", "explicit", "noexcept", "throw", "requires", "__attribute__"}
 CPP_NODE_BASES = {"Node", "rclcpp::Node", "LifecycleNode", "rclcpp_lifecycle::LifecycleNode",
-                  "nav2_util::LifecycleNode"}
-PY_NODE_BASES = {"Node", "LifecycleNode"}
+                  "nav2_util::LifecycleNode", "nav2::LifecycleNode"}
+PY_NODE_BASES = {"rclpy.Node", "rclpy.LifecycleNode"}
 ROLES = {"create_publisher": "publisher", "create_subscription": "subscriber"}
 IMAGE = "sensor_msgs::msg::Image"
 IMAGE_FUNCTIONS = {**ROLES, "create_camera_publisher": "publisher", "create_camera_subscription": "subscriber"}
 IMAGE_METHODS = {"advertise": "publisher", "advertiseCamera": "publisher",
                  "subscribe": "subscriber", "subscribeCamera": "subscriber"}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
+SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
 RENDERER_VERSION = "1.2.0"
 
 
@@ -59,16 +66,38 @@ class Endpoint:
     is_helper: bool = False
 
 
+@lru_cache(maxsize=None)
+def package_name(manifest: Path) -> str | None:
+    try:
+        return (ElementTree.parse(manifest).getroot().findtext("name") or "").strip() or None
+    except ElementTree.ParseError as error:
+        print(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
+        return None
+
+
 def package_for(path: Path, root: Path) -> str:
-    for parent in (path.parent, *path.parents):
+    for parent in path.parents:
         manifest = parent / "package.xml"
-        if manifest.is_file():
-            match = re.search(r"<name>\s*([^<]+)\s*</name>", manifest.read_text(errors="replace"))
-            if match:
-                return match.group(1).strip()
+        if manifest.is_file() and (name := package_name(manifest)):
+            return name
         if parent == root:
             break
     return "(unpackaged)"
+
+
+def source_files(root: Path) -> list[Path]:
+    """Return source files in a stable order. Directory links are followed, and each directory is read once."""
+    files, seen = [], set()
+    for directory, children, names in os.walk(root, followlinks=True):
+        real = os.path.realpath(directory)
+        # colcon marks its build, install and log directories with COLCON_IGNORE.
+        if real in seen or "COLCON_IGNORE" in names and Path(directory) != root:
+            children.clear()
+            continue
+        seen.add(real)
+        children.sort()
+        files.extend(Path(directory, name) for name in names if Path(name).suffix in SOURCE_SUFFIXES)
+    return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
 def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
@@ -108,37 +137,42 @@ def cpp_blocks(code: str) -> list[tuple[str, int, int, bool]]:
 def cpp_bases(clause: str) -> list[str]:
     while re.search(r"<[^<>]*>", clause):
         clause = re.sub(r"<[^<>]*>", "", clause)
-    return [re.sub(r"\b(?:public|protected|private|virtual)\b|\s", "", base) for base in clause.split(",")]
+    return [re.sub(r"\b(?:public|protected|private|virtual)\b|\s", "", base).removeprefix("::") for base in clause.split(",")]
 
 
-def node_classes(classes: list[tuple[str, list[str]]], roots: set[str]) -> set[str]:
-    """Return class names that reach a ROS node base, directly or through other workspace classes."""
-    found: set[str] = set()
-    while True:
-        more = {name for name, bases in classes if name not in found
-                and any(base in roots or re.split(r"::|\.", base)[-1] in found for base in bases)}
-        if not more:
-            return found
-        found |= more
+class ClassGraph:
+    """Classes by (package, name), with the names of their bases."""
 
+    def __init__(self, classes: list[tuple[str, str, list[str]]]) -> None:
+        self.bases: dict[tuple[str, str], set[str]] = {}
+        self.packages: dict[str, set[str]] = {}
+        for package, name, bases in classes:
+            self.bases.setdefault((package, name), set()).update(bases)
+            self.packages.setdefault(name, set()).add(package)
 
-def descends(name: str | None, ancestor: str, bases: dict[str, set[str]]) -> bool:
-    pending, seen = [name], set()
-    while pending:
-        current = pending.pop()
-        if current == ancestor:
-            return True
-        if current not in seen:
-            seen.add(current)
-            pending.extend(bases.get(current, ()))
-    return False
+    def parents(self, key: tuple[str, str]) -> list[tuple[str, str]]:
+        """Return the workspace classes a class inherits from; its own package wins over others."""
+        names = [re.split(r"::|\.", base)[-1] for base in self.bases.get(key, ())]
+        return [(package, name) for name in names for package in
+                ([key[0]] if (key[0], name) in self.bases else self.packages.get(name, ()))]
 
+    def nodes(self, roots: set[str]) -> set[tuple[str, str]]:
+        """Return classes that reach a ROS node base, directly or through other workspace classes."""
+        found = {key for key, bases in self.bases.items() if bases & roots}
+        while more := {key for key in self.bases if key not in found and found.intersection(self.parents(key))}:
+            found |= more
+        return found
 
-def base_names(classes: list[tuple[str, list[str]]]) -> dict[str, set[str]]:
-    result: dict[str, set[str]] = {}
-    for name, bases in classes:
-        result.setdefault(name, set()).update(base.split("::")[-1] for base in bases)
-    return result
+    def descends(self, key: tuple[str, str], ancestor: tuple[str, str]) -> bool:
+        pending, seen = [key], set()
+        while pending:
+            current = pending.pop()
+            if current == ancestor:
+                return True
+            if current not in seen:
+                seen.add(current)
+                pending.extend(self.parents(current))
+        return False
 
 
 def closing(code: str, opening: int) -> int:
@@ -228,22 +262,28 @@ class CppFile:
         match = re.compile(r"\btemplate\s*(?=<)").search(self.code, start, end)
         if match and (parsed := arguments(self.code, self.source, match.end())):
             template, start = [parameter_name(item) for item in parsed[0]], parsed[1] + 1
-        i = start
+        i, found = start, None
         while i < end:
-            if self.code[i] == "=":
+            char = self.code[i]
+            if char == "=":
                 return None
-            if self.code[i] == "<":
+            if char == ":" and self.code[i + 1] == ":":
+                i += 1
+            elif found and (char == ":" or self.code.startswith("->", i)):
+                break
+            elif char == "<":
                 i = max(i, closing(self.code, i))
-            elif self.code[i] == "(":
+            elif char == "(":
                 name = re.search(r"(\w+)\s*$", self.code[start:i])
                 parsed = arguments(self.code, self.source, i)
                 if not name or not parsed or parsed[1] >= end or name.group(1) in CPP_NOT_FUNCTIONS:
                     return None
-                if name.group(1) not in {"decltype", "alignas", "explicit"}:
-                    return CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template)
+                # An annotation macro can follow the parameters; a registration macro can precede the function.
+                if name.group(1) not in CPP_SPECIFIERS and not (found and name.group(1).isupper()):
+                    found = CppFunction(name.group(1), [parameter_name(item) for item in parsed[0]], template)
                 i = parsed[1]
             i += 1
-        return None
+        return found
 
     def at(self, regions: list[tuple], position: int):
         """Return the value of the smallest region around `position`."""
@@ -280,6 +320,8 @@ class CppFile:
 def cpp_reference(text: str) -> str:
     """Reduce `this->node_.get()`, `*node_` or `node_->` to the variable that names the node."""
     text = re.sub(r"\s|^[&*]+|(?:\.|->)$|\.get\(\)$", "", text)
+    if re.search(r"\(this[,)]", text):
+        return ""
     return "" if text.endswith("::") else re.sub(r"^this->", "", text)
 
 
@@ -287,11 +329,12 @@ def cpp_constants(files: list[CppFile]) -> dict[str, set[str]]:
     values: dict[str, set[str]] = {}
     for file in files:
         for match in CPP_CONSTANT.finditer(file.source):
-            values.setdefault(match.group(1) or match.group(2), set()).add(match.group(3))
+            value = next(item for item in match.group(2, 3, 4, 6) if item is not None)
+            values.setdefault(match.group(1) or match.group(5), set()).add(value)
     return values
 
 
-def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set[str]]) -> list[Endpoint]:
+def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
     headers = [file for file in files if file.path.suffix in {".h", ".hpp"}]
     all_constants = cpp_constants(headers)
     found: list[Endpoint] = []
@@ -305,7 +348,8 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
         name = expression.split("::")[-1]
         # Another declaration or assignment of the name in this file makes its value uncertain.
         rest = CPP_CONSTANT.sub("", file.source)
-        for match in re.finditer(rf"(\w+|[>&*])[\s&*]*(?<!\w){name}\s*[,;)={{(\[]|\b{name}\s*=(?!=)", rest):
+        for match in re.finditer(rf"(\w+|[>&*])[\s&*]*(?<!\w){name}\s*(?:[,;)={{(\[]|:(?!:))|\b{name}\s*=(?!=)"
+                                 rf"|\[[^\[\];]*\b{name}\b[^\[\];]*\]\s*:(?!:)", rest):
             if match.group(1) != "return":
                 return None
         for values in (cpp_constants([file]), cpp_constants([h for h in headers if h.package == file.package]),
@@ -332,7 +376,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
                 add(file, position, ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
 
         filters: dict[str, str] = {}
-        transports: dict[str, str] = {}
+        transports: dict[str, str | None] = {}
         for other in visible:
             for match in re.finditer(r"\b(?:message_filters::Subscriber|image_transport::SubscriberFilter)\b\s*", other.code):
                 i, interface = match.end(), IMAGE
@@ -340,14 +384,15 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
                     interface, i = parsed[0][0], parsed[1] + 1
                 if declared := re.compile(CPP_DECLARED).match(other.code, i):
                     filters.update({name.strip(): interface for name in declared.group(1).split(",")})
-                made = re.compile(r"\s*>\s*(?=\()").match(other.code, i)
-                if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$", file.code[:match.start()][-40:]):
+                before = other.code[max(0, match.start() - 40):match.start()]
+                made = re.compile(r"\s*>?\s*(?=[({])").match(other.code, i)
+                if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$|\bnew\s+$", before):
                     args = arguments(file.code, file.source, made.end())
                     if args and len(args[0]) > 1:
                         add(file, match.start(), "subscriber", interface, args[0][1],
                             owner(file, match.start(), cpp_reference(args[0][0])))
             for match in re.finditer(r"\bimage_transport::ImageTransport\b" + CPP_DECLARED, other.code):
-                transports[match.group(1)] = ""
+                transports.update({name.strip(): None for name in match.group(1).split(",")})
         if filters:
             for match in re.finditer(rf"\b({'|'.join(filters)})\s*(?:(?:\.|->)\s*subscribe\s*)?(?=[({{])", file.code):
                 args = arguments(file.code, file.source, match.end())
@@ -355,14 +400,15 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
                     add(file, match.start(), "subscriber", filters[match.group(1)], args[0][1],
                         owner(file, match.start(), cpp_reference(args[0][0])))
         if transports:
-            for match in re.finditer(rf"\b({'|'.join(transports)})\s*[({{]", file.code):
+            for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:=\s*(?:std::make_(?:shared|unique)\s*<\s*|new\s+)"
+                                     r"image_transport::ImageTransport\s*>?\s*)?[({]", file.code):
                 args = arguments(file.code, file.source, match.end() - 1)
                 if args and args[0]:
                     transports[match.group(1)] = cpp_reference(args[0][0])
             for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:\.|->)\s*({'|'.join(IMAGE_METHODS)})\s*(?=\()", file.code):
                 args = arguments(file.code, file.source, match.end())
                 if args and args[0]:
-                    node = owner(file, match.start(), transports[match.group(1)]) or owner(file, match.start(), "")
+                    node = owner(file, match.start(), transports[match.group(1)] or "")
                     add(file, match.start(), IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node)
 
     # The list grows while helpers of helpers are followed.
@@ -374,7 +420,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
         if not function or function.name == cls or endpoint.expression not in function.parameters:
             continue
         index = function.parameters.index(endpoint.expression)
-        key = (cls or file.package, function.name, index, endpoint.role, endpoint.interface)
+        key = (file.package, cls, function.name, index, endpoint.role, endpoint.interface)
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -382,7 +428,11 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
         for other in files:
             for _, qualifier, template, args, position in other.calls(re.escape(function.name)):
                 caller = other.at(other.classes, position)
-                if cls and not (cpp_reference(qualifier) in SELF and descends(caller, cls, bases)):
+                if cls and not (cpp_reference(qualifier) in SELF
+                                and graph.descends((other.package, caller), (file.package, cls))):
+                    continue
+                inside = other.at(other.functions, position)
+                if inside and inside.name == function.name and caller == cls:
                     continue
                 if not cls and (other.package != file.package or cpp_reference(qualifier)):
                     continue
@@ -390,6 +440,10 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
                 if interface in function.template:
                     at = function.template.index(interface)
                     interface = template[at] if at < len(template) else None
+                # A wrapper with the same name as the ROS method replaces the direct reading of this call.
+                for direct in found:
+                    if direct.file is other and direct.position == position and direct.role == endpoint.role:
+                        direct.is_helper = True
                 references = [""] if cls else [*map(cpp_reference, args), ""]
                 node = next(filter(None, (owner(other, position, item) for item in references)), None)
                 add(other, position, endpoint.role, interface,
@@ -398,11 +452,45 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], bases: dict[str, set
     return [endpoint for endpoint in found if not endpoint.is_helper]
 
 
+def dotted(expression: ast.expr) -> str:
+    """Return the source text of a name such as `self.node` or `super()`, or `?` for anything else."""
+    parts = []
+    while isinstance(expression, ast.Attribute):
+        parts.append(expression.attr)
+        expression = expression.value
+    if isinstance(expression, ast.Name):
+        parts.append(expression.id)
+    elif isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name) and expression.func.id == "super":
+        parts.append("super()")
+    else:
+        parts.append("?")
+    return ".".join(reversed(parts))
+
+
 @dataclass
 class PyFile:
     path: Path
     package: str
     tree: ast.Module
+    imports: dict[str, str] = field(default_factory=dict)  # local name -> full name
+
+    def __post_init__(self) -> None:
+        for item in ast.walk(self.tree):
+            if isinstance(item, ast.ImportFrom):
+                for alias in item.names:
+                    if alias.name == "*" and item.module == "rclpy.node":
+                        self.imports["Node"] = "rclpy.node.Node"
+                    self.imports[alias.asname or alias.name] = f"{item.module}.{alias.name}"
+            elif isinstance(item, ast.Import):
+                for alias in item.names:
+                    self.imports[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+
+    def full_name(self, expression: ast.expr) -> str:
+        """Return the imported name an expression refers to; rclpy node classes become `rclpy.<class>`."""
+        first, dot, rest = dotted(expression).partition(".")
+        name = self.imports.get(first, first) + dot + rest
+        last = name.split(".")[-1]
+        return f"rclpy.{last}" if name.startswith("rclpy.") and f"rclpy.{last}" in PY_NODE_BASES else name
 
 
 @dataclass
@@ -426,19 +514,18 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
     """Return (node name, line) declarations and every call with its class, function and node variables."""
     declared: list[tuple[str, int]] = []
     calls: list[PyCall] = []
-    imports_rclpy = any(isinstance(item, ast.ImportFrom) and item.module == "rclpy.node" for item in ast.walk(file.tree))
 
     def created(items) -> dict[str, str]:
         variables = {}
         for item in items:
-            value = getattr(item, "value", None)
-            if not isinstance(item, ast.Assign) or not isinstance(value, ast.Call):
+            if not isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(item.value, ast.Call):
                 continue
-            made = ast.unparse(value.func)
-            if (made.split(".")[-1] == "create_node" or made == "rclpy.node.Node" or made == "Node" and imports_rclpy) \
-                    and value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
-                declared.append((value.args[0].value, item.lineno))
-                variables.update({ast.unparse(target): value.args[0].value for target in item.targets})
+            name = item.value.args[0] if item.value.args else None
+            if file.full_name(item.value.func) in {"rclpy.create_node", "rclpy.Node"} \
+                    and isinstance(name, ast.Constant) and isinstance(name.value, str):
+                declared.append((name.value, item.lineno))
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                variables.update({ast.unparse(target): name.value for target in targets})
         return variables
 
     def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str]) -> None:
@@ -470,7 +557,15 @@ def python_argument(call: ast.Call, index: int, keyword: str) -> ast.expr | None
     return next((item.value for item in call.keywords if item.arg == keyword), None)
 
 
-def python_endpoints(calls: list[PyCall], node_ids: set[str], bases: dict[str, set[str]]) -> list[Endpoint]:
+def unpacked_arguments(call: ast.Call) -> str | None:
+    """Return the source of the first `*args` or `**kwargs` in a call."""
+    for arg in call.args:
+        if isinstance(arg, ast.Starred):
+            return ast.unparse(arg)
+    return next((f"**{ast.unparse(item.value)}" for item in call.keywords if item.arg is None), None)
+
+
+def python_endpoints(calls: list[PyCall], node_ids: set[str], graph: ClassGraph) -> list[Endpoint]:
     found: list[tuple[Endpoint, PyCall, ast.expr | None, ast.expr | None]] = []
     constants: dict[Path, dict[str, str]] = {}
 
@@ -483,6 +578,7 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], bases: dict[str, s
             bound = Counter(item.id for item in ast.walk(file.tree)
                             if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store))
             bound.update(item.arg for item in ast.walk(file.tree) if isinstance(item, ast.arg))
+            bound.update(file.imports.keys())
             constants[file.path] = {
                 target.id: item.value.value for item in ast.walk(file.tree)
                 if isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Constant)
@@ -497,20 +593,20 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], bases: dict[str, s
 
     def add(use: PyCall, role: str, interface: ast.expr | None, topic: ast.expr | None, node: str | None) -> None:
         found.append((Endpoint(use.file, use.call.lineno, role, ast.unparse(interface) if interface else None,
-                               ast.unparse(topic) if topic else "<default argument>", node,
+                               ast.unparse(topic) if topic else unpacked_arguments(use.call) or "<default argument>", node,
                                topic_value(use.file, topic)), use, interface, topic))
 
     for use in calls:
         call = use.call
         if isinstance(call.func, ast.Attribute) and call.func.attr in ROLES:
             topic = python_argument(call, 1, "topic")
-            if topic:
+            if topic or unpacked_arguments(call):
                 add(use, ROLES[call.func.attr], python_argument(call, 0, "msg_type"), topic,
-                    owner(use, ast.unparse(call.func.value)))
-        elif ast.unparse(call.func) == "message_filters.Subscriber":
+                    owner(use, dotted(call.func.value)))
+        elif use.file.full_name(call.func) == "message_filters.Subscriber":
             node, topic = python_argument(call, 0, "node"), python_argument(call, 2, "topic")
-            if node and topic:
-                add(use, "subscriber", python_argument(call, 1, "msg_type"), topic, owner(use, ast.unparse(node)))
+            if topic or unpacked_arguments(call):
+                add(use, "subscriber", python_argument(call, 1, "msg_type"), topic, owner(use, dotted(node) if node else "?"))
 
     seen: set[tuple] = set()
     for endpoint, use, interface, topic in found:
@@ -534,20 +630,28 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], bases: dict[str, s
 
         for other in calls:
             target = other.call.func
+            if other.function is function:
+                continue
             if use.cls:
                 if not (isinstance(target, ast.Attribute) and target.attr == function.name
-                        and ast.unparse(target.value) in SELF and descends(other.cls, use.cls, bases)):
+                        and dotted(target.value) in SELF
+                        and graph.descends((other.file.package, other.cls), (use.file.package, use.cls))):
                     continue
                 references = ["self"]
             else:
-                if not (isinstance(target, ast.Name) and target.id == function.name
+                imported = isinstance(target, ast.Name) or dotted(target).split(".")[0] in other.file.imports
+                if not (imported and other.file.full_name(target).split(".")[-1] == function.name
                         and other.file.package == use.file.package):
                     continue
-                references = [ast.unparse(arg) for arg in [*other.call.args, *(k.value for k in other.call.keywords)]]
+                references = [dotted(arg) for arg in [*other.call.args, *(k.value for k in other.call.keywords)]]
             kind = interface
             if isinstance(interface, ast.Name) and interface.id in parameters + keywords:
                 kind = passed(other.call, interface.id)
             node = next(filter(None, (owner(other, item) for item in references)), None)
+            # A wrapper with the same name as the ROS method replaces the direct reading of this call.
+            for direct, direct_use, _, _ in found:
+                if direct_use is other and direct.role == endpoint.role:
+                    direct.is_helper = True
             add(other, endpoint.role, kind, passed(other.call, topic.id), node)
             endpoint.is_helper = True
     return [endpoint for endpoint, *_ in found if not endpoint.is_helper]
@@ -556,59 +660,55 @@ def python_endpoints(calls: list[PyCall], node_ids: set[str], bases: dict[str, s
 def extract(root: Path) -> dict[str, object]:
     nodes: dict[str, dict[str, object]] = {}
     packages: set[str] = set()
-    # colcon marks its build, install and log directories with this file.
-    ignored = {marker.parent for marker in root.rglob("COLCON_IGNORE")}
-    files = sorted(
-        (p for p in root.rglob("*") if p.is_file() and p.suffix in {".cpp", ".cc", ".cxx", ".hpp", ".h", ".py"}
-         and not ignored.intersection(p.parents)),
-        key=lambda p: p.relative_to(root).as_posix(),
-    )
     python: list[PyFile] = []
     cpp: list[CppFile] = []
-    for path in files:
+    for path in source_files(root):
         source = path.read_text(errors="replace")
         package = package_for(path, root)
         packages.add(package)
         if path.suffix == ".py":
             try:
-                python.append(PyFile(path, package, ast.parse(source)))
-            except (SyntaxError, ValueError) as error:
+                file = PyFile(path, package, ast.parse(source))
+                python_scan(file, set())
+                python.append(file)
+            except (SyntaxError, ValueError, RecursionError) as error:
                 print(f"warning: skipped {path}: {error}", file=sys.stderr)
         else:
             uncommented = CPP_COMMENT_OR_LITERAL.sub(
                 lambda m: blank(m.group()) if m.group().startswith("/") else m.group(), source)
-            cpp.append(CppFile(path, package, uncommented, CPP_COMMENT_OR_LITERAL.sub(lambda m: blank(m.group()), source)))
+            code = CPP_COMMENT_OR_LITERAL.sub(lambda m: blank(m.group()), source)
+            cpp.append(CppFile(path, package, uncommented, CPP_DIRECTIVE.sub(lambda m: blank(m.group()), code)))
 
     def add_node(file: CppFile | PyFile, name: str, line: int) -> None:
         node_id = f"{file.package}/{name}"
         nodes[node_id] = {"id": node_id, "name": name, "package": file.package,
                           "evidence": evidence(file.path, root, line)}
 
-    classes = [(item.name, [ast.unparse(base).split(".")[-1] for base in item.bases]) for file in python
-               for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)]
-    names = node_classes(classes, PY_NODE_BASES)
+    graph = ClassGraph([(file.package, item.name, [file.full_name(base) for base in item.bases]) for file in python
+                        for item in ast.walk(file.tree) if isinstance(item, ast.ClassDef)])
+    keys = graph.nodes(PY_NODE_BASES)
     calls: list[PyCall] = []
     for file in python:
-        declared, used = python_scan(file, names)
+        declared, used = python_scan(file, {name for package, name in keys if package == file.package})
         calls.extend(used)
         for name, line in declared:
             add_node(file, name, line)
-    found = python_endpoints(calls, set(nodes), base_names(classes))
+    found = python_endpoints(calls, set(nodes), graph)
 
     declarations = [(file, start + match.start(), match.group(1), cpp_bases(match.group(2) or "")) for file in cpp
                     for header, start, _, _ in file.blocks if (match := CPP_CLASS.search(header.rstrip()))]
-    classes = [(name, bases) for _, _, name, bases in declarations]
-    names = node_classes(classes, CPP_NODE_BASES)
+    graph = ClassGraph([(file.package, name, bases) for file, _, name, bases in declarations])
+    keys = graph.nodes(CPP_NODE_BASES)
     cpp_ids = set()
     for file, position, name, _ in declarations:
-        if name in names:
+        if (file.package, name) in keys:
             add_node(file, name, find_line(file.source, position))
             cpp_ids.add(f"{file.package}/{name}")
     for file in cpp:
         for match in CPP_NODE_VARIABLE.finditer(file.source):
             add_node(file, match.group(4), find_line(file.source, match.start()))
             cpp_ids.add(f"{file.package}/{match.group(4)}")
-    found.extend(cpp_endpoints(cpp, cpp_ids, base_names(classes)))
+    found.extend(cpp_endpoints(cpp, cpp_ids, graph))
 
     endpoints: list[dict[str, object]] = []
     unattributed: list[dict[str, object]] = []
@@ -680,7 +780,7 @@ def render(graph: dict[str, object]) -> str:
     columns: dict[int, list[dict[str, object]]] = {}
     for node in ordered:
         columns.setdefault(ranks[str(node["id"])], []).append(node)
-    width, row, box_width = max(760, 48 + len(columns) * 420), 96, 280
+    width, row, box_width = max(760, 48 + (max(columns, default=0) + 1) * 420), 96, 280
     boxes = {}
     for rank, column in sorted(columns.items()):
         for i, node in enumerate(column):
@@ -694,13 +794,19 @@ def render(graph: dict[str, object]) -> str:
         missing = unresolved[str(node["id"])]
         note = f'<tspan class="warn"> · {missing} unresolved</tspan>' if missing else ""
         node_svg.append(f'<g class="node" role="button" tabindex="0" aria-label="Node {html.escape(str(node["name"]), quote=True)}" data-node="{html.escape(str(node["id"]), quote=True)}"><rect x="{x}" y="{y}" width="{box_width}" height="56" rx="9"/><text x="{x+14}" y="{y+24}">{html.escape(str(node["name"]))}</text><text class="sub" x="{x+14}" y="{y+43}">{html.escape(str(node["package"]))}{note}</text></g>')
+    pairs = [frozenset((str(endpoint_index[str(e["publisher"])]["node"]), str(endpoint_index[str(e["subscriber"])]["node"])))
+             for e in connections]
+    pair_sizes, pair_used = Counter(pairs), Counter()
     edge_svg = []
     for i, edge in enumerate(connections):
         pub, sub = endpoint_index[str(edge["publisher"])], endpoint_index[str(edge["subscriber"])]
         x1, y1 = boxes[str(pub["node"])]
         x2, y2 = boxes[str(sub["node"])]
-        y1 += 28
-        y2 += 28
+        # Connections between the same two nodes are spread over the box height so that each can be selected.
+        size = pair_sizes[pairs[i]]
+        shift = (pair_used[pairs[i]] - (size - 1) / 2) * min(8, 48 / size)
+        pair_used[pairs[i]] += 1
+        y1, y2 = f"{y1 + 28 + shift:g}", f"{y2 + 28 + shift:g}"
         if x2 > x1:
             start_x, end_x = x1 + box_width, x2
             bend = (start_x + end_x) / 2

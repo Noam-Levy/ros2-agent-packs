@@ -1,5 +1,8 @@
+import contextlib
 import importlib.util
+import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -44,6 +47,8 @@ class StaticMapTests(unittest.TestCase):
         self.assertIn('d="M 304 148 C 374.0 148, 374.0 52, 444 52"', first)
         embedded = first.split('<script id="graph-data" type="application/json">', 1)[1].split("</script>", 1)[0]
         self.assertEqual(json.loads(embedded), graph)
+
+NODE = "from rclpy.node import Node\n"
 
 
 def extract_sources(files):
@@ -128,7 +133,7 @@ def other(node): node.create_subscription(Clock, "unknown_owner", cb, QOS)
         self.assertEqual(summary(graph), {("imu", "publisher", "sensors/imu"), ("imu", "subscriber", "clock")})
 
     def test_relative_topic_connects_in_the_root_namespace(self):
-        graph = extract_sources({"n.py": """
+        graph = extract_sources({"n.py": NODE + """
 class P(Node):
   def f(self): self.create_publisher(String, 'chat', 10)
 class S(Node):
@@ -137,7 +142,7 @@ class S(Node):
         self.assertEqual([c["topic"] for c in graph["connections"]], ["/chat"])
 
     def test_private_topics_do_not_connect(self):
-        graph = extract_sources({"n.py": """
+        graph = extract_sources({"n.py": NODE + """
 class P(Node):
   def f(self): self.create_publisher(String, '~/status', 10)
 class S(Node):
@@ -147,7 +152,7 @@ class S(Node):
         self.assertEqual(graph["connections"], [])
 
     def test_colcon_output_is_ignored(self):
-        source = "class A(Node):\n  def f(self): self.create_publisher(String, '/a', 10)\n"
+        source = NODE + "class A(Node):\n  def f(self): self.create_publisher(String, '/a', 10)\n"
         graph = extract_sources({"src/a.py": source, "build/COLCON_IGNORE": "", "build/p/a.py": source})
         self.assertEqual([e["evidence"]["path"] for e in graph["endpoints"]], ["src/a.py"])
 
@@ -161,7 +166,7 @@ class UnresolvedEndpointTests(unittest.TestCase):
     create_publisher<std_msgs::msg::String>("/robot" + suffix, 10);
   }
 };""",
-            "b.py": "class B(Node):\n  def f(self): self.create_subscription(String, self.topic, cb, 10)\n",
+            "b.py": NODE + "class B(Node):\n  def f(self): self.create_subscription(String, self.topic, cb, 10)\n",
         })
         self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
                          {(None, "topic_"), (None, '"/robot" + suffix'), (None, "self.topic")})
@@ -178,7 +183,7 @@ class UnresolvedEndpointTests(unittest.TestCase):
 class A : public rclcpp::Node {
   A() { create_publisher<M>(kOut, 10); create_subscription<M>(topics::kIn, 10, cb); }
 };""",
-            "p/b.py": "OUT = '/py'\nclass B(Node):\n  def f(self): self.create_publisher(M, OUT, 10)\n",
+            "p/b.py": NODE + "OUT = '/py'\nclass B(Node):\n  def f(self): self.create_publisher(M, OUT, 10)\n",
         })
         self.assertEqual(summary(graph), {("A", "publisher", "/out"), ("A", "subscriber", "/in"),
                                           ("B", "publisher", "/py")})
@@ -189,7 +194,7 @@ class A : public rclcpp::Node {
 class A : public rclcpp::Node {
   void f(const std::string & topic) { if (topic.empty()) { create_publisher<M>(topic, 10); } }
 };""",
-            "b.py": """
+            "b.py": NODE + """
 T = '/a'
 if fast: T = '/b'
 class B(Node):
@@ -209,7 +214,7 @@ class B(Node):
         self.assertIn("2 endpoints", builder.render(graph))
 
     def test_endpoint_ids_are_unique(self):
-        source = "class A(Node):\n  def f(self): self.create_publisher(M, '/a', 10)\n"
+        source = NODE + "class A(Node):\n  def f(self): self.create_publisher(M, '/a', 10)\n"
         graph = extract_sources({"one.py": source, "two.py": source})
         self.assertEqual(len({e["id"] for e in graph["endpoints"]}), 2)
 
@@ -252,7 +257,7 @@ class A : public rclcpp::Node { A() { add(this, "/a"); } };"""})
 
     def test_python_helpers(self):
         graph = extract_sources({
-            "base.py": """
+            "base.py": NODE + """
 class Base(Node):
   def add(self, msg_type, topic, qos=10): return self.create_publisher(msg_type, topic, qos)
 """,
@@ -311,7 +316,7 @@ int other() { auto a = rclcpp::Node::make_shared("four"); a->create_publisher<M>
   message_filters::Subscriber<sensor_msgs::msg::Imu> first_, second_;
   std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::Imu>> third_;
 };""",
-            "b.py": """
+            "b.py": NODE + """
 import message_filters
 class B(Node):
   def f(self): self.s = message_filters.Subscriber(self, Imu, '/fourth')
@@ -333,6 +338,181 @@ def main():
   node.create_publisher(String, '/plain', 10)
 """})
         self.assertEqual(summary(graph), {("gui", "publisher", "/gui"), ("plain", "publisher", "/plain")})
+
+
+CPP = "class A : public rclcpp::Node {\n%s\n};"
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def topics(self, name, text):
+        return summary(extract_sources({name: text}))
+
+    def test_nodes_in_a_cycle_stay_inside_the_drawing(self):
+        page = builder.render(extract_sources({"n.py": NODE + """
+class A(Node):
+  def f(self): self.create_publisher(M, '/a', 1)
+class B(Node):
+  def f(self): self.create_subscription(M, '/a', c, 1); self.create_publisher(M, '/b', 1); self.create_subscription(M, '/c', c, 1)
+class C(Node):
+  def f(self): self.create_subscription(M, '/b', c, 1); self.create_publisher(M, '/c', 1)
+"""}))
+        width = int(re.search(r'viewBox="0 0 (\d+)', page).group(1))
+        self.assertLessEqual(max(int(x) + 280 for x in re.findall(r'<rect x="(\d+)"', page)), width)
+
+    def test_parallel_connections_do_not_overlap(self):
+        page = builder.render(extract_sources({"n.py": NODE + """
+class A(Node):
+  def f(self): self.create_publisher(M, '/a', 1); self.create_publisher(M, '/b', 1)
+class B(Node):
+  def f(self): self.create_subscription(M, '/a', c, 1); self.create_subscription(M, '/b', c, 1)
+"""}))
+        paths = re.findall(r'data-edge="\d+" d="([^"]+)"', page)
+        self.assertEqual(len(set(paths)), 2)
+
+    def test_symlinked_package_is_read_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "elsewhere" / "p"
+            package.mkdir(parents=True)
+            (package / "a.py").write_text(NODE + "class A(Node): pass\n")
+            (package / "loop").symlink_to(package)
+            root = Path(directory) / "ws"
+            root.mkdir()
+            (root / "p").symlink_to(package)
+            graph = builder.extract(root)
+        self.assertEqual([n["evidence"]["path"] for n in graph["nodes"]], ["p/a.py"])
+
+    def test_selected_root_with_colcon_ignore_is_read(self):
+        graph = extract_sources({"COLCON_IGNORE": "", "a.py": NODE + "class A(Node): pass\n"})
+        self.assertEqual(len(graph["nodes"]), 1)
+
+    def test_wrapper_with_the_ros_name_gives_one_endpoint(self):
+        graph = extract_sources({
+            "a.py": NODE + """
+class Base(Node):
+  def create_publisher(self, topic, kind): return super().create_publisher(kind, topic, 10)
+class App(Base):
+  def f(self): self.create_publisher('/py', M)
+""",
+            "b.cpp": """class Base : public rclcpp::Node {
+  template <typename T> auto create_publisher(const std::string & topic) { return Node::create_publisher<T>(topic, 10); }
+};
+class App2 : public Base { App2() { create_publisher<M>("/cpp"); } };""",
+        })
+        self.assertEqual(sorted((e["node"].split("/")[1], e["topic"], e["interface"]) for e in graph["endpoints"]),
+                         [("App", "/py", "M"), ("App2", "/cpp", "M")])
+
+    def test_loop_variables_do_not_take_a_constant_value(self):
+        self.assertEqual(self.topics("a.cpp", CPP % """
+  void f() { const std::string topic = "/a"; }
+  void g() { for (const auto & topic : topics_) { create_publisher<M>(topic, 1); } }"""),
+                         {("A", "publisher", None)})
+        self.assertEqual(self.topics("a.cpp", CPP % """
+  void f() { const std::string topic = "/a"; }
+  void g() { for (const auto & [key, topic] : topics_) { create_publisher<M>(topic, 1); } }"""),
+                         {("A", "publisher", None)})
+        self.assertEqual(self.topics("a.py", NODE + """
+from topics import T
+class A(Node):
+  def f(self): self.create_publisher(M, T, 1)
+def other(): T = '/a'
+"""), {("A", "publisher", None)})
+
+    def test_partial_cpp_initializers_do_not_resolve(self):
+        self.assertEqual(self.topics("a.cpp", 'const std::string kT = "/robot"\n  "/cmd";\nconst std::string kU = "/robot"\n + ns;\n'
+                                     + CPP % "A() { create_publisher<M>(kT, 1); create_subscription<M>(kU, 1, c); }"),
+                         {("A", "publisher", None), ("A", "subscriber", None)})
+
+    def test_default_arguments_do_not_resolve(self):
+        for source in ('A(const std::string & topic = "/default") : Node("a") { create_publisher<M>(topic, 10); }',
+                       'void f(const std::string & topic = "/default");\nvoid g() { create_publisher<M>(topic, 10); }'):
+            self.assertEqual(self.topics("a.cpp", CPP % source), {("A", "publisher", None)})
+
+    def test_python_imports_decide_what_a_name_means(self):
+        graph = extract_sources({
+            "ros.py": """
+import message_filters as mf
+from message_filters import Subscriber
+from rclpy.node import Node as RosNode
+class A(RosNode):
+  def f(self): Subscriber(self, M, '/one'); mf.Subscriber(self, M, '/two'); self.create_publisher(M, '/three', 1)
+""",
+            "tree.py": "from anytree import Node\nclass Tree(Node): pass\nn = graph.create_node('call_function')\n",
+        })
+        self.assertEqual([n["name"] for n in graph["nodes"]], ["A"])
+        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"/one", "/two", "/three"})
+
+    def test_same_class_and_helper_names_in_two_packages(self):
+        graph = extract_sources({
+            "p/package.xml": "<package><name>p</name></package>",
+            "q/package.xml": "<package><name>q</name></package>",
+            "p/a.cpp": CPP % 'A() { add("/a"); } void add(const std::string & topic) { create_publisher<M>(topic, 1); }',
+            "q/a.cpp": CPP % 'A() { add(1, "/b"); } void add(int q, const std::string & topic) { create_publisher<M>(topic, q); }',
+            "q/plain.cpp": "class B : public Other {};",
+            "p/plain.cpp": "class B : public rclcpp::Node {};",
+        })
+        self.assertEqual([(e["node"], e["topic"]) for e in graph["endpoints"]], [("p/A", "/a"), ("q/A", "/b")])
+        self.assertEqual([n["id"] for n in graph["nodes"]], ["p/A", "p/B", "q/A"])
+
+    def test_deeply_nested_python_file_does_not_stop_the_run(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            graph = extract_sources({"deep.py": "x = " + " + ".join(["'a'"] * 3000), "a.py": NODE + "class A(Node): pass\n"})
+        self.assertEqual(len(graph["nodes"]), 1)
+        self.assertIn("deep.py", errors.getvalue())
+
+    def test_preprocessor_lines_and_macros_before_cpp_code(self):
+        self.assertEqual(self.topics("a.cpp", """
+RCLCPP_COMPONENTS_REGISTER_NODE(ns::A)
+#if defined(FOO)
+#endif
+__attribute__((noinline)) void add(rclcpp::Node * node, const std::string & topic) { node->create_publisher<M>(topic, 1); }
+""" + CPP % """A() {
+#ifdef X
+  add(this, "/one");
+#else
+  add(this, "/two");
+#endif
+  add(this, "/three");
+}"""), {("A", "publisher", "/one"), ("A", "publisher", "/two"), ("A", "publisher", "/three")})
+
+    def test_python_node_from_annotated_and_inline_assignment(self):
+        self.assertEqual(self.topics("a.py", """
+import rclpy
+a: Node = rclpy.create_node('a')
+a.create_publisher(M, '/a', 1)
+if (b := rclpy.create_node('b')): b.create_publisher(M, '/b', 1)
+"""), {("a", "publisher", "/a"), ("b", "publisher", "/b")})
+
+    def test_other_spellings_of_cpp_node_bases(self):
+        graph = extract_sources({"a.cpp": "class A : public ::rclcpp::Node {}; class B : public nav2::LifecycleNode {};"})
+        self.assertEqual([n["name"] for n in graph["nodes"]], ["A", "B"])
+
+    def test_filter_created_with_new(self):
+        self.assertEqual(self.topics("a.cpp", CPP % 'A() { s_.reset(new message_filters::Subscriber<I>(this, "/x")); }'),
+                         {("A", "subscriber", "/x")})
+
+    def test_image_transports(self):
+        graph = extract_sources({"a.cpp": CPP % """
+  A(rclcpp::Node::SharedPtr other) : it_(this), jt_(other) {
+    it_.advertise("mine", 1); jt_.advertise("theirs", 1);
+    kt_ = std::make_shared<image_transport::ImageTransport>(other); kt_->advertise("theirs_too", 1);
+  }
+  image_transport::ImageTransport it_, jt_;
+  std::shared_ptr<image_transport::ImageTransport> kt_;"""})
+        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"mine"})
+        self.assertEqual({e["topic"] for e in graph["unattributed"]}, {"theirs", "theirs_too"})
+
+    def test_unpacked_python_arguments_stay_visible(self):
+        graph = extract_sources({"a.py": NODE + """
+class A(Node):
+  def f(self): self.create_publisher(*spec); self.create_publisher(M, **options)
+"""})
+        self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
+                         {(None, "*spec"), (None, "**options")})
+
+    def test_commented_package_name_is_ignored(self):
+        graph = extract_sources({"package.xml": "<package><!-- <name>old</name> --><name>p</name></package>",
+                                 "a.cpp": CPP % ""})
+        self.assertEqual(graph["packages"], ["p"])
 
 
 if __name__ == "__main__":
