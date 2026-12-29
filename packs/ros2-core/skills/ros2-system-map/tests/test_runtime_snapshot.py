@@ -155,6 +155,9 @@ class MatchingTests(unittest.TestCase):
         graph = robot('<arg name="sim" default="false"/>' + node.format("talk", 'if="$(var sim)"') + node.format("listen", 'unless="$(var sim)"'), observed)
         states = [item["state"] for item in graph["runtime"]["comparisons"][VIEW]["nodes"]]
         self.assertEqual((states, alone(graph, VIEW)), (["off", "matched"], {}))
+        notes = [item["note"] for item in graph["runtime"]["comparisons"][VIEW]["nodes"]]
+        self.assertIn("another node with this name starts by default", notes[0])
+        self.assertIn("1 more in this launch view with this name", notes[1])
 
     def test_node_that_should_not_start_by_default_still_matches(self):
         graph = robot('<node pkg="p" exec="talk" if="false"/><node pkg="p" exec="listen" if="false"/>', snapshot(("/talk", 1, [])))
@@ -181,10 +184,35 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([bool(item["infrastructure"]) for item in graph["runtime"]["endpoints"]], [False] * 3 + [True] * 6)
         self.assertEqual([item["infrastructure"] for item in graph["runtime"]["nodes"]], [None, "hidden name", "launch process"])
 
+    def test_infrastructure_that_another_node_uses_is_connected(self):
+        interface = "rcl_interfaces/srv/GetParameters"
+        own = [endpoint("publisher", "/chatter"), endpoint("publisher", "/abs"), endpoint("publisher", "/talk/state")]
+        graph = robot('<node pkg="p" exec="talk"/>', snapshot(
+            ("/talk", 1, [*own, endpoint("server", "/talk/get_parameters", "service", interface)]),
+            ("/tool", 1, [endpoint("client", "/talk/get_parameters", "service", interface)])))
+        self.assertEqual([item["name"] for item in graph["runtime"]["connections"]], ["/talk/get_parameters"])
+        self.assertEqual(compared(graph, VIEW), {"/talk": ("matched", [])})
+        self.assertEqual([item["state"] for item in graph["runtime"]["comparisons"][VIEW]["connections"]], ["runtime"])
+
     def test_endpoint_in_source_is_compared_when_ros_can_also_add_it(self):
         graph = robot('<node pkg="p" exec="listen"><remap from="chatter" to="/clock"/></node>',
                       snapshot(("/listen", 1, [endpoint("subscriber", "/clock", durability="transient_local")])))
         self.assertEqual(compared(graph, VIEW), {"/listen": ("matched", [])})
+
+    def test_one_call_in_source_can_give_several_endpoints(self):
+        own = [endpoint("publisher", "/chatter"), endpoint("publisher", "/abs"), endpoint("publisher", "/talk/state")]
+        graph = robot('<node pkg="p" exec="talk"/>', snapshot(("/talk", 1, [*own, own[0]])))
+        self.assertEqual(compared(graph, VIEW), {"/talk": ("matched", [])})
+
+    def test_two_nodes_with_one_name_keep_their_qos_difference(self):
+        own = [endpoint("publisher", "/chatter"), endpoint("publisher", "/abs"), endpoint("publisher", "/talk/state")]
+        graph = robot('<node pkg="p" exec="talk"/>', snapshot(("/talk", 2, [*own, *own[1:], endpoint("publisher", "/chatter", reliability="best_effort")])))
+        self.assertEqual(compared(graph, VIEW), {"/talk": ("matched", [("different", "publisher", "/chatter", ["reliability"])])})
+
+    def test_endpoint_without_a_known_node_is_not_called_missing(self):
+        own = [endpoint("publisher", "/abs"), endpoint("publisher", "/talk/state")]
+        graph = robot('<node pkg="p" exec="talk"/>', snapshot(("/talk", 1, own), unattributed=[endpoint("publisher", "/chatter")]))
+        self.assertEqual(compared(graph, VIEW), {"/talk": ("matched", [("unknown", "publisher", "/chatter", [])])})
 
     def test_interface_type_differs(self):
         own = [endpoint("publisher", "/chatter", interface="std_msgs/msg/Int32"), endpoint("publisher", "/abs"), endpoint("publisher", "/talk/state")]
@@ -229,6 +257,8 @@ class InvalidSnapshotTests(unittest.TestCase):
                 (lambda c: c["nodes"][0]["endpoints"][0].update(role="talker"), "unknown kind and role 'topic', 'talker'"),
                 (lambda c: c["nodes"][0]["endpoints"][0].update(qos=None), "nodes[0].endpoints[0].qos must be an object"),
                 (lambda c: c["nodes"][0]["endpoints"][0]["qos"].update(deadline=[1]), "qos.deadline has the invalid value [1]"),
+                (lambda c: c["nodes"][0]["endpoints"][0]["qos"].update(deadline=10 ** 400), "qos.deadline has the invalid value 1000"),
+                (lambda c: c["nodes"][0]["endpoints"][0]["qos"].update(reliability="RELIABLE"), "qos.reliability has the invalid value 'RELIABLE'"),
                 (lambda c: c["nodes"][0]["endpoints"][0]["qos"].update(deadline=float("nan")), "NaN is not a JSON number")):
             content = recorded("same")
             # A topic endpoint, which has QoS, comes first.

@@ -9,12 +9,14 @@ from datetime import datetime
 from pathlib import Path
 
 from connections import DIRECTIONS, connect
-from qos import DURATIONS, SETTINGS, UNDECIDED
+from qos import DURATIONS, POLICIES, SETTINGS, UNDECIDED
 
 
 FORMAT, VERSION = "ros2-system-map-snapshot", 1
 PARAMETER_SERVICES = {f"rcl_interfaces/srv/{name}" for name in (
-    "DescribeParameters", "GetParameterTypes", "GetParameters", "ListParameters", "SetParameters", "SetParametersAtomically")}
+    "DescribeParameters", "GetParameterTypes", "GetParameters", "ListParameters", "SetParameters", "SetParametersAtomically")} | {"type_description_interfaces/srv/GetTypeDescription"}
+# The names that the capture command writes for a policy.
+CHOICES = {key: {*values, "system_default", "best_available"} for key, values in {**POLICIES, "history": ["keep_last", "keep_all"]}.items()}
 LIFECYCLE = {"lifecycle_msgs/msg/TransitionEvent"} | {f"lifecycle_msgs/srv/{name}" for name in (
     "ChangeState", "GetState", "GetAvailableStates", "GetAvailableTransitions")}
 
@@ -33,7 +35,7 @@ def need(holds: object, place: str, text: str) -> None:
 
 
 def is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e18
 
 
 def is_count(value: object) -> bool:
@@ -57,7 +59,7 @@ def read_qos(qos: object, place: str) -> dict[str, object]:
     settings = {}
     for key in SETTINGS:
         value = qos.get(key)
-        valid = is_count(value) if key == "depth" else value == "infinite" or is_number(value) if key in DURATIONS else isinstance(value, str)
+        valid = is_count(value) if key == "depth" else value == "infinite" or is_number(value) if key in DURATIONS else isinstance(value, str) and value in CHOICES[key]
         need(value is None or valid, f"{place}.{key}", f"has the invalid value {value!r}")
         settings[key] = {"value": value, "provenance": "observed"}
     return {"settings": settings}
@@ -130,7 +132,11 @@ def observed_graph(content: object) -> dict[str, object]:
             endpoints.append({"id": f"{number}.{j + 1}", "node": number, **read_endpoint(entry, f"{place}.endpoints[{j}]")})
     unattributed = [read_endpoint(item, f"unattributed[{i}]") for i, item in enumerate(part(content, "unattributed", list, "snapshot"))]
     hidden = {node["id"] for node in nodes if node["infrastructure"]}
-    connections = connect([item for item in endpoints if not item["infrastructure"] and item["node"] not in hidden])
+    used = {(item["kind"], item["name"]) for item in endpoints if not item["infrastructure"] and item["node"] not in hidden}
+    for item in endpoints:
+        # What ROS adds is drawn only when a project node uses the same name, such as a client of a lifecycle service.
+        item["drawn"] = item["node"] not in hidden and (item["kind"], item["name"]) in used
+    connections = connect([item for item in endpoints if item["drawn"]])
     for connection in connections:
         # The graph of ROS does not give the history of any endpoint, so this would mark every connection.
         connection["findings"] = [item for item in connection["findings"] if item["level"] != "incomplete" or item["compatible"] is None]
@@ -173,7 +179,6 @@ class Comparison:
         self.runtime = runtime
         self.expected = by_node([{**source[item["source"]], **item} for item in view["endpoints"]])
         self.observed = by_node(runtime["endpoints"])
-        # For each endpoint: is it in both layers, or only in one of them.
         self.states: dict[str, str] = {}
         self.same_as: dict[str, str] = {}
 
@@ -193,23 +198,28 @@ class Comparison:
             if node["name"] is None:
                 state, seen, note = "unknown", None, "its final name is unresolved"
             elif node not in alike or seen is None:
-                state, seen = "off" if node["starts"] is False else "source", None
+                state = "off" if node["starts"] is False else "source"
+                if seen:
+                    note = "another node with this name starts by default, and the observed node was compared with that one"
+                seen = None
             elif len(alike) > 1:
                 state, note = "unknown", f"{len(alike)} nodes in this launch view have this name"
                 taken[seen["id"]] = "unknown"
             else:
                 state = "matched"
+                if others := len(named[node["name"]]) - 1:
+                    note = f"{others} more in this launch view with this name, not started by default; with other arguments, the observed node can be one of them"
                 taken[seen["id"]] = "matched"
                 entries = self.endpoints(node, seen)
             for item in self.expected.get(node["id"], ()):
-                self.states.setdefault(item["id"], "source" if state == "source" else "unknown")
+                self.states.setdefault(item["id"], state if state in {"source", "off"} else "unknown")
             nodes.append({"node": node["id"], "observed": seen and seen["id"], "state": state, "note": note, "endpoints": entries})
         alone = []
         for node in self.runtime["nodes"]:
             state = taken.get(node["id"], "runtime")
             if state != "matched" and (state == "unknown" or not node["infrastructure"]):
                 alone.append({"id": node["id"], "state": state})
-                self.states.update({item["id"]: state for item in self.observed.get(node["id"], ()) if not item["infrastructure"]})
+                self.states.update({item["id"]: state for item in self.observed.get(node["id"], ()) if item["drawn"]})
         return {"nodes": nodes, "alone": alone, "states": self.states, "connections": self.connections()}
 
     def endpoints(self, node: dict[str, object], seen: dict[str, object]) -> list[dict[str, object]]:
@@ -226,30 +236,41 @@ class Comparison:
 
     def group(self, wanted: list, found: list, node: dict, seen: dict, unresolved: list) -> list[dict[str, object]]:
         """Compare the endpoints of a node with one kind, role and name."""
-        entries = []
+        pairs, all_wanted = [], wanted
         # An endpoint with fewer known values fits more partners, so it chooses last.
         for item in sorted(wanted, key=lambda item: list(values(item).values()).count(None)):
             if partner := next((other for other in found if agree(item, other)), None):
-                more = [other for other in found if other is not partner and seen["count"] > 1 and agree(item, other)]
-                entries.append(self.entry("same", [item], [partner, *more]))
+                pairs.append((item, [partner]))
                 wanted = [other for other in wanted if other is not item]
-                found = [other for other in found if other is not partner and other not in more]
+                found = [other for other in found if other is not partner]
+        # One call in source can run many times, in a loop or in another node with the same name.
+        for item, partners in pairs:
+            more = [other for other in found if agree(item, other)]
+            partners += more
+            found = [other for other in found if other not in more]
+        entries = [self.entry("same", [item], partners) for item, partners in pairs]
         if not wanted:
+            self.states.update({item["id"]: "runtime" for item in found if item["infrastructure"] and item["drawn"]})
             found = [item for item in found if not item["infrastructure"]]
+        if found and not wanted and seen["count"] > 1:
+            wanted = all_wanted
         if wanted and found:
-            several = len(wanted) > 1 or len(found) > 1
+            several = len(all_wanted) > 1 or seen["count"] > 1 or len(wanted) > 1 or len(found) > 1
             entries.append(self.entry("different", wanted, found,
                                       note="ROS does not tell which of these endpoints belong together" if several else None))
         elif wanted and seen["count"] > 1 and wanted[0]["kind"] != "topic":
             note = f"{seen['count']} running nodes have this name, and ROS gives the services and actions of only one"
             entries += [self.entry("unknown", [item], [], note=note) for item in wanted]
+        elif wanted and any(all(item[key] == wanted[0][key] for key in ("kind", "role", "name")) for item in self.runtime["unattributed"]):
+            entries += [self.entry("unknown", [item], [], note="an endpoint with this name was observed, but its node is not known") for item in wanted]
         elif wanted:
             entries += [self.entry("source", [item], []) for item in wanted]
         elif node["implementation"] is None:
             entries += [self.entry("unknown", [], [item], note="the source of this node is not known") for item in found]
         else:
             hidden = sum((item["kind"], item["role"]) == (found[0]["kind"], found[0]["role"]) for item in unresolved) if found else 0
-            note = f"it can be one of the {hidden} with an unresolved name in source" if hidden else None
+            note = f"it can be one of the {hidden} with an unresolved name in source" if hidden else \
+                "another observed endpoint with this name is the same as in source" if all_wanted else None
             entries += [self.entry("runtime", [], [item], note=note) for item in found]
         return entries
 

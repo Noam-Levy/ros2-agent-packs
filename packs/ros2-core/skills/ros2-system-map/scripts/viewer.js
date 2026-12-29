@@ -8,6 +8,7 @@ const search = byId('search'), results = byId('results');
 
 const nodes = new Map(graph.nodes.map(node => [node.id, node]));
 const endpoints = new Map(graph.endpoints.map(endpoint => [endpoint.id, endpoint]));
+for (const item of [...graph.runtime?.endpoints ?? [], ...graph.runtime?.unattributed ?? []]) item.observed = true;
 const launchViews = new Map((graph.launch_views ?? []).map(view => [view.id, view]));
 
 // Relative names connect in the root namespace, as in the graph. A private name stays private.
@@ -79,9 +80,7 @@ const kindClass = kind => `kind-${['topic', 'service', 'action'].includes(kind) 
 const outside = (url, html) => /^https?:\/\//i.test(url)
   ? `<a class="source" href="${escape(url)}" target="_blank" rel="noopener noreferrer">${html}</a>` : html;
 
-function source(place) {
-  if (!place) return snapshotLabel();
-  const {path, line, url} = place;
+function source({path, line, url}) {
   if (url) return outside(url, `${breakable(path)}:${line}`);
   const href = path.split('/').map(encodeURIComponent).join('/');
   return `<a class="source" href="${href}#L${line}">${breakable(path)}:${line}</a>`;
@@ -92,20 +91,22 @@ const nodeName = node => node.file ? `${node.name} (${node.file})` : node.name;
 
 function endpointName(item) {
   if (item.name === null) return `<span class="warn">unresolved</span> ${code(item.expression ?? item.name_expression)}`;
+  if (item.observed) return observedName(item) + layerMark(item.state);
   // A name in source is not a name in a launch view.
-  if (!item.evidence) return observedName(item) + layerMark(item.state);
   if (scene !== sourceScene && !item.written) return code(item.name);
   return select('channel', channelKey(item), item.name) + layerMark(item.state);
 }
 
 function endpointNode(item) {
-  if (item.written || !item.evidence) return launchedLink(scene.nodes.get(item.node)) + layerMark(item.state);
+  if (item.written || item.observed) return launchedLink(scene.nodes.get(item.node)) + layerMark(item.state);
   return item.node ? select('node', item.node, item.node) : '<span class="warn">no known node</span>';
 }
 
+const placeOf = item => item.observed ? snapshotLabel() : source(item.evidence);
+
 function endpointItem(item, subject) {
   const type = item.interface ? code(item.interface) : 'unknown type';
-  return `${chip(item)} ${subject(item)}<div class="meta">${type}<br>${source(item.evidence)}</div>`;
+  return `${chip(item)} ${subject(item)}<div class="meta">${type}<br>${placeOf(item)}</div>`;
 }
 
 // Details panel: a section is a function from the entity to HTML, or to '' when it has nothing to show.
@@ -243,7 +244,7 @@ function channelEndpoints(channel) {
 }
 
 const boxName = id => scene !== sourceScene ? launchedName(scene.nodes.get(id)) : id;
-const endLabel = item => boxName(item.node) + (item.evidence ? `:${item.evidence.line}` : '');
+const endLabel = item => boxName(item.node) + (item.observed ? '' : `:${item.evidence.line}`);
 
 function channelConnections(channel) {
   return section('Connections', channel.links.map(link =>
@@ -563,7 +564,7 @@ function overviewFindings() {
   const entries = level => scene.links.flatMap(link => findingsOf(link).filter(item => item.level === level).map(item =>
     `${select('connection', link.index, link.name)} <small>${escape(boxName(link.from.node))} → ${escape(boxName(link.to.node))}</small>
     <div class="meta">${item.layer ? `${title(item.layer)}: ` : ''}${escape(item.message)}</div>`));
-  const more = (items, text) => items.length ? `<details><summary>${items.length} ${text}</summary>${list(items)}</details>` : '';
+  const more = (items, text) => folded(`${items.length} ${text}`, items);
   return section('Errors: these cannot communicate', entries('error'))
     + more(entries('warning'), 'with a warning: compatible, but the QoS is not equal')
     + more(entries('incomplete'), `not established${scene.layer === 'runtime' ? '' : ' from source'}`);
@@ -605,7 +606,7 @@ function qosSettings(item) {
     return `<tr><th scope="row">${escape(name.replaceAll('_', ' '))}</th><td>${code(value)}<div class="meta">
       ${escape(provenance[origin] ?? origin)}${text}${place}</div></td></tr>`;
   });
-  return `<h3>${escape(title(item.role))} QoS</h3><p>${!item.evidence ? snapshotLabel() : item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
+  return `<h3>${escape(title(item.role))} QoS</h3><p>${item.observed ? snapshotLabel() : item.qos.expression ? code(item.qos.expression) : 'No QoS written'}</p>
     <table class="settings">${rows.join('')}</table>`;
 }
 
@@ -705,7 +706,7 @@ function choose(kind, key, {move = false} = {}) {
 const drawings = new Map([['', canvas], ...[...byId('drawings').content.children].map(item => [item.dataset.view, item])]
   .map(([id, item]) => [id, {size: item.getAttribute('viewBox').split(' ').slice(2).map(Number), parts: [...item.childNodes]}]));
 
-/** Show the source view, or the view of a launch file. A selection that the new view also has stays. */
+/** Show a layer of the source view or of a launch view. A selection that the new view also has stays. */
 function switchView(id, wanted = layer) {
   const {kind, key} = selection;
   layer = wanted === 'both' && !hasOverlay(id) ? 'static' : wanted;

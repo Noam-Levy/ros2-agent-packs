@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 
-# What the canvas says about an endpoint or a node that is not the same in both layers.
+
+# runtime.js uses the same words in the details panel.
 STATES = {"source": "not observed", "runtime": "runtime only", "unknown": "cannot be compared"}
 
 
@@ -14,21 +16,18 @@ def observed_box(node: dict[str, object], count: int, state: str) -> dict[str, o
 
 
 def shown_endpoints(runtime: dict[str, object]) -> list[dict[str, object]]:
-    return [item for item in runtime["endpoints"] if not item["infrastructure"]]
+    return [item for item in runtime["endpoints"] if item["drawn"]]
 
 
-def counts(endpoints: list[dict[str, object]]) -> dict[str, int]:
-    found: dict[str, int] = {}
-    for item in endpoints:
-        found[item["node"]] = found.get(item["node"], 0) + 1
-    return found
+def counts(endpoints: list[dict[str, object]]) -> Counter[str]:
+    return Counter(item["node"] for item in endpoints)
 
 
 def observed_drawing(runtime: dict[str, object]) -> dict[str, object]:
     """Return the observed graph as a graph to draw."""
     endpoints = shown_endpoints(runtime)
     number = counts(endpoints)
-    return {"nodes": [observed_box(node, number.get(node["id"], 0), "both") for node in runtime["nodes"] if not node["infrastructure"]],
+    return {"nodes": [observed_box(node, number[node["id"]], "both") for node in runtime["nodes"] if not node["infrastructure"]],
             "endpoints": endpoints, "connections": runtime["connections"]}
 
 
@@ -38,7 +37,7 @@ def overlay_drawing(static: dict[str, object], view: dict[str, object], runtime:
     compared = {item["node"]: item for item in comparison["nodes"]}
     number = counts(shown_endpoints(runtime))
     observed = {node["id"]: node for node in runtime["nodes"]}
-    boxes = [observed_box(observed[item["id"]], number.get(item["id"], 0), item["state"]) for item in comparison["alone"]]
+    boxes = [observed_box(observed[item["id"]], number[item["id"]], item["state"]) for item in comparison["alone"]]
     for node in static["nodes"]:
         item = compared[node["id"]]
         different = sum(entry["state"] in {"source", "runtime", "different"} for entry in item["endpoints"])

@@ -51,7 +51,7 @@ class RuntimeLayerTests(unittest.TestCase):
             click(one('#canvas [data-key="topic /r1/cmd_vel"]')); const topic = text('#details'); click(one('#details [data-select=connection]'));
             return {overview, planner, drive, renamed, on1, topic, connection: text('#details')};""")
         for part in ("Observed, with differences 3", "Expected but not observed 1/real_plan", "Runtime only 1/renamed_plan",
-                     "Not started by default, not observed 1/sim_plan", "endpoints that ROS adds, not on the canvas"):
+                     "Not started by default, not observed 1/sim_plan", "endpoints that ROS adds"):
             self.assertIn(part, result["overview"])
         self.assertIn("SettingIn sourceAt runtimereliability reliablebest_effort", result["planner"].replace("reliability ", "reliability").replace("reliability", "reliability "))
         self.assertIn("plan.py:8", result["planner"])
@@ -113,6 +113,13 @@ class RuntimeLayerTests(unittest.TestCase):
         result = self.drive("return {inputs: document.querySelectorAll('[name=layer]').length, legend: text('#legend')};", graph)
         self.assertEqual(result["inputs"], 0)
         self.assertNotIn("runtime only", result["legend"])
+
+    def test_topic_of_a_hidden_node_can_be_selected(self):
+        graph = build(SOURCES, snapshot(("/talk", 1, [endpoint("publisher", "/chatter", depth=5, history="keep_last")]), ("/_tool", 1, [endpoint("subscriber", "/chatter")]),
+                                        ("/listen", 1, [endpoint("subscriber", "/chatter")])))
+        result = self.drive("layer('runtime'); click(one('#canvas .channel')); return {title: text('#details h2'), text: text('#details')};", graph)
+        self.assertEqual(result["title"], "/chatter")
+        self.assertIn("/listen", result["text"])
 
     def test_names_from_the_snapshot_are_text(self):
         graph = build(SOURCES, snapshot(("/<img/src=x/onerror=alert(1)>", 1, [endpoint("publisher", "/<b>x", interface="<i>y")])))

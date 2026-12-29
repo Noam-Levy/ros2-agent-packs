@@ -11,7 +11,7 @@ function observedBoxes() {
 
 function runtimeScene() {
   const boxes = observedBoxes().filter(node => !node.infrastructure);
-  const items = graph.runtime.endpoints.filter(item => !item.infrastructure);
+  const items = graph.runtime.endpoints.filter(item => item.drawn);
   return {...makeScene(null, boxes, items, graph.runtime.connections), layer: 'runtime'};
 }
 
@@ -52,8 +52,8 @@ function observedLink(node) {
   return select('observed', node.id, node.name) + (node.count > 1 ? ` <small>${node.count} nodes with this name</small>` : '');
 }
 
-function observedValue(value) {
-  return value === null ? 'unknown' : code(typeof value === 'number' ? `${value} s` : value);
+function comparedValue(setting, value) {
+  return code(typeof value === 'number' && setting !== 'depth' ? `${value} s` : value);
 }
 
 // Overview
@@ -121,7 +121,7 @@ function infrastructure() {
   const reasons = [...new Set(items.map(item => item.infrastructure))].sort().map(reason =>
     `${escape(title(reason))}: ${items.filter(item => item.infrastructure === reason).length}`);
   return folded(`${counted(nodes.length, 'node')} of ROS tools, not on the canvas`, nodes.map(node => `${observedLink(node)} <small>${escape(node.infrastructure)}</small>`))
-    + folded(`${counted(items.length, 'endpoint')} that ROS adds, not on the canvas`, reasons)
+    + folded(`${counted(items.length, 'endpoint')} that ROS adds, on the canvas only when a project node uses the same name`, reasons)
     + folded(`${counted(runtime.unattributed.length, 'observed endpoint')} without a known node`, runtime.unattributed.map(item => endpointItem(item, observedName)));
 }
 
@@ -158,14 +158,14 @@ function observedMatches(node) {
 
 function endpointComparison(entry) {
   const byKey = id => scene.endpoints.find(item => item.id === id) ?? graph.runtime.endpoints.find(item => item.id === id);
-  const side = (name, ids) => ids.map(id => `${name}: ${source(byKey(id).evidence)}`);
+  const side = (name, ids) => ids.map(id => `${name}: ${placeOf(byKey(id))}`);
   const lines = [...side('In source', entry.source), ...side('At runtime', entry.observed)];
   if (entry.note) lines.push(`${escape(title(entry.note))}.`);
   if (entry.not_compared.length) lines.push(`Not compared, because one side does not give the value: ${escape(entry.not_compared.join(', ').replaceAll('_', ' '))}`);
-  const values = found => found.map(observedValue).join(' or ');
+  const values = (setting, found) => found.map(value => comparedValue(setting, value)).join(' or ');
   const label = entry.name === null ? unresolvedText({expression: byKey(entry.source[0]).expression}) : observedName(entry);
   const rows = entry.differences.map(item => `<tr><th scope="row">${escape(item.setting.replaceAll('_', ' '))}</th>
-    <td>${values(item.source)}</td><td>${values(item.observed)}</td></tr>`).join('');
+    <td>${values(item.setting, item.source)}</td><td>${values(item.setting, item.observed)}</td></tr>`).join('');
   return `${chip(entry)} ${label}<div class="meta">${lines.join('<br>')}</div>`
     + (rows && `<table class="settings"><tr><th scope="col">Setting</th><th scope="col">In source</th><th scope="col">At runtime</th></tr>${rows}</table>`);
 }
@@ -174,8 +174,8 @@ function launchedComparison(node) {
   const item = node.compared;
   if (!item) return '';
   const seen = observedById(item.observed);
-  const texts = {matched: `Observed: a running node has this full name. ${snapshotLabel()}`, source: `Not observed in the snapshot. ${snapshotLabel()}`,
-    unknown: `Cannot be compared: ${escape(item.note)}.`, off: 'Not observed, as the default arguments predict.'};
+  const texts = {matched: `Observed: a running node has this full name. ${snapshotLabel()}${item.note ? `<br>${escape(title(item.note))}.` : ''}`, source: `Not observed in the snapshot. ${snapshotLabel()}`,
+    unknown: `Cannot be compared: ${escape(item.note)}.`, off: item.note ? `Not compared: ${escape(item.note)}.` : 'Not observed, as the default arguments predict.'};
   const state = `<h3>Compared with the snapshot</h3><div class="finding${item.state === 'matched' ? '' : ' warn'}">${texts[item.state]}</div>`
     + (seen?.count > 1 ? observedState(seen) : '');
   const entries = (name, text) => section(text, item.endpoints.filter(entry => entry.state === name).map(endpointComparison));
