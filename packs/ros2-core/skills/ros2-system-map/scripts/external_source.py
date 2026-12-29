@@ -8,6 +8,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
@@ -45,6 +46,7 @@ class Tree:
     python: list[PyFile]
     cpp: list[CppFile]
     packages: set[str]  # also those with only test code
+    pin: Callable[[dict[str, object]], dict[str, object]] = lambda found: found  # gives a location for the page
 
 
 @dataclass
@@ -135,7 +137,7 @@ def check_folder(folder: Path, name: str, package: str) -> None:
 def pin_tree(tree: Tree, source: ExternalSource) -> None:
     """Mark everything in the graph of an external package, and give it ids and links of its own."""
     graph = tree.graph = map_evidence(tree.graph, source.pin)
-    prefix = source.prefix
+    prefix, tree.pin = source.prefix, source.pin
     for item in [*graph["nodes"], *graph["launch_files"], *graph["instances"], *graph["symbols"]]:
         item["external"] = True
     for file in graph["launch_files"]:

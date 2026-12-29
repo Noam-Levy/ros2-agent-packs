@@ -339,6 +339,16 @@ class CommandTests(unittest.TestCase):
             self.assertNotIn("Traceback", done.stderr)
 
 
+class LaunchViewTests(unittest.TestCase):
+    def test_view_joins_the_nodes_of_external_launch_files(self):
+        view, = builder.extract(SOURCE, FETCHED)["launch_views"]
+        self.assertEqual(view["files"], ["patrol/launch/patrol.launch.py", "external:acme_lidar/launch/lidar.launch.py"])
+        names = {node["id"]: node["name"] for node in view["nodes"]}
+        ends = [(names[item["node"]], item["name"]) for item in view["endpoints"] if item["source"].startswith("acme_lidar")]
+        self.assertEqual(ends, [("/front_lidar", "/scan"), ("/lidar", "/scan")])
+        self.assertEqual([item["name"] for item in view["connections"]], ["/scan", "/scan"])
+
+
 @unittest.skipUnless(viewer.BROWSER, "no Chrome or Chromium is installed")
 class PageTests(unittest.TestCase):
     drive = viewer.BrowserTests.drive
@@ -346,7 +356,7 @@ class PageTests(unittest.TestCase):
     def test_external_parts_are_marked_and_link_to_the_pinned_revision(self):
         result = self.drive("""const link = (kind, name) => [...document.querySelectorAll(`#details [data-select=${kind}]`)]
               .find(e => e.textContent.includes(name));
-            const node = item('node', 'acme_lidar/LidarNode');
+            openView(''); const node = item('node', 'acme_lidar/LidarNode');
             const box = node.textContent, label = node.getAttribute('aria-label');
             click(node); const details = text('#details'), hrefs = [...document.querySelectorAll('#details a')].map(e => [e.href, e.rel]);
             click(one('nav [data-select=external]')); const index = text('#details');
@@ -377,7 +387,7 @@ class PageTests(unittest.TestCase):
     def test_launch_files_and_connections_lead_to_the_external_package(self):
         result = self.drive("""const link = (kind, name) => [...document.querySelectorAll(`#details [data-select=${kind}]`)]
               .find(e => e.textContent.includes(name));
-            click(one('nav [data-select=launch]')); click(link('launch-file', 'patrol.launch.py')); const file = text('#details');
+            openView(''); click(one('nav [data-select=launch]')); click(link('launch-file', 'patrol.launch.py')); const file = text('#details');
             click(link('instance', 'front_lidar')); const instance = text('#details');
             click(item('channel', 'topic /scan')); click(link('connection', 'acme')); const connection = text('#details');
             return {file, instance, connection};""", builder.extract(SOURCE, FETCHED))

@@ -451,21 +451,30 @@ def redeclared(name: str, source: str) -> bool:
     return any(match.group(1) != "return" for match in re.finditer(pattern, CPP_CONSTANT.sub("", source)))
 
 
-def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
-    headers = [file for file in files if file.is_header]
-    all_constants = cpp_constants(headers)
-    found: list[Endpoint] = []
+class CppConstants:
+    """The texts of string constants."""
 
-    def literal_name(file: CppFile, expression: str) -> str | None:
+    def __init__(self, files: list[CppFile]) -> None:
+        self.headers = [file for file in files if file.is_header]
+        self.shared = cpp_constants(self.headers)
+        self.known: dict[object, dict[str, set[str]]] = {}
+
+    def of(self, key: object, files: list[CppFile]) -> dict[str, set[str]]:
+        if key not in self.known:
+            self.known[key] = cpp_constants(files)
+        return self.known[key]
+
+    def value(self, file: CppFile, expression: str) -> str | None:
+        """Return the text of a string literal, or of a constant that has one value in the source."""
         literal = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', expression)
         if literal:
             return literal.group(1)
         if not re.fullmatch(r"(?:\w+::)*[A-Za-z_]\w*", expression):
             return None
         name = expression.split("::")[-1]
-        package_headers = [h for h in headers if h.package == file.package]
-        own = cpp_constants([file])
-        for values in (own, cpp_constants(package_headers), all_constants):
+        package_headers = [h for h in self.headers if h.package == file.package]
+        own = self.of(file.path, [file])
+        for values in (own, self.of(file.package, package_headers), self.shared):
             if name in values:
                 if file.unread and values is not own:
                     return None
@@ -473,6 +482,12 @@ def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: Class
                 certain = len(values[name]) == 1 and not any(redeclared(name, item.source) for item in sources)
                 return next(iter(values[name])) if certain else None
         return None
+
+
+def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: ClassGraph) -> list[Endpoint]:
+    headers = [file for file in files if file.is_header]
+    constants = CppConstants(files)
+    found: list[Endpoint] = []
 
     def owner(file: CppFile, position: int, reference: str) -> str | None:
         if reference in SELF:
@@ -485,7 +500,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: dict[tuple, str], graph: Class
             interface = Expression(interface, file, position)
         if isinstance(qos, str):
             qos = Expression(qos, file, position)
-        found.append(Endpoint(file, position, kind, role, interface, expression, node, literal_name(file, expression), qos))
+        found.append(Endpoint(file, position, kind, role, interface, expression, node, constants.value(file, expression), qos))
 
     for file in files:
         included = {name.split("/")[-1] for name in re.findall(r'#\s*include\s*["<]([^">]+)[">]', file.source)}

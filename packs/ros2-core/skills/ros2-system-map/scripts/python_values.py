@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import math
-import posixpath
 
+from launch_values import Known, Tree, evaluate, literal, unresolved_argument
 from python_source import KEYWORD_ONLY, PyFile, own_statements, python_argument
 
 
@@ -50,6 +50,7 @@ class PyValues:
                         and any(alias.name == "*" for alias in item.names) for item in ast.walk(file.tree))
         self.followed: dict[ast.AST, ast.expr] = {}
         self.resolved: dict[ast.AST, tuple[object, object]] = {}
+        self.trees: dict[ast.AST, Tree] = {}
         self.find_changes()
         self.defaults: dict[str, list[ast.expr | None]] = {}
         self.active: set[str] = set()
@@ -64,6 +65,7 @@ class PyValues:
                     self.defaults.setdefault(str(self.resolve(key)[0]), []).append(None)
         # These were worked out before all defaults were known.
         self.resolved.clear()
+        self.trees.clear()
 
     def find_changes(self) -> None:
         def key(item: ast.AST) -> tuple[ast.AST, str] | None:
@@ -213,63 +215,80 @@ class PyValues:
         """Return (value, value with the default launch arguments); each is None when it is not known."""
         if item in self.resolved:
             return self.resolved[item]
-        found = self.work_out(self.follow(item))
+        tree = self.tree(item)
+        found = evaluate(tree, lambda name, _: unresolved_argument(name)).value, evaluate(tree, self.launch_default).value
         # While a default is worked out, a default that refers to itself is left out of the result.
         if item is not None and not self.active:
             self.resolved[item] = found
         return found
 
-    def work_out(self, item: ast.expr | None) -> tuple[object, object]:
+    def tree(self, item: ast.expr | None) -> Tree:
+        """Return an expression as a tree, in which launch arguments stay open."""
+        if item is None:
+            return "unknown", "None", str(self.file.path)
+        if item not in self.trees:
+            found = self.follow(item)
+            unknown = "unknown", ast.unparse(found), str(self.file.path)
+            # A name can refer to itself, for example in `a = a + b`.
+            self.trees[item] = unknown
+            self.trees[item] = self.build(found) or unknown
+        return self.trees[item]
+
+    def build(self, item: ast.expr) -> Tree | None:
+        def joined(operation: str, parts: list[ast.expr]) -> Tree | None:
+            return (operation, *map(self.tree, parts)) if parts else None
+
         if isinstance(item, ast.Constant):
-            return (constant(item.value),) * 2
+            return None if constant(item.value) is None else literal(constant(item.value))
         if isinstance(item, ast.UnaryOp) and isinstance(item.op, ast.USub) and isinstance(item.operand, ast.Constant):
             known = constant(item.operand.value)
-            return (None, None) if known is None or isinstance(known, str) else (-known, -known)
+            return None if known is None or isinstance(known, str) else literal(-known)
         if isinstance(item, (ast.List, ast.Tuple)):
-            return self.combine(item.elts, "".join)
+            return joined("join", item.elts)
         if isinstance(item, ast.BinOp) and isinstance(item.op, (ast.Add, ast.Div)):
-            join = "".join if isinstance(item.op, ast.Add) else lambda parts: posixpath.join(*parts)
-            return self.combine([item.left, item.right], join)
+            return joined("join" if isinstance(item.op, ast.Add) else "path", [item.left, item.right])
         if isinstance(item, ast.JoinedStr):
             if any(isinstance(part, ast.FormattedValue) and (part.conversion != -1 or part.format_spec)
                    for part in item.values):
-                return None, None
-            parts = [part.value if isinstance(part, ast.FormattedValue) else part for part in item.values]
+                return None
             # Formatting a substitution object does not give its value, so a default does not apply.
-            value = self.combine(parts, "".join)[0]
-            return value, value
+            return self.fixed([part.value if isinstance(part, ast.FormattedValue) else part for part in item.values])
         if not isinstance(item, ast.Call):
-            return None, None
+            return None
         name = self.name(item)
-        if name in {"LaunchConfiguration", "TextSubstitution"}:
-            value = self.resolve(python_argument(item, 0, "variable_name" if name == "LaunchConfiguration" else "text"))
-            return (None, self.launch_default(item, value[0])) if name == "LaunchConfiguration" else value
+        if name == "LaunchConfiguration":
+            default = python_argument(item, 1, "default")
+            return "argument", self.tree(python_argument(item, 0, "variable_name")), self.tree(default) if default else None
+        if name == "TextSubstitution":
+            return self.tree(python_argument(item, 0, "text"))
+        if name == "PythonExpression":
+            return joined("python", self.items(python_argument(item, 0, "expression")))
+        if name == "NotSubstitution":
+            return joined("not", item.args)
+        if name in {"EqualsSubstitution", "NotEqualsSubstitution"} and len(item.args) == 2:
+            equal = joined("equals", item.args)
+            return equal if name == "EqualsSubstitution" else ("not", equal)
         if name in SHARE_FUNCTIONS:
-            package = python_argument(item, 0, "package" if name == "FindPackageShare" else "package_name")
-            return self.combine([package], lambda parts: f"$(find-pkg-share {parts[0]})")
+            return joined("share", [python_argument(item, 0, "package" if name == "FindPackageShare" else "package_name")])
         if name in JOIN_FUNCTIONS and item.args:
-            parts = self.items(item.args[0]) if name == "PathJoinSubstitution" else item.args
-            return self.combine(parts, lambda texts: posixpath.join(*texts))
+            return joined("path", self.items(item.args[0]) if name == "PathJoinSubstitution" else item.args)
         if name == "ThisLaunchFileDir" or name == "os.path.dirname" and item.args and ast.unparse(self.follow(item.args[0])) in FILE_PATHS:
-            return "$(dirname)", "$(dirname)"
+            return literal("$(dirname)")
         if name in {"str", "pathlib.Path"} and len(item.args) == 1:
             value = self.resolve(item.args[0])[0]
-            return (str(value),) * 2 if isinstance(value, (str, int)) else (None, None)
-        return None, None
+            return literal(str(value)) if isinstance(value, (str, int)) else None
+        return None
 
-    def combine(self, parts: list[ast.expr], join) -> tuple[object, object]:
-        found = [self.resolve(part) for part in parts]
-        value, default = (join(texts) if texts and all(isinstance(text, str) for text in texts) else None
-                          for texts in zip(*found)) if found else (None, None)
-        return value, default
+    def fixed(self, parts: list[ast.expr]) -> Tree | None:
+        value = evaluate(("join", *map(self.tree, parts)), lambda name, _: unresolved_argument(name)).value
+        return None if value is None else literal(value)
 
-    def launch_default(self, call: ast.Call, name: object) -> object:
-        declared = self.defaults.get(str(name), [])
-        default = declared[0] if len(declared) == 1 else None if declared else python_argument(call, 1, "default")
-        if name is None or default is None or name in self.active:
-            return None
-        self.active.add(str(name))
+    def launch_default(self, name: str, own: Known | None) -> Known:
+        declared = self.defaults.get(name, [])
+        if name in self.active or len(declared) > 1 or declared and declared[0] is None or not declared and own is None:
+            return unresolved_argument(name)
+        self.active.add(name)
         try:
-            return self.resolve(default)[1]
+            return evaluate(self.tree(declared[0]), self.launch_default) if declared else own
         finally:
-            self.active.discard(str(name))
+            self.active.discard(name)

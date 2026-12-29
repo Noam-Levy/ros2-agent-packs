@@ -37,6 +37,8 @@ def map_evidence(item: object, change: Callable[[dict[str, object]], dict[str, o
     """Return a copy of a part of the graph with `change` applied to each file location."""
     if isinstance(item, list):
         return [map_evidence(value, change) for value in item]
+    if type(item) is tuple:
+        return tuple(map_evidence(value, change) for value in item)
     if not isinstance(item, dict):
         return item
     # A location in an external package also has a `url`; its path is not a path on this computer.
@@ -84,6 +86,7 @@ class Endpoint:
     name: str | None
     qos: Expression | None = None  # empty text when the call leaves the ROS default
     is_helper: bool = False
+    call: tuple[PyCall, ast.expr | None] | None = None  # in Python: the call and its name argument
 
 
 class ClassGraph:
