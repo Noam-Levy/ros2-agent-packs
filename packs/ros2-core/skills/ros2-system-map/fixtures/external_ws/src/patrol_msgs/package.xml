@@ -1,0 +1,5 @@
+<package format="3">
+  <name>patrol_msgs</name>
+  <version>0.1.0</version>
+  <depend>geometry_msgs</depend>
+</package>

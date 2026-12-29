@@ -1,0 +1,15 @@
+<launch>
+  <arg name="device" default="/dev/video0"/>
+  <group if="$(var enabled)">
+    <push_ros_namespace namespace="front"/>
+    <node pkg="camera" exec="camera_node" name="camera" namespace="$(var side)">
+      <remap from="image" to="image_raw"/>
+      <param name="device" value="$(var device)"/>
+      <param from="$(find-pkg-share camera)/config/camera.yaml"/>
+    </node>
+  </group>
+  <node pkg="camera" exec="calibrate"/>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="">
+    <composable_node pkg="camera" plugin="camera::Camera" name="composed"/>
+  </node_container>
+</launch>

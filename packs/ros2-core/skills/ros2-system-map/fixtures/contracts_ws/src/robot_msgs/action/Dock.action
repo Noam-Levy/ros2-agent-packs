@@ -1,0 +1,5 @@
+string dock
+---
+bool docked
+---
+float32 distance

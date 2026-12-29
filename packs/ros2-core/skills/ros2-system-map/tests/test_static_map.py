@@ -1,22 +1,20 @@
 import contextlib
-import importlib.util
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 
 SKILL_ROOT = Path(__file__).parents[1]
-SCRIPT = SKILL_ROOT / "scripts" / "build_static_map.py"
 FIXTURE = SKILL_ROOT / "fixtures" / "tiny_ws"
-spec = importlib.util.spec_from_file_location("build_static_map", SCRIPT)
-builder = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-sys.modules[spec.name] = builder
-spec.loader.exec_module(builder)
+sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+
+import build_static_map as builder  # noqa: E402
 
 
 class StaticMapTests(unittest.TestCase):
@@ -29,7 +27,7 @@ class StaticMapTests(unittest.TestCase):
         self.assertEqual({endpoint["node"] for endpoint in graph["endpoints"]},
                          {"listener/Listener", "talker/Counter", "talker/Talker"})
         self.assertEqual(len(graph["endpoints"]), 3)
-        self.assertEqual(graph["connections"][0]["topic"], "/chatter")
+        self.assertEqual(graph["connections"][0]["name"], "/chatter")
         self.assertEqual(graph["endpoints"][0]["evidence"]["line"], 6)
         self.assertEqual(graph["renderer_version"], builder.RENDERER_VERSION)
 
@@ -42,13 +40,12 @@ class StaticMapTests(unittest.TestCase):
         self.assertIn('id="graph-data" type="application/json"', first)
         self.assertNotIn("https://", first)
         self.assertNotIn("http://", first)
-        self.assertIn('role="button" tabindex="0" aria-label="Topic /chatter:', first)
-        self.assertIn("event.key==='Enter'||event.key===' '", first)
-        self.assertIn('d="M 304 148 C 374.0 148, 374.0 52, 444 52"', first)
+        self.assertIn('data-key="topic /chatter" aria-label="Topic /chatter"', first)
         embedded = first.split('<script id="graph-data" type="application/json">', 1)[1].split("</script>", 1)[0]
         self.assertEqual(json.loads(embedded), graph)
 
 NODE = "from rclpy.node import Node\n"
+CPP = "class A : public rclcpp::Node {\n%s\n};"
 
 
 def extract_sources(files):
@@ -62,7 +59,18 @@ def extract_sources(files):
 
 
 def summary(graph):
-    return {(e["node"].split("/", 1)[1], e["role"], e["topic"]) for e in graph["endpoints"]}
+    return {(e["node"].split("/", 1)[1], e["role"], e["name"]) for e in graph["endpoints"]}
+
+
+class CommandTests(unittest.TestCase):
+    def test_command_writes_a_page_with_links_relative_to_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page = Path(directory) / "out" / "map.html"
+            subprocess.run([sys.executable, str(SKILL_ROOT / "scripts" / "build_static_map.py"), str(FIXTURE), str(page)],
+                           check=True, capture_output=True)
+            embedded = page.read_text().split('type="application/json">', 1)[1].split("</script>", 1)[0]
+            for node in json.loads(embedded)["nodes"]:
+                self.assertTrue((page.parent / node["evidence"]["path"]).resolve().is_file())
 
 
 class SourceLayoutTests(unittest.TestCase):
@@ -139,7 +147,7 @@ class P(Node):
 class S(Node):
   def f(self): self.create_subscription(String, '/chat', cb, 10)
 """})
-        self.assertEqual([c["topic"] for c in graph["connections"]], ["/chat"])
+        self.assertEqual([c["name"] for c in graph["connections"]], ["/chat"])
 
     def test_private_topics_do_not_connect(self):
         graph = extract_sources({"n.py": NODE + """
@@ -168,7 +176,7 @@ class UnresolvedEndpointTests(unittest.TestCase):
 };""",
             "b.py": NODE + "class B(Node):\n  def f(self): self.create_subscription(String, self.topic, cb, 10)\n",
         })
-        self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["name"], e["name_expression"]) for e in graph["endpoints"]},
                          {(None, "topic_"), (None, '"/robot" + suffix'), (None, "self.topic")})
         self.assertEqual(graph["connections"], [])
         page = builder.render(graph)
@@ -209,7 +217,7 @@ class B(Node):
             "b.py": "def f(node): node.create_subscription(M, '/helper', cb, 10)\n",
         })
         self.assertEqual(graph["endpoints"], [])
-        self.assertEqual({(e["role"], e["topic"]) for e in graph["unattributed"]},
+        self.assertEqual({(e["role"], e["name"]) for e in graph["unattributed"]},
                          {("publisher", "/plugin"), ("subscriber", "/helper")})
         self.assertIn("2 endpoints", builder.render(graph))
 
@@ -237,7 +245,7 @@ class HelperTests(unittest.TestCase):
   pub_ = create_publisher<std_msgs::msg::String>(topic, depth);
 }""",
             "p/app.cpp": """class App : public Base { App() { addDefault("/one"); this->addPub(5, "/two"); } };
-class Mqtt { void f() { addPub(1, "/not_ros"); client.addPub(1, "/not_ros"); } };""",
+class Mqtt { void f() { addPub(1, "/not_ros"); } };""",
         })
         self.assertEqual(summary(graph), {("App", "publisher", "/one"), ("App", "publisher", "/two")})
         self.assertEqual({e["interface"] for e in graph["endpoints"]}, {"std_msgs::msg::String"})
@@ -272,7 +280,7 @@ def main():
   listen(node, '/clock')
 """,
         })
-        self.assertEqual({(e["node"].split("/")[1], e["topic"], e["interface"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["node"].split("/")[1], e["name"], e["interface"]) for e in graph["endpoints"]},
                          {("App", "/one", "String"), ("App", "/two", "Image"), ("main", "/clock", "Clock")})
 
 
@@ -340,7 +348,85 @@ def main():
         self.assertEqual(summary(graph), {("gui", "publisher", "/gui"), ("plain", "publisher", "/plain")})
 
 
-CPP = "class A : public rclcpp::Node {\n%s\n};"
+
+
+class HelperEdgeCaseTests(unittest.TestCase):
+    def names(self, files):
+        graph = extract_sources(files)
+        return sorted(str(e["name"]) for e in graph["endpoints"]), sorted(str(e["name"]) for e in graph["unattributed"])
+
+    def test_helper_with_two_topics_gives_both(self):
+        self.assertEqual(self.names({"a.cpp": CPP % """
+  A() { sync("left", "right"); }
+  void sync(std::string l, std::string r) { create_subscription<M>(l, 10, cb); create_subscription<M>(r, 10, cb); }"""}),
+                         (["left", "right"], []))
+        self.assertEqual(self.names({"a.py": NODE + """
+class A(Node):
+  def f(self): self.sync('left', 'right')
+  def sync(self, l, r): self.create_subscription(M, l, cb, 1); self.create_subscription(M, r, cb, 1)
+"""}), (["left", "right"], []))
+
+    def test_helper_called_on_an_unknown_object_stays_visible(self):
+        self.assertEqual(self.names({"a.cpp": CPP % """
+  A() { add("a"); }
+  void add(std::string topic) { create_publisher<M>(topic, 10); }""" + 'int main() { a->add("b"); }'}), (["None", "a"], []))
+        self.assertEqual(self.names({"a.py": NODE + """
+class A(Node):
+  def f(self): self.add('a')
+  def add(self, topic): self.create_publisher(M, topic, 1)
+def main(): A().add('b')
+"""}), (["None", "a"], []))
+
+    def test_free_helper_from_another_package(self):
+        self.assertEqual(self.names({
+            "p/package.xml": "<package><name>p</name></package>", "q/package.xml": "<package><name>q</name></package>",
+            "p/h.hpp": "inline void add(rclcpp::Node * n, std::string topic) { n->create_publisher<M>(topic, 1); }",
+            "p/util.py": "def add_py(node, topic): node.create_publisher(M, topic, 1)\n",
+            "q/a.cpp": CPP % 'A() { p::add(this, "chat"); }',
+            "q/b.py": NODE + "from p.util import add_py\nclass B(Node):\n  def f(self): add_py(self, 'py')\n",
+        }), (["chat", "py"], []))
+
+    def test_helper_that_changes_its_topic_is_not_followed(self):
+        self.assertEqual(self.names({"a.cpp": CPP % """
+  A() { add("chat"); }
+  void add(std::string t) { t = "robot/" + t; create_publisher<M>(t, 10); }"""}), (["None"], []))
+        self.assertEqual(self.names({"a.py": NODE + """
+class A(Node):
+  def f(self): self.add('chat')
+  def add(self, t):
+    t = 'robot/' + t
+    self.create_publisher(M, t, 1)
+"""}), (["None"], []))
+
+    def test_member_defaults_of_other_classes_do_not_resolve(self):
+        self.assertEqual(self.names({
+            "a.hpp": 'class Other { const std::string topic_ = "chat"; };',
+            "b.hpp": "class B : public rclcpp::Node { void f(); std::string topic_; };",
+            "b.cpp": 'void B::f() { get_parameter("topic", topic_); create_publisher<M>(topic_, 1); }'}), (["None"], []))
+        self.assertEqual(self.names({"a.cpp": CPP % """
+  A(std::string t) : Node("a"), topic_(t) { create_publisher<M>(topic_, 1); }
+  const std::string topic_ = "chat";"""}), (["None"], []))
+
+    def test_filter_type_comes_from_the_included_header(self):
+        files = {f"{name}.hpp": f"class {name} : public rclcpp::Node {{ {name}(); message_filters::Subscriber<{kind}> sub_; }};"
+                 for name, kind in (("A", "Image"), ("B", "Cloud"))}
+        files.update({f"{name}.cpp": f'#include "{name}.hpp"\n{name}::{name}() {{ sub_.subscribe(this, "/{name}"); }}' for name in "AB"})
+        graph = extract_sources(files)
+        self.assertEqual([(e["name"], e["interface"]) for e in graph["endpoints"]], [("/A", "Image"), ("/B", "Cloud")])
+        files["B.cpp"] = files["B.cpp"].replace('#include "B.hpp"', "")
+        self.assertEqual([e["interface"] for e in extract_sources(files)["endpoints"]], ["Image", None])
+
+    def test_local_and_temporary_image_transport(self):
+        self.assertEqual(self.names({"a.cpp": CPP % """A() {
+    auto it = std::make_shared<image_transport::ImageTransport>(shared_from_this()); it->advertise("one", 1);
+    image_transport::ImageTransport(shared_from_this()).advertise("two", 1);
+  }"""}), (["one", "two"], []))
+
+    def test_large_data_table_is_read_in_linear_time(self):
+        rows = ", ".join(["{1234, 5678}"] * 4000)
+        start = time.monotonic()
+        extract_sources({"table.hpp": f"const int T[][2] = {{ {rows} }};"})
+        self.assertLess(time.monotonic() - start, 3)
 
 
 class ReviewRegressionTests(unittest.TestCase):
@@ -357,7 +443,9 @@ class C(Node):
   def f(self): self.create_subscription(M, '/b', c, 1); self.create_publisher(M, '/c', 1)
 """}))
         width = int(re.search(r'viewBox="0 0 (\d+)', page).group(1))
-        self.assertLessEqual(max(int(x) + 280 for x in re.findall(r'<rect x="(\d+)"', page)), width)
+        boxes = re.findall(r'data-select="node".*?<rect x="(\d+)" y="\d+" width="([\d.]+)"', page)
+        self.assertEqual(len(boxes), 3)
+        self.assertLessEqual(max(int(x) + float(size) for x, size in boxes), width)
 
     def test_parallel_connections_do_not_overlap(self):
         page = builder.render(extract_sources({"n.py": NODE + """
@@ -366,8 +454,8 @@ class A(Node):
 class B(Node):
   def f(self): self.create_subscription(M, '/a', c, 1); self.create_subscription(M, '/b', c, 1)
 """}))
-        paths = re.findall(r'data-edge="\d+" d="([^"]+)"', page)
-        self.assertEqual(len(set(paths)), 2)
+        paths = re.findall(r'data-connections="\d+" d="([^"]+)"', page)
+        self.assertEqual(len(set(paths)), 4)
 
     def test_symlinked_package_is_read_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -398,7 +486,7 @@ class App(Base):
 };
 class App2 : public Base { App2() { create_publisher<M>("/cpp"); } };""",
         })
-        self.assertEqual(sorted((e["node"].split("/")[1], e["topic"], e["interface"]) for e in graph["endpoints"]),
+        self.assertEqual(sorted((e["node"].split("/")[1], e["name"], e["interface"]) for e in graph["endpoints"]),
                          [("App", "/py", "M"), ("App2", "/cpp", "M")])
 
     def test_loop_variables_do_not_take_a_constant_value(self):
@@ -439,7 +527,7 @@ class A(RosNode):
             "tree.py": "from anytree import Node\nclass Tree(Node): pass\nn = graph.create_node('call_function')\n",
         })
         self.assertEqual([n["name"] for n in graph["nodes"]], ["A"])
-        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"/one", "/two", "/three"})
+        self.assertEqual({e["name"] for e in graph["endpoints"]}, {"/one", "/two", "/three"})
 
     def test_same_class_and_helper_names_in_two_packages(self):
         graph = extract_sources({
@@ -450,7 +538,7 @@ class A(RosNode):
             "q/plain.cpp": "class B : public Other {};",
             "p/plain.cpp": "class B : public rclcpp::Node {};",
         })
-        self.assertEqual([(e["node"], e["topic"]) for e in graph["endpoints"]], [("p/A", "/a"), ("q/A", "/b")])
+        self.assertEqual([(e["node"], e["name"]) for e in graph["endpoints"]], [("p/A", "/a"), ("q/A", "/b")])
         self.assertEqual([n["id"] for n in graph["nodes"]], ["p/A", "p/B", "q/A"])
 
     def test_deeply_nested_python_file_does_not_stop_the_run(self):
@@ -498,15 +586,15 @@ if (b := rclpy.create_node('b')): b.create_publisher(M, '/b', 1)
   }
   image_transport::ImageTransport it_, jt_;
   std::shared_ptr<image_transport::ImageTransport> kt_;"""})
-        self.assertEqual({e["topic"] for e in graph["endpoints"]}, {"mine"})
-        self.assertEqual({e["topic"] for e in graph["unattributed"]}, {"theirs", "theirs_too"})
+        self.assertEqual({e["name"] for e in graph["endpoints"]}, {"mine"})
+        self.assertEqual({e["name"] for e in graph["unattributed"]}, {"theirs", "theirs_too"})
 
     def test_unpacked_python_arguments_stay_visible(self):
         graph = extract_sources({"a.py": NODE + """
 class A(Node):
   def f(self): self.create_publisher(*spec); self.create_publisher(M, **options)
 """})
-        self.assertEqual({(e["topic"], e["topic_expression"]) for e in graph["endpoints"]},
+        self.assertEqual({(e["name"], e["name_expression"]) for e in graph["endpoints"]},
                          {(None, "*spec"), (None, "**options")})
 
     def test_commented_package_name_is_ignored(self):
