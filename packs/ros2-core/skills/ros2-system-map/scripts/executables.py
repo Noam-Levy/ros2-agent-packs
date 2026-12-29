@@ -20,6 +20,7 @@ CPP_REGISTERED = re.compile(r"\b(?:RCLCPP_COMPONENTS_REGISTER_NODE|CLASS_LOADER_
 CPP_CONSTRUCTED = re.compile(
     r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)\s*>|\bnew\s+([\w:]+)|\b([\w:]+)::make_(?:shared|unique)\s*\("
     r"|(?<![\w:])((?:\w+::)*\w+)\s+\w+\s*[({;]")
+LIST_CHANGES = {"INSERT", "PREPEND", "FILTER", "TRANSFORM", "POP_BACK", "POP_FRONT"}
 SKIPPED_SOURCES = {"WIN32", "MACOSX_BUNDLE", "EXCLUDE_FROM_ALL"}
 
 
@@ -59,17 +60,23 @@ class CMakePackage:
         self.functions: dict[str, tuple[list[str], list]] = {}
         self.targets: dict[str, list[tuple[Path, int, list[Path]]]] = {}
         self.renamed: dict[str, str] = {}
+        self.branches = 0
+        self.reading: set[Path] = set()
         self.read(folder, {})
         for target, declarations in self.targets.items():
             for path, line, sources in declarations:
                 add_executable(self.renamed.get(target, target), Executable(path, line, sources))
 
-    def read(self, folder: Path, variables: dict[str, str | None]) -> None:
+    def read(self, folder: Path, variables: dict[str, str | None], parent=None) -> None:
+        """Run the file of a folder; `parent` holds the variables that PARENT_SCOPE changes."""
+        folder = Path(os.path.normpath(folder))
         file = folder / "CMakeLists.txt"
-        if file.is_file():
+        if file.is_file() and folder not in self.reading:
+            self.reading.add(folder)
             for name in ("CMAKE_CURRENT_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR"):
                 variables[name] = str(folder)
-            self.run(cmake_commands(file.read_text(errors="replace")), variables, file, 0)
+            self.run(cmake_commands(file.read_text(errors="replace")), variables, file, 0, parent)
+            self.reading.discard(folder)
 
     def expand(self, arguments: list[str], variables: dict[str, str | None]) -> list[str]:
         found = []
@@ -81,8 +88,8 @@ class CMakePackage:
             found.extend([text] if argument.startswith('"') else filter(None, text.split(";")))
         return found
 
-    def run(self, commands: list, variables: dict[str, str | None], file: Path, depth: int) -> None:
-        i, branches = 0, 0
+    def run(self, commands: list, variables: dict[str, str | None], file: Path, depth: int, parent=None) -> None:
+        i = 0
         while i < len(commands):
             name, raw, line = commands[i]
             i += 1
@@ -94,18 +101,21 @@ class CMakePackage:
                     i += 1
                 body = commands[start:i - 1]
                 if name != "foreach" and args:
-                    self.functions[args[0].lower()] = (args[1:], body)
+                    self.functions[args[0].lower()] = (name, args[1:], body)
                 elif args and depth < 20:
                     items = args[1:]
                     if items[:1] == ["IN"]:
                         items = [value for item in items[1:] if item not in {"LISTS", "ITEMS"}
                                  for value in ((variables.get(item) or "").split(";") if "LISTS" in items else [item])]
+                    outer = variables.get(args[0])
                     for item in [None] if "RANGE" in items else filter(None, items):
-                        self.run(body, {**variables, args[0]: item}, file, depth + 1)
+                        variables[args[0]] = item
+                        self.run(body, variables, file, depth + 1, parent)
+                    variables[args[0]] = outer
             elif name == "if":
-                branches += 1
+                self.branches += 1
             elif name == "endif":
-                branches -= 1
+                self.branches -= 1
             elif name == "project" and args:
                 variables.update({"PROJECT_NAME": args[0], "CMAKE_PROJECT_NAME": args[0],
                                   "PROJECT_SOURCE_DIR": str(file.parent), "CMAKE_SOURCE_DIR": str(file.parent)})
@@ -113,13 +123,20 @@ class CMakePackage:
                 stop = next((n for n, item in enumerate(args) if item in {"CACHE", "PARENT_SCOPE"}), len(args))
                 value = ";".join(args[1:stop])
                 # Every branch is read, so a value that depends on the branch is not known.
-                same = not branches or variables.get(args[0], value) == value
-                variables[args[0]] = value if same else None
+                target = variables if parent is None or "PARENT_SCOPE" not in args else parent
+                same = not self.branches or target.get(args[0], value) == value
+                target[args[0]] = value if same else None
             elif name == "list" and len(args) > 2 and args[0] == "APPEND":
                 known = variables.get(args[1], "")
-                variables[args[1]] = None if known is None else ";".join(filter(None, [known, *args[2:]]))
+                variables[args[1]] = None if known is None or self.branches else ";".join(filter(None, [known, *args[2:]]))
+            elif name == "list" and len(args) > 2 and args[0] == "REMOVE_ITEM":
+                known = variables.get(args[1])
+                variables[args[1]] = None if known is None or self.branches else ";".join(
+                    item for item in known.split(";") if item not in args[2:])
+            elif name == "list" and len(args) > 1 and args[0] in LIST_CHANGES:
+                variables[args[1]] = None
             elif name == "add_subdirectory" and args and depth < 20:
-                self.read(file.parent / args[0], dict(variables))
+                self.read(file.parent / args[0], dict(variables), variables)
             elif name in {"add_executable", "ament_auto_add_executable"} and args and not {"ALIAS", "IMPORTED"} & set(args):
                 folder = Path(variables["CMAKE_CURRENT_SOURCE_DIR"] or file.parent)
                 found = file, line, [folder / item for item in args[1:] if item not in SKIPPED_SOURCES]
@@ -142,9 +159,16 @@ class CMakePackage:
                     for script in args[1:end]:
                         self.add_executable(renamed or Path(script).name, Executable(file, line, [file.parent / script]))
             elif name in self.functions and depth < 20:
-                parameters, body = self.functions[name]
-                values = {**variables, **dict(zip(parameters, args)), "ARGN": ";".join(args[len(parameters):])}
-                self.run(body, values, file, depth + 1)
+                kind, parameters, body = self.functions[name]
+                given = {**dict(zip(parameters, args)), "ARGN": ";".join(args[len(parameters):])}
+                if kind == "function":
+                    self.run(body, {**variables, **given}, file, depth + 1, variables)
+                    continue
+                # A macro runs in the scope of its caller; only its parameters are its own.
+                outer = {key: variables.get(key) for key in given}
+                variables.update(given)
+                self.run(body, variables, file, depth + 1, parent)
+                variables.update(outer)
 
 
 class Implementations:
@@ -204,7 +228,10 @@ class Implementations:
     def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
         """Return the nodes that an executable constructs, with the place, or the reason why none is known."""
         sources = [self.sources[path] for path in (Path(os.path.normpath(path)) for path in item.sources) if path in self.sources]
+        variable = next((path.name for path in item.sources if "${" in path.name), None)
         if not sources:
+            if variable:
+                return {}, f"the source files of this executable depend on {variable}, which the map does not know"
             return {}, "no source file of this executable was read"
         nodes: dict[str, dict[str, object]] = {}
         for file in sources:
@@ -246,10 +273,11 @@ class Implementations:
 
 def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
     """Return (name, line, is a class) for what main() constructs, also through functions of the same file."""
-    functions = [(start, end, function.name) for _, start, end, function in file.functions]
+    functions = [(start, end, function.name) for _, start, end, function in file.functions
+                 if not any(first <= start < last for _, first, last, _ in file.classes)]
     reached = [item for item in functions if item[2] == "main"]
     for start, end, _ in reached:
-        called = set(re.findall(r"\b(\w+)\s*(?:<[^<>;]*>)?\s*\(", file.code[start:end]))
+        called = set(re.findall(r"(?<![\w.])(?<!->)(\w+)\s*(?:<[^<>;]*>)?\s*\(", file.code[start:end]))
         reached.extend(item for item in functions if item[2] in called and item not in reached)
     found = [(next(filter(None, match.groups())), match.start(), True) for match in CPP_CONSTRUCTED.finditer(file.code)]
     found += [(match.group(4), match.start(), False) for match in CPP_NODE_VARIABLE.finditer(file.source)]

@@ -84,7 +84,11 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
 
     def read_python(source: PyFile) -> None:
         file = launch_file(source.path)
-        PythonLaunch(source, file).read()
+        try:
+            PythonLaunch(source, file).read()
+        except RecursionError as error:
+            add_unreadable(source.path, error)
+            return
         if file.instances or any(file.record[key] for key in ("arguments", "includes", "unresolved")) \
                 or any(isinstance(item, ast.FunctionDef) and item.name == "generate_launch_description"
                        for item in source.tree.body):
@@ -96,7 +100,7 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
         if is_launch_file(source):
             read_python(source)
     for path in markup:
-        text = path.read_text(errors="replace")
+        text = path.read_text(errors="replace").lstrip("\ufeff")
         try:
             if path.suffix == ".launch" and not text.lstrip().startswith("<"):
                 read_python(PyFile(path, package_for(path, root), ast.parse(text)))
@@ -107,13 +111,12 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
             else:
                 element = parse_xml(text) if "<launch" in text else None
                 file = launch_file(path)
+            if element and element.tag == "launch":
+                read_markup(file, element)
+                found.append(file)
         except (ExpatError, SyntaxError, ValueError, RecursionError) as error:
             print(f"warning: skipped {path}: {error}", file=sys.stderr)
             add_unreadable(path, error)
-            continue
-        if element and element.tag == "launch":
-            read_markup(file, element)
-            found.append(file)
     return sorted(found, key=lambda file: str(file.record["id"]))
 
 
@@ -132,7 +135,7 @@ def extract(root: Path) -> dict[str, object]:
     unreadable: list[tuple[Path, Exception]] = []
     interfaces: dict[str, list[dict[str, object]]] = {}
     for path in source_files(root):
-        source = path.read_text(errors="replace")
+        source = path.read_text(errors="replace").lstrip("\ufeff")
         package = package_for(path, root)
         packages.add(package)
         if path.suffix in INTERFACE_SUFFIXES:

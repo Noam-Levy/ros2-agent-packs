@@ -69,7 +69,7 @@ The page labels each description as model inferred, and marks each symbol that h
 - Parameter files are linked, but their values are not read.
 - One launch action gives one instance for each place that uses it. An instance in a loop is one entry with its loop. `traced` is false when no launch description was found that uses the action.
 - Processes that may or may not be nodes, actions that a helper from another file or an unknown class creates, and elements that the script does not interpret, are listed in `launch_files[].unresolved`.
-- An executable that the build files declare more than once, for example in two branches, is not linked.
+- An executable that the build files declare more than once, for example in two branches, is not linked. The same applies when its source list depends on a CMake condition. In C++, the map follows `main()` into the free functions of its file, not into methods.
 
 ## Read and report the result
 

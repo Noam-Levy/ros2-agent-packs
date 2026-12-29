@@ -7,12 +7,13 @@ import re
 
 from launch_source import LaunchFile, Scoped, setting
 from python_source import KEYWORD_ONLY, PyFile, python_argument, unpacked_arguments
-from python_values import FUNCTIONS, PyValues
+from python_values import FUNCTIONS, PyValues, from_launch
 
 
 # Action name -> the argument that lists the actions or components inside it.
 CONTAINERS = {"LaunchDescription": (0, "initial_entities"), "GroupAction": (0, "actions"),
-              "TimerAction": (KEYWORD_ONLY, "actions"), "RosTimer": (KEYWORD_ONLY, "actions"), "LoadComposableNodes": (KEYWORD_ONLY, "composable_node_descriptions"),
+              "TimerAction": (KEYWORD_ONLY, "actions"), "RosTimer": (KEYWORD_ONLY, "actions"),
+              "LoadComposableNodes": (KEYWORD_ONLY, "composable_node_descriptions"),
               "ComposableNodeContainer": (KEYWORD_ONLY, "composable_node_descriptions")}
 INSTANCES = {"Node": "node", "LifecycleNode": "node", "ComposableNodeContainer": "container",
              "ComposableNode": "component", "ComposableLifecycleNode": "component"}
@@ -21,6 +22,7 @@ SCOPED = {*NAMESPACES, "SetRemap", "SetParameter", "SetParametersFromFile", "Set
 PROCESSES = {"ExecuteProcess", "ExecuteLocal"}
 # Launch calls that can start the actions in their arguments. Other launch calls only refer to an action.
 STARTERS = re.compile(r"RegisterEventHandler|OpaqueFunction|On[A-Z]\w*")
+STARTED = re.compile(r"event_handler|function|entities|on_\w+")  # their arguments that hold or return actions
 # The launch_ros names before ROS 2 Foxy.
 OLD_KEYWORDS = {name: f"node_{name}" for name in ("executable", "name", "namespace", "plugin")}
 EXITS = (ast.Return, ast.Continue, ast.Break, ast.Raise)
@@ -31,33 +33,39 @@ def is_launch_file(file: PyFile) -> bool:
     return any(map(from_launch, file.imports.values()))
 
 
-def from_launch(name: str) -> bool:
-    return name.split(".")[0] in {"launch", "launch_ros"}
+def can_exit(item: ast.AST, in_loop: bool = False) -> bool:
+    """Return whether a statement can end the function, or the loop around the statement."""
+    if isinstance(item, (*FUNCTIONS, ast.ClassDef)):
+        return False
+    if isinstance(item, ast.Return) or isinstance(item, (ast.Continue, ast.Break)) and not in_loop:
+        return True
+    in_loop = in_loop or isinstance(item, (ast.For, ast.AsyncFor, ast.While))
+    return any(can_exit(child, in_loop) for child in ast.iter_child_nodes(item))
+
+
+def passed(statement: ast.stmt) -> list[str]:
+    """Return the conditions under which the program continues after a statement."""
+    if isinstance(statement, ast.If):
+        test = ast.unparse(statement.test)
+        if isinstance(statement.body[-1], EXITS):
+            return [f"if not ({test})", *(text for inner in statement.orelse for text in passed(inner))]
+        if statement.orelse and isinstance(statement.orelse[-1], EXITS):
+            return [f"if {test}", *(text for inner in statement.body for text in passed(inner))]
+    if isinstance(statement, EXITS) or not can_exit(statement):
+        return []
+    return [f"if no earlier exit in: {ast.unparse(statement).splitlines()[0]}"]
 
 
 def earlier_exits(item: ast.AST, parent: ast.AST) -> list[str]:
     """Return the conditions under which the statements before an item let the program reach it, last one first."""
     block = next((block for name in ("body", "orelse", "finalbody")
                   if isinstance(block := getattr(parent, name, None), list) and item in block), [])
-    found = []
-    for statement in block[:block.index(item)] if block else ():
-        if isinstance(statement, ast.If):
-            test = ast.unparse(statement.test)
-            if isinstance(statement.body[-1], EXITS):
-                found.append(f"if not ({test})")
-            elif statement.orelse and isinstance(statement.orelse[-1], EXITS):
-                found.append(f"if {test}")
-            elif any(isinstance(inner, ast.Return) for inner in ast.walk(statement)):
-                found.append(f"if no earlier return under if {test}")
-    return found[::-1]
+    return [text for statement in block[:block.index(item)] for text in passed(statement)][::-1] if block else []
 
 
 class PythonLaunch:
     def __init__(self, source: PyFile, file: LaunchFile) -> None:
         self.file, self.values = file, PyValues(source)
-        modules = [item.module or "" for item in ast.walk(source.tree)
-                   if isinstance(item, ast.ImportFrom) and any(alias.name == "*" for alias in item.names)]
-        self.star = any(map(from_launch, modules))
         self.imported = {local for local, full in source.imports.items() if from_launch(full)}
         self.tree = source.tree
         # Call -> the places that use it: (container, actions before it, expressions that lead to it).
@@ -69,7 +77,7 @@ class PythonLaunch:
             return None
         name = self.values.name(item)
         first = ast.unparse(item.func).split(".")[0]
-        return name if name in KNOWN | {"DeclareLaunchArgument"} and (self.star or first in self.imported) else None
+        return name if name in KNOWN | {"DeclareLaunchArgument"} and (self.values.star or first in self.imported) else None
 
     def text(self, item: ast.expr | None) -> dict[str, object] | None:
         if item is None:
@@ -103,23 +111,18 @@ class PythonLaunch:
                 yield from self.reach(value, sites, seen)
                 yield from self.added(item, sites, seen)
         elif not isinstance(item, (ast.Lambda, ast.Attribute)) and not self.refers(item):
+            if self.starts(item):
+                sites += (item,)
             for child in ast.iter_child_nodes(item):
                 # The target of an event handler is started somewhere else.
                 if not (isinstance(child, ast.keyword) and re.match("target_|condition$", child.arg or "")):
                     yield from self.reach(child, sites, seen)
 
-    def is_launch_call(self, item: ast.AST) -> bool:
-        if not isinstance(item, ast.Call):
-            return False
-        if self.values.file.full_name(item.func).startswith("launch"):
-            return True
-        # With a star import, a class that this file does not define can only come from launch.
-        name = item.func
-        return self.star and isinstance(name, ast.Name) and name.id[0].isupper() \
-            and name.id not in self.values.file.imports and self.values.binding(name) is None
-
     def refers(self, item: ast.AST) -> bool:
-        return self.is_launch_call(item) and not STARTERS.fullmatch(self.values.name(item).split(".")[-1])
+        return self.values.is_launch_call(item) and not self.starts(item)
+
+    def starts(self, item: ast.AST) -> bool:
+        return self.values.is_launch_call(item) and bool(STARTERS.fullmatch(self.values.name(item).split(".")[-1]))
 
     def added(self, name: ast.Name, sites: tuple, seen: frozenset):
         """Yield the actions that later statements add to the list or launch description in a variable."""
@@ -134,6 +137,8 @@ class PythonLaunch:
             if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) \
                     and item.func.attr in {"append", "extend", "add_action", "add_entity"}:
                 target, added = item.func.value, item.args
+            elif isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) and item.func.attr == "insert":
+                target, added = item.func.value, item.args[1:]
             elif isinstance(item, ast.AugAssign):
                 target, added = item.target, [item.value]
             else:
@@ -144,17 +149,27 @@ class PythonLaunch:
 
     def unknown(self, item: ast.AST | None, seen: frozenset = frozenset()):
         """Yield the parts of an action list that can hold actions which the map does not see."""
-        if item is None or item in seen or isinstance(item, (ast.Constant, ast.Dict)) or self.is_launch_call(item):
+        if item is None or item in seen or isinstance(item, (ast.Constant, ast.Dict)):
             return
         seen |= {item}
+        if self.values.is_launch_call(item):
+            if self.starts(item):
+                for part in [*item.args[:1], *(part.value for part in item.keywords if STARTED.fullmatch(part.arg or ""))]:
+                    yield from self.unknown(part, seen)
+            return
         if isinstance(item, ast.Name) and (found := self.values.binding(item)):
             statement, value = found
             if isinstance(statement, (ast.For, ast.comprehension)):
                 value = statement.iter
+            if isinstance(statement, FUNCTIONS[:2]) and statement.name == item.id:
+                for inner in ast.walk(statement):
+                    if isinstance(inner, ast.Return):
+                        yield from self.unknown(inner.value, seen)
+                return
             yield from self.unknown(value, seen) if value else [item]
-            for _, added in self.additions(item):
-                for argument in added:
-                    yield from self.unknown(argument, seen)
+            yield from self.unknown_additions(item, seen)
+        elif isinstance(item, ast.Lambda):
+            yield from self.unknown(item.body, seen)
         elif isinstance(item, (ast.List, ast.Tuple, ast.BinOp, ast.Starred, ast.IfExp, ast.ListComp)):
             parts = [item.body, item.orelse] if isinstance(item, ast.IfExp) else [item.elt] \
                 if isinstance(item, ast.ListComp) else ast.iter_child_nodes(item)
@@ -163,6 +178,15 @@ class PythonLaunch:
                     yield from self.unknown(part, seen)
         elif not any(self.reach(item)):
             yield item
+
+    def unknown_additions(self, name: ast.Name, seen: frozenset = frozenset()):
+        for item, added in self.additions(name):
+            for argument in added:
+                yield from self.unknown(argument, seen)
+                # An inserted scoped action applies to entries that come before it in the source.
+                if isinstance(item, ast.Call) and item.func.attr == "insert" \
+                        and any(self.action(call) in SCOPED for call, _ in self.reach(argument)):
+                    yield item
 
     def find_uses(self) -> None:
         def use(container: ast.Call | None, found) -> None:
@@ -183,10 +207,10 @@ class PythonLaunch:
                     self.file.unresolved("this group can also change later actions, which the map does not follow",
                                          ast.unparse(item), item.lineno)
                 assigned = self.values.parent[item]
-                if name == "LaunchDescription" and isinstance(assigned, ast.Assign) and isinstance(assigned.targets[0], ast.Name):
-                    found.extend(self.added(assigned.targets[0], (), frozenset()))
-                    unknown += [part for _, added in self.additions(assigned.targets[0])
-                                for argument in added for part in self.unknown(argument)]
+                target = assigned.targets[0] if isinstance(assigned, ast.Assign) else getattr(assigned, "target", None)
+                if name == "LaunchDescription" and isinstance(target, ast.Name):
+                    found.extend(self.added(target, (), frozenset()))
+                    unknown.extend(self.unknown_additions(target))
                 use(item, found)
             elif isinstance(item, ast.Return) and isinstance(self.values.follow(item.value), ast.List):
                 use(None, self.reach(item.value))
@@ -222,6 +246,12 @@ class PythonLaunch:
                     inside = child is parent.body if isinstance(parent, ast.IfExp) else child in parent.body
                     test = ast.unparse(parent.test)
                     outer_conditions.append(f"if {test}" if inside else f"if not ({test})")
+                elif isinstance(parent, ast.ExceptHandler):
+                    outer_conditions.append(f"except {ast.unparse(parent.type)}" if parent.type else "except")
+                elif type(parent).__name__ == "match_case" and child in parent.body:
+                    subject = ast.unparse(self.values.parent[parent].subject)
+                    guard = f" if {ast.unparse(parent.guard)}" if parent.guard else ""
+                    outer_conditions.append(f"match {subject}: case {ast.unparse(parent.pattern)}{guard}")
                 elif isinstance(parent, ast.While):
                     outer_loops.append(f"while {ast.unparse(parent.test)}")
                 elif isinstance(parent, ast.For) and not (bound and bound[0] is parent):
@@ -239,7 +269,7 @@ class PythonLaunch:
 
     def circumstances(self, call: ast.Call, containers: list, path) -> tuple[list[str], list[str]]:
         conditions, loops = self.guards([*containers, *path, call])
-        for item in [*containers, call]:
+        for item in filter(self.values.is_launch_call, [*containers, *path, call]):
             condition = python_argument(item, KEYWORD_ONLY, "condition")
             if condition and (text := ast.unparse(self.values.follow(condition))) not in conditions:
                 conditions.append(text)
@@ -257,9 +287,16 @@ class PythonLaunch:
 
     def parameter_value(self, item: ast.expr) -> dict[str, object]:
         found = self.values.follow(item)
-        if isinstance(found, (ast.List, ast.Tuple)) and found.elts and all(isinstance(e, ast.Constant) for e in found.elts):
-            return setting([e.value for e in found.elts], None, ast.unparse(found))
-        return self.text(item)
+        elements = self.values.items(item)
+        # ROS joins a list that holds a substitution to one text; every other list is an array.
+        if not self.is_list(found) or any(isinstance(self.values.follow(element), ast.Call) for element in elements):
+            return self.text(item)
+        known = [None if self.is_list(element) else self.values.resolve(element)[0] for element in elements]
+        return setting(None if None in known else known, None, ast.unparse(found))
+
+    def is_list(self, item: ast.expr | None) -> bool:
+        found = self.values.follow(item)
+        return isinstance(found, (ast.List, ast.Tuple)) or isinstance(found, ast.BinOp) and self.is_list(found.left)
 
     def parameters(self, item: ast.expr | None) -> list[dict[str, object]]:
         found = []
@@ -345,7 +382,8 @@ class PythonLaunch:
         program = self.values.follow(command[0]) if command else None
         if isinstance(program, ast.Call) and self.values.name(program) == "ExecutableInPackage":
             return python_argument(program, 1, "package"), python_argument(program, 0, "executable")
-        if len(command) > 3 and [self.values.resolve(item)[0] for item in command[:2]] == ["ros2", "run"]:
+        if len(command) > 3 and [self.values.resolve(item)[0] for item in command[:2]] == ["ros2", "run"] \
+                and not str(self.values.resolve(command[2])[0]).startswith("-"):
             return command[2], command[3]
         return None, None
 

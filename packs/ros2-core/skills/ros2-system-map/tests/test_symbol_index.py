@@ -112,6 +112,8 @@ class Planner {
   virtual ~Planner() = default;
   virtual std::function<void(int)> plan(
     const Pose & start, int limit = 3) const = 0;
+  virtual void fill(std::vector<int> v = {}) = 0;
+  void stop() override = 0;
   void run() { plan(1); int left = 0; }
   struct Inner { virtual bool operator()(int x) = 0; };
 };
@@ -119,7 +121,7 @@ class Planner {
 """)
         found = {s["name"]: s for s in graph["symbols"]}
         self.assertEqual(sorted(found), ["n::Planner", "n::Planner::Inner", "n::Planner::Inner::operator()",
-                                         "n::Planner::plan", "n::Planner::run"])
+                                         "n::Planner::fill", "n::Planner::plan", "n::Planner::run", "n::Planner::stop"])
         plan = found["n::Planner::plan"]
         self.assertEqual((plan["kind"], plan["parent"], plan["evidence"]["line"], plan["end_line"]),
                          ("method", found["n::Planner"]["id"], 5, 6))

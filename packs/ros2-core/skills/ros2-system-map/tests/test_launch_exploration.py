@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -282,13 +283,20 @@ def generate_launch_description():
 
     def test_changed_containers_are_not_proven(self):
         for change in ("params['ctl']['gain'] = 2", "alias = params; alias['a'] = 2", "tweak(params)",
-                       "params['ctl'].update(x=1)"):
+                       "params['ctl'].update(x=1)", "ctl = params['ctl']; ctl['gain'] = 2",
+                       "for key in params: params[key]['gain'] = 2", "for value in [params]: value['ctl'] = 2"):
             node = self.one(f"""
     params = {{'ctl': {{'gain': 1}}}}
     {change}
     return LaunchDescription([Node(package='p', executable='n', parameters=[params])])
 """)
             self.assertEqual([(p["kind"], p["expression"]) for p in node["parameters"]], [("unresolved", "params")], change)
+        node = self.one("""
+    params = other = {'a': 1}
+    other['a'] = 2
+    return LaunchDescription([Node(package='p', executable='n', parameters=[params])])
+""")
+        self.assertEqual(node["parameters"][0]["kind"], "unresolved")
         node = self.one("""
     name = 'a'
     def change():
@@ -375,6 +383,133 @@ def generate_launch_description():
         self.assertEqual(self.implementations(**{
             "p/CMakeLists.txt": cmake, "p/main.cpp": node.format("Foo") + node.format("Bar")
             + "void unused() { Bar b; } void run() { Foo f; } int main() { run(); }"})[0], ["p/Foo"])
+
+    def test_unusual_input_does_not_stop_the_map(self):
+        node = self.one("""
+    d = 'x'
+    with tempfile.TemporaryDirectory() as d:
+        return LaunchDescription([Node(package='p', executable='n', name=d, namespace=os.path.dirname(p='a'), parameters=[
+            {'b': [b'a'], 'yaw': -1.5, 'far': 1e999, 'text': '\\ud83d', 'list': [-1.0, 2]}])])
+""")
+        self.assertIsNone(node["name"]["value"])
+        self.assertEqual([p["value"]["value"] for p in node["parameters"]], [None, -1.5, None, None, [-1.0, 2]])
+        deep = extract_sources({**PACKAGE, "p/a.launch.xml": "<launch>" + "<group>" * 1200 + "</group>" * 1200 + "</launch>",
+                                "p/b.launch.py": "from launch import LaunchDescription\nx = " + "+".join(["'a'"] * 600)
+                                + "\ndef generate_launch_description():\n    return LaunchDescription([x])\n",
+                                "p/c.launch.yaml": "\ufefflaunch:\n- node:\n    pkg: p\n    exec: n\n",
+                                "p/CMakeLists.txt": "add_subdirectory(. sub)"})
+        self.assertEqual(len(deep["launch_files"]), 3)
+        self.assertEqual(len(deep["instances"]), 1)
+
+    def test_long_chains_of_assignments_are_fast(self):
+        steps = "".join(f"    x{n} = x{n - 1} + 'b'\n    ps = ps + [{{'k{n}': 1}}]\n" for n in range(1, 40))
+        start = time.monotonic()
+        node = self.one(f"""
+    x0, ps = '', []
+    x0 = 'a'
+    ps = []
+{steps}
+    return LaunchDescription([Node(package='p', executable='n', name=x39, parameters=ps)])
+""")
+        self.assertEqual((node["name"]["value"], len(node["parameters"])), ("a" + "b" * 39, 39))
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_helpers_of_other_files_are_unresolved_everywhere(self):
+        graph = python_launch("""
+from launch_utils import make_nodes, setup, mk
+def generate_launch_description():
+    late = []
+    late.insert(0, mk('late'))
+    ld: LaunchDescription = LaunchDescription()
+    ld.add_action(PushRosNamespace('r'))
+    ld.add_action(mk('typed'))
+    ld.add_action(Node(package='p', executable='n'))
+    ld.add_action(GroupAction([make_nodes(), *late, OpaqueFunction(function=setup),
+        RegisterEventHandler(OnProcessExit(target_action=x, on_exit=mk('exit')))]))
+    return ld
+""")
+        found = [u["expression"] for u in graph["launch_files"][0]["unresolved"]]
+        self.assertEqual(sorted(found), ["make_nodes()", "mk('exit')", "mk('late')", "mk('typed')", "setup"])
+        node, = graph["instances"]
+        self.assertEqual((node["traced"], values(node["pushed_namespaces"])), (True, ["r"]))
+
+    def test_every_condition_on_the_way_to_a_node_is_kept(self):
+        graph = python_launch("""
+def launch_robot():
+    return GroupAction([Node(package='p', executable='robot')])
+def setup(context):
+    return [Node(package='p', executable='opaque')]
+def generate_launch_description():
+    ld = LaunchDescription()
+    if sim:
+        ld.add_action(launch_robot())
+    ld.add_action(OpaqueFunction(function=setup, condition=IfCondition(q)))
+    ld.add_action(RegisterEventHandler(OnProcessExit(on_exit=[Node(package='p', executable='event')]), condition=IfCondition(r)))
+    try:
+        pass
+    except ImportError:
+        ld.add_action(Node(package='p', executable='except'))
+    if a:
+        return LaunchDescription()
+    elif b:
+        return LaunchDescription()
+    for x in y:
+        if x:
+            return LaunchDescription()
+    ld.add_action(Node(package='p', executable='last'))
+    return ld
+""")
+        found = {i["executable"]["value"]: i["conditions"] for i in graph["instances"]}
+        self.assertEqual(found, {
+            "robot": ["if sim"], "opaque": ["IfCondition(q)"], "event": ["IfCondition(r)"], "except": ["except ImportError"],
+            "last": ["if not (a)", "if not (b)", "if no earlier exit in: for x in y:"]})
+
+    def test_arrays_and_imports_are_not_joined_or_guessed(self):
+        node = self.one("""
+    try:
+        from cfg import PKG
+    except ImportError:
+        PKG = 'fallback'
+    A = 'a'
+    return LaunchDescription([Node(package=PKG, executable='n', parameters=[
+        {'names': [A, 'b'], 'more': ['c'] + [A], 'open': [A, other], 'joined': [A, LaunchConfiguration('x', default='y')]}])])
+""")
+        self.assertIsNone(node["package"]["value"])
+        self.assertEqual([(p["value"]["value"], p["value"]["default"]) for p in node["parameters"]],
+                         [(["a", "b"], None), (["c", "a"], None), (None, None), (None, "ay")])
+
+    def test_star_import_does_not_change_a_parameter_list(self):
+        graph = extract_sources({**PACKAGE, "p/a.launch.py": """
+from launch import *
+from launch_ros.actions import *
+ps = [{'a': 1}]
+def generate_launch_description():
+    return LaunchDescription([Node(package='p', executable='n', parameters=ps)])
+"""})
+        self.assertEqual(graph["instances"][0]["parameters"][0]["value"]["value"], 1)
+
+    def test_sources_that_depend_on_cmake_flow(self):
+        node = "class {0} : public rclcpp::Node {{}}; int main() {{ {0} x; }}"
+        sources = {"p/a.cpp": node.format("A"), "p/b.cpp": node.format("B")}
+        for cmake, expected in (
+                ("if(SIM)\nlist(APPEND S a.cpp)\nelse()\nlist(APPEND S b.cpp)\nendif()", []),
+                ("set(S a.cpp)\nforeach(x b.cpp)\nset(S ${x})\nendforeach()", ["p/B"]),
+                ("foreach(x a b)\nlist(APPEND S ${x}.cpp)\nendforeach()", ["p/A", "p/B"]),
+                ("set(S a.cpp)\nmacro(m)\nset(S b.cpp)\nendmacro()\nm()", ["p/B"]),
+                ("set(S a.cpp)\nfunction(m)\nset(S b.cpp)\nendfunction()\nm()", ["p/A"]),
+                ("set(S a.cpp)\nfunction(m)\nset(S b.cpp PARENT_SCOPE)\nendfunction()\nm()", ["p/B"]),
+                ("set(S a.cpp b.cpp)\nlist(REMOVE_ITEM S a.cpp)", ["p/B"])):
+            found, note = self.implementations(**sources, **{"p/CMakeLists.txt": cmake + "\nadd_executable(n ${S})"})
+            self.assertEqual(found, expected, cmake)
+        note = self.implementations(**sources, **{"p/CMakeLists.txt": "add_executable(n ${S})"})[1]
+        self.assertIn("${S}", note)
+
+    def test_method_of_another_type_does_not_start_a_node(self):
+        node = "class {0} : public rclcpp::Node {{}};\n"
+        found, _ = self.implementations(**{"p/CMakeLists.txt": "add_executable(n main.cpp)", "p/main.cpp":
+            node.format("A") + node.format("B") + "struct H { void run(); }; void H::run() { B b; }\n"
+            "int main() { A a; Other x; x.run(); }"})
+        self.assertEqual(found, ["p/A"])
 
 
 if __name__ == "__main__":

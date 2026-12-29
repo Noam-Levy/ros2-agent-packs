@@ -18,7 +18,6 @@ CPP_OPERATOR = re.compile(r"\boperator\s*(?:\(\s*\)|\[\s*\]|\"\"\s*\w+|[^\s\w(]+
 CPP_SCOPE = r"((?:\w+\s*(?:<[^<>]*>)?\s*::\s*)*)"
 CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?:<[\w:\s,*&]*>)?\s*(?=\()")
 CPP_CREATED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)|\bnew\s+([\w:]+)")
-CPP_PURE_VIRTUAL = re.compile(r"\bvirtual\b([^;{}]*\)[^;{}()]*)=\s*0\s*;")
 CPP_BEFORE_CALL = {"return", "co_return", "co_await", "co_yield", "throw", "else", "do", "case", "new", "and", "or", "not"}
 
 
@@ -121,13 +120,21 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
         if symbol:
             found.append(symbol)
         stack.append((end, symbol))
-    for match in CPP_PURE_VIRTUAL.finditer(code):
-        named = re.search(rf"({CPP_OPERATOR.pattern}|(?:~\s*)?\b\w+)\s*\(", without_templates(match.group(1)))
+    for match in re.finditer(r"=\s*0\s*;", code):
+        begin = max(code.rfind(mark, 0, match.start()) for mark in ";{}")
+        # A brace after `=` is a default argument, not the end of the statement before.
+        while begin > 0 and code[begin] == "}" and (first := code.rfind("{", 0, begin)) > 0 \
+                and re.search(r"=\s*$", code[max(0, first - 20):first]):
+            begin = max(code.rfind(mark, 0, first) for mark in ";{}")
+        declared = code[begin + 1:match.start()]
+        if not re.search(r"\b(?:virtual|override|final)\b", declared):
+            continue
+        named = re.search(rf"({CPP_OPERATOR.pattern}|(?:~\s*)?\b\w+)\s*\(", without_templates(declared))
         around = [item for item in classes if item[0] <= match.start() < item[1]]
         if named and around:
             outer = max(around, key=lambda item: item[0])[2]
             name = re.sub(r"\s+", " ", named.group(1)).replace("~ ", "~")
-            position = match.start(1) + named.end(1) - 1
+            position = begin + named.end(1)
             found.append(Symbol(file, "method", name, f"{outer.qualified}::{name}", find_line(code, position),
                                 find_line(code, match.end() - 1), parent=outer, body=(match.end(), match.end())))
     return found
