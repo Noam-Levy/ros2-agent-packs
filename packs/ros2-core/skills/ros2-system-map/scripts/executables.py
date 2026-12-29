@@ -5,10 +5,10 @@ from __future__ import annotations
 import ast
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from cpp_names import CppNames, NodeName, no_name
+from cpp_names import NO_ARGUMENTS, CppNames, NodeName, no_name
 from cpp_names import Place as CppPlace
 from cpp_source import CppFile, arguments, find_line
 from python_names import Place, PyNames
@@ -271,12 +271,28 @@ class Implementations:
             elif is_class:
                 opening = re.compile(r"[^(){};]*(?=[({])").match(file.code, place)
                 given = arguments(file.code, file.source, opening.end()) if opening else None
-                names.append(self.cpp_names.node_name(key, [self.cpp_names.tree(text, CppPlace(file, place, None))
-                                                            for text in (given[0] if given else ())]))
+                texts = given[0] if given else []
+                called = self.cpp_names.node_name(key, [self.cpp_names.tree(text, CppPlace(file, place, None)) for text in texts])
+                names.append(self.cpp_names.with_options(called, file, texts))
             else:
                 names.append(self.cpp_names.created(file, place, name))
+            if not isinstance(file, PyFile) and NO_ARGUMENTS.search(file.code):
+                names[-1] = replace(names[-1], has_own_arguments=True)
         same = names and all(name == names[0] for name in names)
         return names[0] if same else no_name("the executable gives this node different names", node)
+
+    def bases(self, node: str) -> list[tuple[str, set[str]]]:
+        """Return the base classes of a node that are nodes, with the functions that the node replaces in each of them."""
+        key = next(key for key, value in self.node_ids.items() if value == node)
+        names = self.python_names if key[0].suffix == ".py" else self.cpp_names
+        found, pending = [], [(key, set())]
+        for current, replaced in pending:
+            replaced = replaced | names.methods(current)
+            for parent in names.graph.parents(current):
+                if parent in self.node_ids and parent not in [item for item, _ in pending]:
+                    pending.append((parent, replaced))
+                    found.append((self.node_ids[parent], replaced))
+        return found
 
     def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
         """Return the nodes that an executable constructs, with the place, or the reason why none is known."""

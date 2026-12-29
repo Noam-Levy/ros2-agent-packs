@@ -70,7 +70,7 @@ def read_parameters(source: str) -> dict[str, dict[str, FileValue]]:
         if not written:
             path.append((indent, key))
             continue
-        if key == "<<" or written.startswith("*"):
+        if key == "<<" or written.startswith("*") or re.match(r"\{\s*[^}\s]", written):
             raise UnsupportedYaml
         start = keys.index("ros__parameters")
         values = found.setdefault(full_key(keys[:start]), {})

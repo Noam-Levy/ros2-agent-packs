@@ -153,6 +153,8 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 - `name` is the final name. It is `null` when source does not decide it; then `expression` and `reason` say what is missing. `origin` says whether the launch file or the code gives the node name.
 - Each endpoint names its `source` endpoint, which has the evidence, interface, and QoS. `steps` lists the parameter and the remapping that lead to the final name. A parameter value comes from the launch file, from a parameter file, or from the default in the code. The values of a parameter file that a helper such as `RewrittenYaml` changes are not certain, so a name that uses them stays unresolved, with the value in the file as a hint.
 - `starts` is `true`, `false` when the default arguments make a condition false, or `null` when source does not decide it. A node with `false` stays visible without connections. A connection with a `null` node is `conditional`. Nodes with opposite conditions are not connected.
+- The endpoints of a node include those that its base classes in the source root create. Endpoints of a sub-node are in `unattributed`.
+- A component keeps the names from the launch file only when its constructor passes the node options on. A parameter keeps the value from the launch file only when the code declares it and does not set it again. Otherwise the name stays unresolved.
 - An instance in a loop is one entry. A node that another node creates at runtime, such as a costmap, is not in the view.
 - ROS 2 Humble does not apply a remapping of an action name; it remaps only the topics and services of the action. The view does the same.
 

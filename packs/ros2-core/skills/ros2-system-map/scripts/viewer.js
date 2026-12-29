@@ -461,7 +461,7 @@ function launchedEndpoints(node) {
   return section('Endpoints', own.map(item => endpointItem(item, endpointName)
     + `<div class="meta">In source: ${code(item.written.name ?? item.written.name_expression)}
       ${[...item.steps.map(stepText), ...(item.reason ? [`Unresolved: ${escape(item.reason)}`] : [])].map(text => `<br>${text}`).join('')}</div>`))
-    || '<p>No endpoints found in source.</p>';
+    || '<p>The map found no endpoints of this node in source.</p>';
 }
 
 function launchFileView(file) {

@@ -16,6 +16,7 @@ from external_source import Tree
 from launch_source import DIRNAME, SHARE, Guard, Step
 from launch_values import TRUTH, Known, evaluate, hidden, joined, unresolved_argument
 from node_names import ROOT, NodeIdentity, Parameters, Rule, Setting, inside, nested
+from parameter_file import scalar
 from ros_source import evidence
 
 
@@ -30,7 +31,20 @@ class Condition:
     holds: bool | None
 
     def excludes(self, other: Condition) -> bool:
-        return self.key == (other.key[0], not other.key[1])
+        """Tell whether the two conditions can never hold together."""
+        if self.key == (other.key[0], not other.key[1]):
+            return True
+        own, others = self.comparison(), other.comparison()
+        if not own or not others or own[0] != others[0]:
+            return False
+        return own[2] is not others[2] if own[1] == others[1] else not own[2] and not others[2]
+
+    def comparison(self) -> tuple[str, str, bool] | None:
+        """Return (left side, text, is not equal) when the condition compares something with a text."""
+        if match := re.fullmatch(r"\$\(equals (.+) ([^\s$()\0]+)\)", self.key[0]):
+            return match.group(1), match.group(2), self.key[1]
+        match = re.fullmatch(r"\0python\0\s*(['\"]?)([^'\"=!<>]+)\1\s*([=!])=\s*(['\"])([^'\"\0$]*)\4\s*", self.key[0])
+        return match and (match.group(2), match.group(5), self.key[1] is not (match.group(3) == "!"))
 
 
 @dataclass
@@ -62,6 +76,7 @@ class Unit:
     rules: list[Rule]
     parameters: Parameters
     uncertain: str | None = None
+    has_own_parameters: bool = False  # the code can replace the parameter values
 
 
 def repeats(loop: str) -> bool:
@@ -78,6 +93,11 @@ def shown(known: Known | None) -> dict[str, object] | None:
     return known and {"value": known.value if isinstance(known.value, str) else None, "expression": known.shown}
 
 
+def plain(value: Known) -> Known:
+    """Return the value of a parameter, which ROS reads as YAML."""
+    return value if not isinstance(value.value, str) or scalar(value.value) == value.value else Known(None, value.symbol)
+
+
 class Workspace:
     """The source trees, with what the launch views look up in them."""
 
@@ -92,6 +112,7 @@ class Workspace:
             self.instances.setdefault(item["launch_file"], []).append(item)
         for item in graph["endpoints"]:
             self.endpoints.setdefault(item["node"], []).append(item)
+        self.source = {item["id"]: item for item in graph["endpoints"]}
         self.names: dict[tuple, NodeName] = {}
 
     def tree(self, package: object) -> Tree | None:
@@ -122,6 +143,12 @@ class Workspace:
         tree = self.tree(values[0]) or self.trees[0]
         nodes, _, note = tree.implementations.find(*values, is_plugin)
         return nodes, note
+
+    def endpoints_of(self, node: str | None) -> list[dict[str, object]]:
+        """Return the endpoints of a node, also those that its base classes create."""
+        tree = next((tree for tree in self.trees if node in tree.implementations.node_ids.values()), None)
+        return self.endpoints.get(node, []) + [item for base, replaced in (tree.implementations.bases(node) if tree else ())
+                                               for item in self.endpoints.get(base, []) if item["function"] not in replaced]
 
     def node_name(self, package: str, target: str, is_plugin: bool, node: str) -> NodeName:
         key = package, target, is_plugin, node
@@ -158,6 +185,9 @@ class LaunchView:
 
     def add(self, kind: str, name: str | None = None, content: object = None, extra: tuple[Condition, ...] = ()) -> None:
         self.log.append(Fact(next(self.numbers), kind, name, content, self.conditions + extra))
+        if name == "ros_namespace":
+            # ROS keeps the pushed namespace in the launch argument with this name.
+            self.add("namespace", content=Known(None, hidden(next(self.numbers)) + "$(var ros_namespace)"), extra=extra)
 
     def look_up(self, name: str, own: Known | None) -> Known:
         found = self.configured(name)
@@ -292,7 +322,7 @@ class LaunchView:
             found = self.workspace.locate(path.value)
             return "file", found, path.shown, item["rewritten"], item["evidence"]
         value = self.setting(item["value"]) or Known(None, str(item["expression"]))
-        return "value", item["name"], value, item["evidence"]
+        return "value", item["name"], plain(value), item["evidence"]
 
     def current(self, kind: str) -> list[tuple[object, bool | None, int]]:
         """Return the content of each earlier action of a kind that can apply now, oldest first."""
@@ -304,7 +334,8 @@ class LaunchView:
         """Collect what the launch gives to a node instance."""
         own = item["own"]
         rules, parameters = [], Parameters(item["kind"] == "component")
-        unit = Unit(item, self.setting(item["name"]), self.setting(item["namespace"]), rules, parameters)
+        name, namespace = self.setting(item["name"]), self.setting(item["namespace"])
+        unit = Unit(item, name, namespace, rules, parameters)
         if item["unpacked_arguments"]:
             unit.uncertain = f"the arguments in {item['unpacked_arguments']} are not known"
         self.read_words(unit, [self.value(tree) for tree in item["tokens"][0]], [self.value(tree) for tree in item["tokens"][1]])
@@ -318,7 +349,7 @@ class LaunchView:
         for content, applies, number in self.current("namespace"):
             namespace = nested(pushed, content)
             pushed = namespace if applies else Known(None, hidden(number) + namespace.symbol)
-        unit.namespace = nested(pushed, unit.namespace)
+        unit.namespace, namespace = nested(pushed, unit.namespace), nested(pushed, namespace)
         given = [(content, applies) for content, applies, _ in self.current("parameter")] + [
             (self.parameter(entry), True) for entry in own["parameters"]]
         for number, ((kind, *content), applies) in enumerate(given):
@@ -329,10 +360,11 @@ class LaunchView:
                     continue
                 parameters.add_file(path, text, lambda line, path=path: self.workspace.at(path, line), place, rewritten, applies)
             else:
-                name, value, place = content
-                exact = is_own and unit.name is not None and unit.namespace is not None and not parameters.is_component
-                full = inside(unit.namespace, unit.name).value if exact else None
-                parameters.add(full or "/**", name, value, place, applies)
+                key, value, place = content
+                # The launch writes these for the name in the launch file, also when an argument of the node gives another name.
+                exact = is_own and name is not None and namespace is not None and not parameters.is_component
+                full = inside(namespace, name).value if exact else None
+                parameters.add(full or "/**", key, value, place, applies)
         rules += [Rule(rule.source, rule.target, rule.expression, rule.evidence, applies) for rule, applies, _ in self.current("remapping")]
         rules += [self.rule(entry) for entry in own["remappings"]]
         return unit
@@ -358,7 +390,8 @@ class LaunchView:
                 is_known = word.value is not None
                 pair = [Known(part if is_known or "$(" not in part and "\0" not in part else None, part) for part in (source, target)]
                 if previous in {"-p", "--param"}:
-                    unit.parameters.add("/**", pair[0].value, pair[1], place)
+                    # `node:parameter` is for the nodes with that name only.
+                    unit.parameters.add("/**", None if ":" in source else pair[0].value, plain(pair[1]), place)
                 elif special := re.fullmatch(r"(?:\w+:)?(__node|__name|__ns)", source):
                     names.setdefault("namespace" if special.group(1) == "__ns" else "name", pair[1])
                 else:
@@ -381,7 +414,8 @@ class LaunchView:
                       **record, "note": note, "starts": starts, "conditions": self.described(), "loops": list(loops)}
             self.nodes.append(record)
             self.starts[record["id"]] = starts, self.conditions, bool(loops)
-            for index, endpoint in enumerate(self.workspace.endpoints.get(node, []), 1):
+            unit.has_own_parameters = bool(code and code.has_own_parameters)
+            for index, endpoint in enumerate(self.workspace.endpoints_of(node), 1):
                 self.endpoints.append({"id": f"n{number}.{index}", "node": record["id"], "source": endpoint["id"],
                                        **self.final_name(endpoint, identity, unit, doubt)})
 
@@ -390,6 +424,8 @@ class LaunchView:
         doubt, reason, origin = unit.uncertain, None, "launch file"
         if code and code.has_own_arguments:
             doubt = doubt or "the code gives this node its own ROS arguments"
+        if code and code.drops_options and unit.instance["kind"] == "component":
+            doubt = doubt or code.note or "the code does not pass the options of the component to the node"
         name, namespace = unit.name, unit.namespace
         if name is None:
             origin = "code"
@@ -422,7 +458,9 @@ class LaunchView:
             if found is None:
                 value = self.in_code(default, unit, identity, steps) if default else Known(None, hidden(unit.instance["id"]) + f"parameter {name}")
                 found = Setting(value, "default in code" if default else "not set", declared, None if default else "no source gives this parameter a value")
-            if found.value.value is not None and not isinstance(found.value.value, str):
+            if unit.has_own_parameters:
+                found = Setting(Known(None, found.value.symbol), found.origin, found.evidence, "the code gives this node its own parameter values")
+            elif found.value.value is not None and not isinstance(found.value.value, str):
                 found = Setting(Known(None, found.value.symbol), found.origin, found.evidence, "this value is not a text")
             steps.append({"kind": "parameter", "parameter": name, "origin": found.origin, "value": shown(found.value), "note": found.note,
                           "evidence": found.evidence})
@@ -451,8 +489,7 @@ class LaunchView:
 
     def record(self) -> dict[str, object]:
         """Return the view for the page."""
-        source = {item["id"]: item for node in self.nodes for item in self.workspace.endpoints.get(node["implementation"], [])}
-        active = [{**source[item["source"]], **item} for item in self.endpoints if self.starts[item["node"]][0] is not False]
+        active = [{**self.workspace.source[item["source"]], **item} for item in self.endpoints if self.starts[item["node"]][0] is not False]
         nodes = {item["id"]: item["node"] for item in self.endpoints}
         connections = []
         for item in connect(active):

@@ -298,7 +298,7 @@ class ViewTests(unittest.TestCase):
             composable_node_descriptions=[ComposableNode(package='p', plugin='Talk'),
                 ComposableNode(package='p', plugin='Talk', name='l2', namespace='/far')])])"""
         view = python_view(body, **{"p/CMakeLists.txt": CMAKE + 'rclcpp_components_register_nodes(lib "Talk")',
-                                    "p/talk.cpp": TALK.replace("Talk() :", "explicit Talk(const rclcpp::NodeOptions & options) :")})
+                                    "p/talk.cpp": TALK.replace("Talk() : Node(\"talk\")", "explicit Talk(const rclcpp::NodeOptions & options) : Node(\"talk\", options)")})
         self.assertEqual(sorted(names(view)), ["/far/l2", "/g/cn/box", "/g/talk"])
         by_name = {node["name"]: i for i, node in enumerate(view["nodes"])}
         self.assertEqual(topics(view, by_name["/g/talk"]), ["/g/pushed", "/abs", "/g/talk/state"])

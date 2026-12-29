@@ -15,7 +15,7 @@ DIRNAME = "$(dirname)"
 
 
 # Keys that hold what the launch views need to work out a file again. `without_trees` takes them out of the graph.
-INTERNAL = {"tree", "step", "effects", "tokens", "own", "location"}
+INTERNAL = {"tree", "function", "step", "effects", "tokens", "own", "location"}
 
 
 def setting(value: object, default: object, expression: str, tree: Tree) -> dict[str, object]:

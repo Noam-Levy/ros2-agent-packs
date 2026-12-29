@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cpp_qos import CppQos
 from cpp_source import CPP_CLASS, CPP_NODE_BASES, CppConstants, CppFile, argument, arguments, cpp_bases, find_line
 from launch_values import Tree, literal
-from ros_source import ClassGraph, Endpoint, evidence
+from ros_source import SELF, ClassGraph, Endpoint, evidence
 
 
-PARAMETER_CALL = re.compile(r"(?:\w+(?:\(\))?\s*(?:->|\.)\s*)*(get_parameter|declare_parameter)\s*(?=[<(])")
+RECEIVER = r"((?:\w+(?:\(\))?\s*(?:->|\.)\s*)*)"
+PARAMETER_CALL = re.compile(RECEIVER + r"(?:get_parameter|declare_parameter)\s*(?=[<(])")
 PARAMETER_TEXT = re.compile(r"\s*(?:\.\s*(?:as_string\(\)|get_value<\s*(?:std::)?string\s*>\(\)|get_parameter_value\(\)\s*\.\s*get<\s*(?:std::)?string\s*>\(\))"
                             r"|\.\s*get<\s*(?:std::)?string\s*>\(\))?")
 NODE_NAME = re.compile(r"(?:this\s*->\s*)?get_name\s*\(\s*\)")
@@ -20,8 +21,13 @@ WRAPPED = re.compile(r"(?:std::)?(?:string|move)\s*(?=[({])|(?:rclcpp::)?Paramet
 EXPANDED = re.compile(r"(?:rclcpp::)?expand_topic_or_service_name\s*(?=\()")
 CHANGES = re.compile(r"\s*(?:\+=|\.\s*(?:append|insert|replace|erase|assign|clear|push_back|pop_back|resize|swap)\b|\[)")
 OWN_ARGUMENTS = re.compile(r"\buse_global_arguments\s*\(|\.\s*arguments\s*\(")
+OWN_PARAMETERS = re.compile(r"\b(?:append_parameter_override|parameter_overrides)\s*\(")
+SETS_PARAMETER = re.compile(r"\bset_parameters?(?:_atomically)?\s*(?=\()")
+NOT_A_TEXT = re.compile(r"(?:rclcpp::)?Parameter\s*[({][^,]*,\s*(?:true|false|[-+]?[\d.]+)\s*[)}]")
+NO_ARGUMENTS = re.compile(r"\binit\s*\(\s*(?:0\s*,|\w+\s*,\s*(?:nullptr|NULL)\b)")
 KEEPS_ARGUMENT = re.compile(r"\b(?:string|ParameterValue|expand_topic_or_service_name|declare_\w*parameter\w*|find|count)\s*\([^()]*$")
 UNPROVEN = "unknown", "", ""
+OPTIONS = ("options",)  # what the component container gives to the constructor
 
 
 @dataclass
@@ -40,10 +46,12 @@ class NodeName:
     namespace: Tree | None = None
     note: str | None = None  # why the name is not known
     has_own_arguments: bool = False  # the code decides which ROS arguments apply, so those of the launch file may not
+    has_own_parameters: bool = False  # the same for the parameter values
+    drops_options: bool = False  # what the launch gives to a component does not reach the node
 
 
 def no_name(note: str, place: object) -> NodeName:
-    return NodeName(("unknown", "?", str(place)), note=note)
+    return NodeName(("unknown", "?", str(place)), note=note, drops_options=True)
 
 
 def split_joined(text: str, code: str) -> list[str]:
@@ -65,6 +73,7 @@ class CppNames:
     def __init__(self, files: list[CppFile], graph: ClassGraph, qos: CppQos, root: Path) -> None:
         self.graph, self.qos, self.root = graph, qos, root
         self.constants = CppConstants(files)
+        self.nodes = graph.nodes(CPP_NODE_BASES)
         self.regions: dict[tuple, list[tuple[CppFile, int, int]]] = {}
         for file in files:
             for _, start, end, name in file.classes:
@@ -86,6 +95,8 @@ class CppNames:
         """Return the text that an expression gives, with node parameters and the node name left open."""
         written = written.strip()
         unknown = "unknown", written, str(place.file.path)
+        if any(value == OPTIONS and re.search(rf"\b{name}\b", written) for name, value in place.bindings.items()):
+            return OPTIONS
         parts = split_joined(written, hide_texts(written))
         if len(parts) > 1:
             return ("join", *(self.tree(part, place) for part in parts))
@@ -113,37 +124,63 @@ class CppNames:
             template = arguments(hide_texts(written), written, end)
             end = template[1] + 1 if template else end
         given = arguments(hide_texts(written), written, end) if written[end:end + 1] == "(" else None
-        if not given or not given[0] or not PARAMETER_TEXT.fullmatch(written, given[1] + 1):
+        if not given or not given[0] or not PARAMETER_TEXT.fullmatch(written, given[1] + 1) or not self.is_own(match.group(1), place):
             return None
         return self.parameter(given[0][0], place)
 
     def parameter(self, name: str, place: Place, own: Tree | None = None) -> Tree | None:
-        """Return the value of a node parameter; `own` is the value when nobody declares or sets it."""
+        """Return the value of a node parameter; `own` is the value when it has no default."""
         known = self.tree(name, place)
-        if known[0] != "text":
-            return None
-        default, declared = self.default(known[1], place)
-        return "parameter", known[1], default or own, declared
+        found = self.default(known[1], place) if known[0] == "text" and not self.is_set(known[1], place) else None
+        return found and ("parameter", known[1], found[0] or own, found[1])
 
-    def default(self, name: str, place: Place) -> tuple[Tree | None, dict[str, object] | None]:
-        """Return the default that the code declares for a parameter, with its location."""
-        found = []
-        for file, start, end in self.related(place.key) if place.key else [(place.file, *self.function(place))]:
-            for match in re.finditer(rf'"{re.escape(name)}"\s*,', file.source[start:end]):
+    def areas(self, place: Place) -> list[tuple[CppFile, int, int]]:
+        return self.related(place.key) if place.key else [(place.file, *self.function(place))]
+
+    def is_own(self, receiver: str, place: Place) -> bool:
+        """Tell whether `receiver->` is the node whose code is read."""
+        name = re.sub(r"\s|^this->|(?:->|\.)$", "", receiver)
+        if name in SELF:
+            return True
+        if place.key not in self.nodes:
+            return len(place.file.created) <= 1
+        return any(re.search(rf"\b{re.escape(name)}\s*[=({{]\s*(?:this\s*->\s*)?(?:this\b|shared_from_this\s*\(\s*\))", file.code[start:end])
+                   for file, start, end in self.areas(place))
+
+    def is_set(self, name: str, place: Place) -> bool:
+        """Tell whether the code can set a parameter to another value than the launch."""
+        for file, start, end in self.areas(place):
+            for match in SETS_PARAMETER.finditer(file.code, start, end):
+                given = arguments(file.code, file.source, match.end())
+                text = ", ".join(given[0]) if given else ""
+                if not NOT_A_TEXT.fullmatch(text) and ('"' not in text or f'"{name}"' in text):
+                    return True
+        return False
+
+    def default(self, name: str, place: Place) -> tuple[Tree | None, dict[str, object] | None] | None:
+        """Return the default that the code declares for a parameter, with its location; None when a launch value may not reach it."""
+        found, areas = [], self.areas(place)
+        is_declared = any("automatically_declare_parameters_from_overrides" in file.code for file, _, _ in areas)
+        for file, start, end in areas:
+            for match in re.finditer(rf'"{re.escape(name)}"\s*[,)]', file.source[start:end]):
                 at = start + match.start()
                 before = file.code[max(start, at - 200):at]
                 call = re.search(r"(\w*parameter\w*)\s*(?:<[^;(]*>)?\s*\(\s*(?:[\w>()-]+\s*,\s*)?$", before)
-                if not call or re.match(r"(?:get|set|has|undeclare)_", call.group(1)):
+                if not call or re.match(r"(?:get|set|has|undeclare)_", call.group(1)) \
+                        or not self.is_own(re.search(RECEIVER + "$", before[:call.start(1)]).group(1), place):
                     continue
+                is_declared = True
                 opening = max(start, at - 200) + before.index("(", call.end(1))
                 given = arguments(file.code, file.source, opening)
                 names = [item for item in given[0] if item.startswith('"')] if given else []
                 value = argument(given[0], given[0].index(names[0]) + 1) if names else None
+                if call.group(1) == "declare_parameter" and given and argument(given[0], 3) not in {None, "false"}:
+                    return None
                 # A helper can take more arguments, so only a declaration of ROS or a parameter value shows the default.
                 if value and (call.group(1) == "declare_parameter" or re.match(r"(?:rclcpp::)?ParameterValue\b", value)):
                     found.append((self.tree(value, Place(file, at, place.key)), evidence(file.path, self.root, find_line(file.source, at))))
         if not found:
-            return None, None
+            return (None, None) if is_declared else None
         same = all(tree == found[0][0] for tree, _ in found)
         return (found[0][0] if same else ("unknown", "more than one default", str(place.file.path))), found[0][1]
 
@@ -216,13 +253,14 @@ class CppNames:
             elif is_declared:
                 if re.match(r"\s*[;,]", rest) and is_local:
                     found.append((at, literal(""), always))
-            elif CHANGES.match(rest) or re.search(r"&\s*$", prefix) and not re.search(r"&&\s*$", prefix):
+            elif CHANGES.match(rest) or re.search(r"&\s*$", prefix) and not re.search(r"&&\s*$", prefix) \
+                    or re.search(r"(?<!&)&\s*\w+\s*[=({]\s*$", file.code[start:at]) and not re.search(r"\bconst\b", prefix):
                 found.append((at, UNPROVEN, False))
-            elif call := re.search(r"\bget_parameter(_or)?\s*(?:<[^<>]*>)?\s*\(\s*$", self.before_argument(file, start, at)):
+            elif call := re.search(RECEIVER + r"\bget_parameter(_or)?\s*(?:<[^<>]*>)?\s*\(\s*$", self.before_argument(file, start, at)):
                 opening = self.opening(file, start, at)
                 given = arguments(file.code, file.source, opening) if opening is not None else None
-                own = self.tree(given[0][2], here) if given and call.group(1) and len(given[0]) > 2 else None
-                value = self.parameter(given[0][0], here, own) if given and given[0][0] != name else None
+                own = self.tree(given[0][2], here) if given and call.group(2) and len(given[0]) > 2 else None
+                value = self.parameter(given[0][0], here, own) if given and given[0][0] != name and self.is_own(call.group(1), here) else None
                 found.append((at, value or UNPROVEN, True))
             elif self.qos.can_change(file, at, after) and not KEEPS_ARGUMENT.search(prefix):
                 found.append((at, UNPROVEN, False))
@@ -269,7 +307,7 @@ class CppNames:
                     continue
                 here = Place(file, first + len(header), key)
                 bindings = {name: self.tree(text, here) for name, text in defaults.items()}
-                bindings.update({name: ("unknown", name, str(file.path)) if given is None else tree
+                bindings.update({name: OPTIONS if given is None else tree
                                  for name, tree in zip(function.parameters, given or [UNPROVEN])})
                 found.append(self.base_name(key, header, file, first, bindings, level))
         if not found:
@@ -306,12 +344,23 @@ class CppNames:
             elif called in CPP_NODE_BASES and trees:
                 # The second argument is the namespace, or else the options.
                 has_namespace = len(trees) > 1 and (trees[1][0] in {"text", "join", "parameter"} or len(trees) > 2)
-                found = NodeName(trees[0], trees[1] if has_namespace else None)
+                found = NodeName(trees[0], trees[1] if has_namespace else None, drops_options=OPTIONS not in trees)
             else:
                 break
-            found.has_own_arguments = found.has_own_arguments or bool(OWN_ARGUMENTS.search(", ".join(given[0])))
-            return found
+            return self.with_options(found, file, given[0])
         return no_name("the call of the ROS node constructor is not read", file.path)
+
+    def with_options(self, found: NodeName, file: CppFile, given: list[str]) -> NodeName:
+        """Add what the node options in the arguments of a constructor change."""
+        # The options can be in a variable that the code around the call fills.
+        text = ", ".join(given) + (file.code if any(re.fullmatch(r"\w+|(?:std::)?move\(.*\)", item) for item in given) else "")
+        return replace(found, has_own_arguments=found.has_own_arguments or bool(OWN_ARGUMENTS.search(text)),
+                       has_own_parameters=found.has_own_parameters or bool(OWN_PARAMETERS.search(text)))
+
+    def methods(self, key: tuple) -> set[str]:
+        """Return the functions of a class that replace those of its base class."""
+        return {function.name for file, start, end in self.regions.get(key, []) for _, first, last, function in file.functions
+                if start <= first and last <= end and not re.search(rf"\w::{function.name}\s*\(", file.code[file.code.index("{", first):last])}
 
     def declarations(self, key: tuple) -> list[tuple[str, int, int, bool]]:
         return [block for file, start, end in self.regions.get(key, []) for block in file.blocks if block[1:3] == (start, end)]
@@ -323,5 +372,5 @@ class CppNames:
         given = arguments(file.code, file.source, opening) if opening is not None else None
         second = argument(given[0], 1) if given else None
         namespace = self.tree(second, Place(file, position, None)) if second else None
-        return NodeName(literal(name), namespace if namespace and (namespace[0] == "text" or len(given[0]) > 2) else None,
-                        has_own_arguments=bool(given and OWN_ARGUMENTS.search(", ".join(given[0]))))
+        found = NodeName(literal(name), namespace if namespace and (namespace[0] == "text" or len(given[0]) > 2) else None)
+        return self.with_options(found, file, given[0]) if given else found

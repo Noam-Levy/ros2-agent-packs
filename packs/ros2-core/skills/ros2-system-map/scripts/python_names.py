@@ -8,9 +8,13 @@ from pathlib import Path
 
 from cpp_names import NodeName, no_name
 from launch_values import Tree, literal
-from python_source import KEYWORD_ONLY, PyCall, PyFile, dotted, python_argument
+from python_source import KEYWORD_ONLY, PY_NODE_BASES, PyCall, PyFile, created_node, dotted, python_argument
 from python_values import PyValues
 from ros_source import ClassGraph, SELF, evidence
+
+
+# The position of `ignore_override` in the calls that declare parameters.
+DECLARATIONS = {"declare_parameter": 3, "declare_parameters": 2}
 
 
 @dataclass
@@ -27,6 +31,7 @@ class PyNames:
         self.classes = {(file.path, item.name): (file, item) for file in files for item in ast.walk(file.tree)
                         if isinstance(item, ast.ClassDef)}
         self.following: set[ast.AST] = set()
+        self.nodes = graph.nodes(PY_NODE_BASES)
 
     def of(self, file: PyFile) -> PyValues:
         if file.path not in self.values:
@@ -116,21 +121,35 @@ class PyNames:
             if isinstance(item, (ast.Name, ast.Attribute)) and (value := self.follow(item, place)) is not None:
                 item = value
         if not isinstance(item, ast.Call) or not isinstance(item.func, ast.Attribute) \
-                or item.func.attr not in {"get_parameter", "declare_parameter"}:
+                or item.func.attr not in {"get_parameter", "declare_parameter"} or not self.is_own(item, place):
             return None
         name = python_argument(item, 0, "name")
         known = self.tree(name, place) if name is not None else ("unknown",)
-        return ("parameter", known[1], *self.default(known[1], place)) if known[0] == "text" else None
+        found = self.default(known[1], place) if known[0] == "text" else None
+        return found and ("parameter", known[1], *found)
 
-    def default(self, name: str, place: Place) -> tuple[Tree | None, dict[str, object] | None]:
-        """Return the default that the code declares for a parameter, with its location."""
+    def is_own(self, call: ast.Call, place: Place) -> bool:
+        """Tell whether a method is called on the node whose code is read."""
+        return dotted(call.func.value) in SELF or (place.file.path, place.cls) not in self.nodes and sum(
+            isinstance(item, ast.Call) and created_node(place.file, item) is not None for item in ast.walk(place.file.tree)) <= 1
+
+    def default(self, name: str, place: Place) -> tuple[Tree | None, dict[str, object] | None] | None:
+        """Return the default that the code declares for a parameter, with its location; None when a launch value may not reach it."""
         found = []
         areas = self.related((place.file.path, place.cls)) if place.cls else [(place.file, place.file.tree)]
+        is_declared = any(isinstance(item, ast.keyword) and item.arg == "automatically_declare_parameters_from_overrides"
+                          for _, area in areas for item in ast.walk(area))
         for file, area in areas:
             for item in ast.walk(area):
                 if not isinstance(item, ast.Call) or not isinstance(item.func, ast.Attribute):
                     continue
                 here = replace(place, file=file)
+                if item.func.attr in {"set_parameters", "set_parameters_atomically"}:
+                    texts = [part.value for part in ast.walk(item) if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+                    if not texts or name in texts:
+                        return None
+                if item.func.attr in DECLARATIONS and not self.is_own(item, here):
+                    continue
                 if item.func.attr == "declare_parameter":
                     pairs = [(python_argument(item, 0, "name"), python_argument(item, 1, "value"))]
                 elif item.func.attr == "declare_parameters":
@@ -143,10 +162,16 @@ class PyNames:
                 else:
                     continue
                 for key, value in pairs:
-                    if key is not None and value is not None and self.tree(key, here) == literal(name):
+                    if key is None or self.tree(key, here) != literal(name):
+                        continue
+                    ignored = python_argument(item, DECLARATIONS[item.func.attr], "ignore_override")
+                    if ignored is not None and getattr(ignored, "value", None) is not False:
+                        return None
+                    is_declared = True
+                    if value is not None:
                         found.append((self.tree(value, here), evidence(file.path, self.root, key.lineno)))
         if not found:
-            return None, None
+            return (None, None) if is_declared else None
         same = all(tree == found[0][0] for tree, _ in found)
         return (found[0][0] if same else ("unknown", "more than one default", str(place.file.path))), found[0][1]
 
@@ -181,7 +206,18 @@ class PyNames:
         namespace = python_argument(call, KEYWORD_ONLY, "namespace")
         own = any(python_argument(call, KEYWORD_ONLY, key) is not None for key in ("cli_args", "use_global_arguments"))
         return NodeName(self.tree(name, place) if name is not None else ("unknown", ast.unparse(call), str(place.file.path)),
-                        self.tree(namespace, place) if namespace is not None else None, has_own_arguments=own)
+                        self.tree(namespace, place) if namespace is not None else None, has_own_arguments=own or self.starts_alone(place.file),
+                        has_own_parameters=python_argument(call, KEYWORD_ONLY, "parameter_overrides") is not None)
+
+    def starts_alone(self, file: PyFile) -> bool:
+        """Tell whether `rclpy.init` gets its own arguments and not those of the command line."""
+        return any(isinstance(item, ast.Call) and file.full_name(item.func) == "rclpy.init"
+                   and isinstance(python_argument(item, 0, "args"), (ast.List, ast.Tuple)) for item in ast.walk(file.tree))
+
+    def methods(self, key: tuple) -> set[str]:
+        """Return the functions of a class that replace those of its base class."""
+        return {item.name for item in self.classes[key][1].body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and f".{item.name}(" not in ast.unparse(item)} if key in self.classes else set()
 
     def arguments(self, function: ast.FunctionDef, call: ast.Call | None, place: Place, file: PyFile) -> dict[str, Tree]:
         """Return the value of each parameter of a constructor."""

@@ -222,6 +222,7 @@ def read_tree(root: Path) -> Tree:
                     "interface": interface and interface.source,
                     "tree": literal(item.name) if item.name is not None else python_names.topic(*item.call) if item.call
                     else cpp_names.topic(item),
+                    "function": getattr(item.call[0].function if item.call else item.file.at(item.file.functions, item.position), "name", None),
                     "interface_type": interface_type, "evidence": evidence(item.file.path, root, line)}
         if item.kind == "topic":
             read = python_qos if isinstance(item.file, PyFile) else cpp_qos.read
