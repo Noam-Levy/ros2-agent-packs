@@ -1,0 +1,5 @@
+<package format="3">
+  <name>acme_lidar</name>
+  <version>2.1.0</version>
+  <depend>sensor_msgs</depend>
+</package>

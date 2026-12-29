@@ -1,0 +1,12 @@
+{
+  "geometry_msgs": {
+    "url": "https://github.com/ros2/common_interfaces.git",
+    "commit": "1111111111111111111111111111111111111111",
+    "package_url": "https://github.com/ros2/common_interfaces/blob/1111111111111111111111111111111111111111/geometry_msgs"
+  },
+  "acme_lidar": {
+    "url": "https://github.com/acme/acme_lidar",
+    "commit": "2222222222222222222222222222222222222222",
+    "package_url": "https://github.com/acme/acme_lidar/blob/2222222222222222222222222222222222222222"
+  }
+}

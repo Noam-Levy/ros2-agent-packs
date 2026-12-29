@@ -7,7 +7,7 @@ import re
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from cpp_source import CppFile
@@ -31,6 +31,15 @@ def read_source(path: Path) -> str | None:
 
 def evidence(path: Path, root: Path, line: int) -> dict[str, object]:
     return {"path": path.relative_to(root).as_posix(), "line": line}
+
+
+def map_evidence(item: object, change: Callable[[dict[str, object]], dict[str, object]]) -> object:
+    """Return a copy of a part of the graph with `change` applied to each file location."""
+    if isinstance(item, list):
+        return [map_evidence(value, change) for value in item]
+    if not isinstance(item, dict):
+        return item
+    return change(item) if item.keys() == {"path", "line"} else {key: map_evidence(value, change) for key, value in item.items()}
 
 
 @dataclass(frozen=True)
