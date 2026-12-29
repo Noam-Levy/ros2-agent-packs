@@ -8,6 +8,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
@@ -314,6 +315,8 @@ def main() -> None:
                         help="target ROS environment, such as humble; the default is that of the sourced ROS environment")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
+    parser.add_argument("--require-descriptions", action="store_true",
+                        help="write no page and exit with status 3 when a symbol has no description")
     parser.add_argument("--external-uses", type=Path, metavar="JSON",
                         help="write the external packages that the source uses, with version candidates, to this file")
     parser.add_argument("--external-sources", type=Path, metavar="DIR",
@@ -328,6 +331,11 @@ def main() -> None:
         revision = map_revision(root, args.output.parent.resolve(), args.environment)
     except ValueError as error:
         parser.error(str(error))
+    for item in revision["repositories"]:
+        if item["commit"] is None:
+            folder = root / item["folder"]
+            print(f"warning: git gives no commit for {folder}, so the map shows none; `git -C {shlex.quote(str(folder))} status` "
+                  "can tell why", file=sys.stderr)
     try:
         graph = extract(root, args.external_sources)
     except ExternalSourceError as error:
@@ -354,6 +362,9 @@ def main() -> None:
                                         "repositories": graph["dependency_repositories"]})
     if args.undescribed:
         write_json(args.undescribed, missing)
+    if args.require_descriptions and missing:
+        where = f"{args.undescribed} lists them" if args.undescribed else "add --undescribed <file> to list them"
+        parser.exit(3, f"error: {len(missing)} of {len(symbols)} symbols have no description; {where}. No page was written.\n")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     same_file = args.earlier is not None and args.output.exists() and args.output.samefile(args.earlier)
     # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.

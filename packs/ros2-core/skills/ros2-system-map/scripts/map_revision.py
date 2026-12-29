@@ -16,7 +16,8 @@ def git(folder: Path, *arguments: str) -> str | None:
     try:
         # A repository can name a program for `core.fsmonitor`, and `status` would start it.
         done = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(folder), *arguments], capture_output=True, text=True,
-                              errors="surrogateescape", env={**environment, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"})
+                              errors="surrogateescape", stdin=subprocess.DEVNULL,
+                              env={**environment, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"})
     except OSError:
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -35,8 +36,11 @@ def repository_folders(root: Path) -> list[Path]:
         if ".git" in children or ".git" in names:
             found.append(Path(directory))
         children[:] = sorted(name for name in children if name != ".git")
-    if root not in found and git(root, "ls-files", "--", "."):
-        found.insert(0, root)
+    if root not in found:
+        files = git(root, "ls-files", "--", ".")
+        # Git also fails when the repository around the root belongs to another user; its commit is then unknown.
+        if files or files is None and any((folder / ".git").exists() for folder in root.parents):
+            found.insert(0, root)
     return found
 
 

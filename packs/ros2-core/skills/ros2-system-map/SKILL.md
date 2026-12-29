@@ -152,6 +152,43 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 - The values in a parameter file are compared only when they decide a final name in a launch view. Changes in build files show only through what they change in the map.
 - A page of another source tree, or of another folder of the same tree, gives a note. So does a page from another version of this tool. An older page without `revision` gives its descriptions, but no comparison.
 
+## Run in an unattended job
+
+A job of the user, for example after each merge, can make the map with the same command. The command never asks a question and uses no network. The job needs Python, git, and access to a model for the descriptions. This skill gives only the command: the user owns the job definition and the place where the page is published. Do not add one unless the user asks for it.
+
+- **Inputs:** the source root, the output path, `--environment <name>`, and `--earlier <page>` when there is one. `--external-sources` is optional, as in an interactive run.
+- **Outputs:** the HTML page, and with `--undescribed <file>` the list of symbols without a description. Warnings go to standard error and do not change the exit status.
+- `--require-descriptions` makes a missing description a failure. The message gives the number and the file with the list. No page is written then, and a page that is already at the output path is not changed. The files of `--undescribed` and `--external-uses` are still written.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The page is written. Without `--require-descriptions`, descriptions can be missing. |
+| 2 | An option or an input is not valid, for example an `--earlier` page that does not exist. No page is written. |
+| 3 | `--require-descriptions` is set and descriptions are missing. No page is written. |
+| other | An unexpected error, such as a full disk. Do not publish the page. |
+
+The order of the steps, with `earlier.html` as the page that the job kept from its last run:
+
+```bash
+set -eu
+map=<path-to-this-skill>/scripts/build_static_map.py
+set -- <source-root> map.html --environment humble
+if [ -f earlier.html ]; then set -- "$@" --earlier earlier.html; fi   # the first run has none
+rm -rf batches && mkdir batches && echo '{}' > batches/none.json      # valid when nothing needs a description
+
+python3 "$map" "$@" --undescribed todo.json                           # 1. list the missing descriptions
+<command that starts your model>                                      # 2. todo.json -> batches/*.json
+python3 "$map" "$@" --undescribed todo.json --require-descriptions --descriptions batches/*.json   # 3. final page
+<command that publishes map.html>                                     # 4. publish
+cp map.html earlier.html                                              # 5. keep it for the next run
+```
+
+- Step 2 follows [Describe the symbols](#describe-the-symbols). When `todo.json` is `[]`, the model has nothing to do.
+- Step 1 also writes `map.html`, which can be incomplete. Publish only after step 3 succeeds.
+- Keep `earlier.html` where the next run can get it. If it is lost, the next run describes all symbols again and shows no changes.
+- A shallow checkout and a detached HEAD are enough: the map records the commit that is checked out. When git gives no commit, the command warns and the page shows `no known commit`. The usual cause is a checkout that belongs to another user, which git refuses to read. Run the job as the owner, or let the job add the folder to git's `safe.directory`; the command does not change the git configuration.
+- Source links are relative to the page, not links to a hosting site. They work only when the source tree is published at the same place relative to the page. All other parts of the page work alone.
+
 ## Launch configuration
 
 - A node implementation (`nodes`) and a node instance (`instances`) are separate entities. An instance links to an implementation only through evidence: package and executable or plugin, then `CMakeLists.txt`, the component registration or `setup.py`, then the class that the program constructs. Without this evidence, `implementation_note` gives the reason.
