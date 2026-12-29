@@ -83,7 +83,7 @@ def render(graph: dict[str, object]) -> str:
             start_x, end_x = x1 + box_width, x2 + box_width
             bend = start_x + 70
             d = f"M {start_x} {y1} C {bend} {y1}, {bend} {y2}, {end_x} {y2}"
-        label = f"Topic {edge['name']}: {pub['node']} to {sub['node']}"
+        label = f"{str(edge['kind']).capitalize()} {edge['name']}: {pub['node']} to {sub['node']}"
         edge_svg.append(f'<path class="edge" role="button" tabindex="0" aria-label="{html.escape(label, quote=True)}" data-edge="{i}" d="{d}" marker-end="url(#arrow)"/>')
     summary = ""
     if unattributed:

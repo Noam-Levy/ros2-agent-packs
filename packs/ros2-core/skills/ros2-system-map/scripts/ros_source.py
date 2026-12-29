@@ -11,20 +11,23 @@ if TYPE_CHECKING:
     from python_source import PyFile
 
 
-ROLES = {"create_publisher": "publisher", "create_subscription": "subscriber"}
+# Node method -> (kind, role)
+ROLES = {"create_publisher": ("topic", "publisher"), "create_subscription": ("topic", "subscriber"),
+         "create_service": ("service", "server"), "create_client": ("service", "client")}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
 
 
 @dataclass
 class Endpoint:
-    """A publisher or subscriber call. `topic` is None when source does not establish its name."""
+    """A call that creates a ROS endpoint. `name` is None when source does not establish it."""
     file: CppFile | PyFile
     position: int
+    kind: str
     role: str
     interface: str | None
     expression: str
     node: str | None
-    topic: str | None
+    name: str | None
     is_helper: bool = False
 
 

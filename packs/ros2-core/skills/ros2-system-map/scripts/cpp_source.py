@@ -35,9 +35,16 @@ CPP_SPECIFIERS = {"decltype", "alignas", "explicit", "noexcept", "throw", "requi
 CPP_NODE_BASES = {"Node", "rclcpp::Node", "LifecycleNode", "rclcpp_lifecycle::LifecycleNode",
                   "nav2_util::LifecycleNode", "nav2::LifecycleNode"}
 IMAGE = "sensor_msgs::msg::Image"
-IMAGE_FUNCTIONS = {**ROLES, "create_camera_publisher": "publisher", "create_camera_subscription": "subscriber"}
+IMAGE_FUNCTIONS = {"create_publisher": "publisher", "create_camera_publisher": "publisher",
+                   "create_subscription": "subscriber", "create_camera_subscription": "subscriber"}
 IMAGE_METHODS = {"advertise": "publisher", "advertiseCamera": "publisher",
                  "subscribe": "subscriber", "subscribeCamera": "subscriber"}
+
+
+# Position of the name in the free functions of rclcpp.
+FREE_NAME = {"create_publisher": 1, "create_subscription": 1, "create_service": 2, "create_client": 3}
+# rclcpp_action takes one node, or four node interfaces; the number of arguments shows which.
+ACTIONS = {"create_server": ("server", 8), "create_client": ("client", 5)}
 
 
 def find_line(source: str, offset: int) -> int:
@@ -220,7 +227,7 @@ class CppFile:
 
 def cpp_reference(text: str) -> str:
     """Reduce `this->node_.get()`, `*node_` or `node_->` to the variable that names the node."""
-    text = re.sub(r"\s|^[&*]+|(?:\.|->)$|\.get\(\)$", "", text)
+    text = re.sub(r"\s|^[&*]+|(?:\.|->)$|\.get\(\)$|(?:->|\.)?get_node_base_interface\(\)$", "", text)
     if re.search(r"\(this[,)]", text):
         return ""
     return "" if text.endswith("::") else re.sub(r"^this->", "", text)
@@ -240,7 +247,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
     all_constants = cpp_constants(headers)
     found: list[Endpoint] = []
 
-    def topic_value(file: CppFile, expression: str) -> str | None:
+    def literal_name(file: CppFile, expression: str) -> str | None:
         literal = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', expression)
         if literal:
             return literal.group(1)
@@ -263,18 +270,23 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         name = file.at(file.classes, position) if reference in SELF else file.node_variable(reference, position)
         return f"{file.package}/{name}" if f"{file.package}/{name}" in node_ids else None
 
-    def add(file: CppFile, position: int, role: str, interface: str | None, expression: str, node: str | None) -> None:
-        found.append(Endpoint(file, position, role, interface, expression, node, topic_value(file, expression)))
+    def add(file: CppFile, position: int, kind: str, role: str, interface: str | None, expression: str,
+            node: str | None) -> None:
+        found.append(Endpoint(file, position, kind, role, interface, expression, node, literal_name(file, expression)))
 
     for file in files:
         visible = [file, *(h for h in headers if h.package == file.package and h is not file)]
-        for name, qualifier, template, args, position in file.calls("|".join(IMAGE_FUNCTIONS)):
-            if qualifier == "image_transport::" and len(args) > 1:
-                add(file, position, IMAGE_FUNCTIONS[name], IMAGE, args[1], owner(file, position, cpp_reference(args[0])))
-            elif name in ROLES and template and qualifier == "rclcpp::" and len(args) > 1:
-                add(file, position, ROLES[name], template[0], args[1], owner(file, position, cpp_reference(args[0])))
+        for name, qualifier, template, args, position in file.calls("|".join({**ROLES, **IMAGE_FUNCTIONS, **ACTIONS})):
+            if qualifier == "image_transport::" and name in IMAGE_FUNCTIONS and len(args) > 1:
+                add(file, position, "topic", IMAGE_FUNCTIONS[name], IMAGE, args[1], owner(file, position, cpp_reference(args[0])))
+            elif name in ACTIONS and template and qualifier == "rclcpp_action::" and len(args) > 1:
+                role, interface_form = ACTIONS[name]
+                add(file, position, "action", role, template[0], args[4 if len(args) >= interface_form else 1],
+                    owner(file, position, cpp_reference(args[0])))
+            elif name in ROLES and template and qualifier == "rclcpp::" and len(args) > FREE_NAME[name]:
+                add(file, position, *ROLES[name], template[0], args[FREE_NAME[name]], owner(file, position, cpp_reference(args[0])))
             elif name in ROLES and template and args:
-                add(file, position, ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
+                add(file, position, *ROLES[name], template[0], args[0], owner(file, position, cpp_reference(qualifier)))
 
         filters: dict[str, str] = {}
         transports: dict[str, str | None] = {}
@@ -290,7 +302,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 if other is file and made and re.search(r"make_(?:shared|unique)\s*<\s*$|\bnew\s+$", before):
                     args = arguments(file.code, file.source, made.end())
                     if args and len(args[0]) > 1:
-                        add(file, match.start(), "subscriber", interface, args[0][1],
+                        add(file, match.start(), "topic", "subscriber", interface, args[0][1],
                             owner(file, match.start(), cpp_reference(args[0][0])))
             for match in re.finditer(r"\bimage_transport::ImageTransport\b" + CPP_DECLARED, other.code):
                 transports.update({name.strip(): None for name in match.group(1).split(",")})
@@ -298,7 +310,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
             for match in re.finditer(rf"\b({'|'.join(filters)})\s*(?:(?:\.|->)\s*subscribe\s*)?(?=[({{])", file.code):
                 args = arguments(file.code, file.source, match.end())
                 if args and len(args[0]) > 1:
-                    add(file, match.start(), "subscriber", filters[match.group(1)], args[0][1],
+                    add(file, match.start(), "topic", "subscriber", filters[match.group(1)], args[0][1],
                         owner(file, match.start(), cpp_reference(args[0][0])))
         if transports:
             for match in re.finditer(rf"\b({'|'.join(transports)})\s*(?:=\s*(?:std::make_(?:shared|unique)\s*<\s*|new\s+)"
@@ -310,7 +322,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                 args = arguments(file.code, file.source, match.end())
                 if args and args[0]:
                     node = owner(file, match.start(), transports[match.group(1)] or "")
-                    add(file, match.start(), IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node)
+                    add(file, match.start(), "topic", IMAGE_METHODS[match.group(2)], IMAGE, args[0][0], node)
 
     # The list grows while helpers of helpers are followed.
     seen: set[tuple] = set()
@@ -321,7 +333,7 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
         if not function or function.name == cls or endpoint.expression not in function.parameters:
             continue
         index = function.parameters.index(endpoint.expression)
-        key = (file.package, cls, function.name, index, endpoint.role, endpoint.interface)
+        key = (file.package, cls, function.name, index, endpoint.kind, endpoint.role, endpoint.interface)
         if key in seen:
             endpoint.is_helper = True
             continue
@@ -343,11 +355,12 @@ def cpp_endpoints(files: list[CppFile], node_ids: set[str], graph: ClassGraph) -
                     interface = template[at] if at < len(template) else None
                 # A wrapper with the same name as the ROS method replaces the direct reading of this call.
                 for direct in found:
-                    if direct.file is other and direct.position == position and direct.role == endpoint.role:
+                    if direct.file is other and direct.position == position \
+                            and (direct.kind, direct.role) == (endpoint.kind, endpoint.role):
                         direct.is_helper = True
                 references = [""] if cls else [*map(cpp_reference, args), ""]
                 node = next(filter(None, (owner(other, position, item) for item in references)), None)
-                add(other, position, endpoint.role, interface,
+                add(other, position, endpoint.kind, endpoint.role, interface,
                     args[index] if index < len(args) else "<default argument>", node)
                 endpoint.is_helper = True
     return [endpoint for endpoint in found if not endpoint.is_helper]
