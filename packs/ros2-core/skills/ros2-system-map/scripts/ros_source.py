@@ -39,6 +39,7 @@ def map_evidence(item: object, change: Callable[[dict[str, object]], dict[str, o
         return [map_evidence(value, change) for value in item]
     if not isinstance(item, dict):
         return item
+    # A location in an external package also has a `url`; its path is not a path on this computer.
     return change(item) if item.keys() == {"path", "line"} else {key: map_evidence(value, change) for key, value in item.items()}
 
 

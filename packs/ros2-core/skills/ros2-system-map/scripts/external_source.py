@@ -22,6 +22,9 @@ from ros_source import evidence, map_evidence, read_source
 from source_boundary import package_name
 
 
+# The words of a command, in one string or in a list of strings.
+GAP = r"""(?:\s+|['"]\)?\s*,\s*['"])"""
+ROS2_COMMAND = re.compile(rf"\bros2{GAP}(run|launch){GAP}(\w[\w-]*){GAP}([\w./-]+)")
 MANIFEST = "sources.json"
 CPP_INTERFACE = re.compile(r"(?<![\w:])(?:::)?\w+::(?:msg|srv|action)::[A-Z]\w*")
 CPP_HEADER = re.compile(r'^[ \t]*#[ \t]*include[ \t]*["<]((\w+)/(msg|srv|action)/(?:\w+/)*(\w+)\.\w+)[">]', re.MULTILINE)
@@ -53,9 +56,13 @@ class ExternalSource:
     commit: str
     package_url: str
 
+    @property
+    def prefix(self) -> str:
+        return f"external:{self.package}/"
+
     def pin(self, place: dict[str, object]) -> dict[str, object]:
         path = str(place["path"])
-        return {**place, "path": f"external:{self.package}/{path}",
+        return {**place, "path": self.prefix + path,
                 "url": f"{self.package_url}/{quote(os.fsencode(path))}#L{place['line']}"}
 
     def record(self) -> dict[str, object]:
@@ -93,7 +100,7 @@ def read_sources(directory: Path, root: Path) -> list[ExternalSource]:
         raise ExternalSourceError(f"cannot read {manifest}: {error}") from error
     if not isinstance(content, dict) or not all(isinstance(entry, dict) for entry in content.values()):
         raise ExternalSourceError(f"{manifest} must be a JSON object that gives url, commit and package_url for each package")
-    if unknown := sorted(path.name for path in directory.iterdir() if path.is_dir() and path.name not in content):
+    if unknown := sorted(path.name for path in directory.iterdir() if path.name not in {*content, MANIFEST}):
         raise ExternalSourceError(f"{manifest} has no entry for {', '.join(unknown)}")
     found = []
     for package, entry in sorted(content.items()):
@@ -115,6 +122,8 @@ def check_folder(folder: Path, name: str, package: str) -> None:
     for path in [folder, *sorted(folder.rglob("*"))]:
         if path.is_symlink():
             raise ExternalSourceError(f"{name}: {path} is a link; only files of the package itself can be used")
+        if path.exists() and not os.access(path, os.R_OK):
+            raise ExternalSourceError(f"{name}: cannot read {path}")
     if not (folder / "package.xml").is_file():
         raise ExternalSourceError(f"{name}: {folder / 'package.xml'} does not exist; fetch it with the other files")
     if (found := package_name(folder / "package.xml")) != package:
@@ -126,7 +135,7 @@ def check_folder(folder: Path, name: str, package: str) -> None:
 def pin_tree(tree: Tree, source: ExternalSource) -> None:
     """Mark everything in the graph of an external package, and give it ids and links of its own."""
     graph = tree.graph = map_evidence(tree.graph, source.pin)
-    prefix = f"external:{source.package}/"
+    prefix = source.prefix
     for item in [*graph["nodes"], *graph["launch_files"], *graph["instances"], *graph["symbols"]]:
         item["external"] = True
     for file in graph["launch_files"]:
@@ -139,7 +148,7 @@ def pin_tree(tree: Tree, source: ExternalSource) -> None:
                       bases=[{**base, "symbol": base["symbol"] and prefix + base["symbol"]} for base in symbol["bases"]])
 
 
-def known(item: dict[str, object] | None) -> tuple[str | None, str | None]:
+def setting_text(item: dict[str, object] | None) -> tuple[str | None, str | None]:
     """Return the text of a setting, also a default, and a note when it is only a default."""
     if item is None:
         return None, None
@@ -150,7 +159,7 @@ def known(item: dict[str, object] | None) -> tuple[str | None, str | None]:
 
 def shared_file(path: dict[str, object]) -> tuple[str | None, str, str | None]:
     """Return (package, path in the package, note) for a file that a launch file names."""
-    text, note = known(path)
+    text, note = setting_text(path)
     if text is not None and text.startswith(SHARE):
         package, _, rest = text[len(SHARE):].partition(")")
         return package.strip(), rest.strip("/"), note
@@ -174,6 +183,15 @@ def share_lookups(path: Path):
             yield match.group(1), find_line(text, match.start())
 
 
+def namespaces(file: CppFile) -> set[str]:
+    """Return the last two parts of each namespace that a file declares."""
+    found = set()
+    for start, end, _ in file.namespaces:
+        around = sorted(item for item in file.namespaces if item[0] <= start and end <= item[1])
+        found.add("::".join("::".join(name for _, _, name in around).split("::")[-2:]))
+    return found
+
+
 def interface_mentions(tree: Tree):
     """Yield (package, kind, name, file, line) for each interface that code or a definition names."""
     for file in tree.python:
@@ -188,9 +206,14 @@ def interface_mentions(tree: Tree):
                 if name.split("/")[2][:1].isupper():
                     yield name.split("/")[0], "interface", name, file.path, item.lineno
     named: dict[str, str] = {}
+    # A project can have a namespace such as `robot::action` that holds no interfaces.
+    own = {scope for file in tree.cpp for scope in namespaces(file)}
+    own -= {f"{match.group(2)}::{match.group(3)}" for file in tree.cpp for match in CPP_HEADER.finditer(file.source)}
     for file in tree.cpp:
         for match in CPP_INTERFACE.finditer(file.code):
             name = str(canonical(match.group()))
+            if "::".join(name.split("/")[:2]) in own:
+                continue
             named[name.replace("_", "").lower()] = name
             yield name.split("/")[0], "interface", name, file.path, find_line(file.code, match.start())
     for file in tree.cpp:
@@ -221,9 +244,9 @@ class Uses:
         if package in self.selected:
             return
         use = self.packages.setdefault(package, {}).setdefault(
-            (kind, name), {"kind": kind, "name": name, "read": read, "note": note, "evidence": []})
-        if place not in use["evidence"]:
-            use["evidence"].append(place)
+            (kind, name), {"kind": kind, "name": name, "read": read, "note": note, "places": []})
+        if place not in use["places"]:
+            use["places"].append(place)
 
     def add_unresolved(self, kind: str, item: dict[str, object], place: dict[str, object]) -> None:
         self.unresolved.append({"kind": kind, "expression": item["expression"], "evidence": place})
@@ -237,20 +260,23 @@ class ExternalPackages:
         for package in self.others:
             if package in selected.packages:
                 raise ExternalSourceError(f"package {package} is in the selected source, so it cannot be external")
+        self.trees = [selected, *(tree for _, tree in others)]
         self.uses = Uses(selected.packages)
-        for tree in [selected, *(tree for _, tree in others)]:
+        for tree in self.trees:
             self.add_interfaces(tree)
+        # Pinning changes the ids of launch files, which are paths until then.
         lookups = [(package, self.place(tree, tree.root / file["id"], line))
-                   for tree in [selected, *(tree for _, tree in others)] for file in tree.graph["launch_files"]
+                   for tree in self.trees for file in tree.graph["launch_files"]
                    for package, line in share_lookups(tree.root / file["id"])]
         for source, tree in others:
             pin_tree(tree, source)
-        for tree in [selected, *(tree for _, tree in others)]:
+        for tree in self.trees:
             self.add_launches(tree)
-        # An include or a parameter file already shows why its package is looked up.
-        launched = {name for name, uses in self.uses.packages.items() if any("interface" not in kind for kind, _ in uses)}
+        # A use in the same launch file already shows why its package is looked up.
+        launched = {(name, place["path"]) for name, uses in self.uses.packages.items() for use in uses.values()
+                    for place in use["places"]}
         for package, place in lookups:
-            if package not in launched:
+            if (package, place["path"]) not in launched:
                 self.uses.add(package, "package folder", package, place, package in self.others)
         self.merge()
 
@@ -263,8 +289,7 @@ class ExternalPackages:
 
     def other_tree(self, tree: Tree, package: str) -> Tree | None:
         """Return the tree that holds a package, when it is not the tree that names it."""
-        owners = [other for other in [self.selected, *(other for _, other in self.others.values())]
-                  if package in other.implementations.packages]
+        owners = [other for other in self.trees if package in other.implementations.packages]
         return owners[0] if owners and owners[0] is not tree else None
 
     def add_interfaces(self, tree: Tree) -> None:
@@ -281,29 +306,51 @@ class ExternalPackages:
             self.add_files("parameter file", [item for item in instance["parameters"] if item["kind"] == "file"], tree)
             if instance["package"] is None:
                 continue
-            package, note = known(instance["package"])
+            package, note = setting_text(instance["package"])
             kind = "component" if instance["plugin"] else "executable"
             target = instance["plugin"] or instance["executable"]
             if package is None:
                 self.uses.add_unresolved(kind, instance["package"], instance["evidence"])
                 continue
-            if instance["package"]["value"] and (other := self.other_tree(tree, package)):
-                other.implementations.link(instance)
-                instance["implementation_evidence"] = [self.pin(other, item) for item in instance["implementation_evidence"]]
-            name, name_note = known(target)
-            note = note or name_note or (instance["implementation_note"] if package in self.others else None)
+            name, name_note = setting_text(target)
+            read = bool(instance["implementations"])
+            if other := self.other_tree(tree, package):
+                nodes, places, missing = self.find(other, package, name, bool(instance["plugin"]))
+                read = bool(nodes)
+                # A default is not proof of what is launched, so it gives no link.
+                if note is None and name_note is None and name is not None:
+                    instance.update(implementations=nodes, implementation_evidence=places, implementation_note=missing)
+                note = note or name_note or missing
             self.uses.add(package, kind, name or str((target or instance["package"])["expression"]), instance["evidence"],
-                          bool(instance["implementations"]), note)
+                          read, note or name_note)
         for file in tree.graph["launch_files"]:
             self.add_files("launch file", file["includes"], tree)
             for include in file["includes"]:
                 self.add_files("parameter file", [item for item in include["parameters"] if item["kind"] == "file"], tree)
+            for item in file["unresolved"]:
+                for command, package, name in ROS2_COMMAND.findall(str(item["expression"])):
+                    self.add_command(command, package, name, item["evidence"], self.other_tree(tree, package))
+
+    def find(self, tree: Tree, package: str, name: str | None, plugin: bool) -> tuple[list[str], list, str | None]:
+        """Return the nodes that an executable or component of a package runs, the evidence, and the reason for none."""
+        if name is None:
+            return [], [], "the executable name is not resolved"
+        nodes, places, missing = (tree.implementations.component if plugin else tree.implementations.executable)(package, name)
+        return nodes, [self.pin(tree, item) for item in places], missing
+
+    def add_command(self, command: str, package: str, name: str, place: dict[str, object], tree: Tree | None) -> None:
+        if command == "run":
+            nodes, _, missing = self.find(tree, package, name, False) if tree else ([], [], None)
+            self.uses.add(package, "executable", name, place, bool(nodes), missing)
+        else:
+            read = tree is not None and any(str(file["id"]).split("/")[-1] == name for file in tree.graph["launch_files"])
+            self.uses.add(package, "launch file", name, place, read)
 
     def add_files(self, kind: str, items: list[dict[str, object]], tree: Tree) -> None:
         for item in items:
             package, name, note = shared_file(item["path"])
             if package is None:
-                if known(item["path"])[0] is None:
+                if setting_text(item["path"])[0] is None:
                     self.uses.add_unresolved(kind, item["path"], item["evidence"])
                 continue
             if other := self.other_tree(tree, package):
@@ -321,8 +368,8 @@ class ExternalPackages:
             for key in ("nodes", "endpoints", "unattributed", "launch_files", "instances", "symbols"):
                 graph[key].extend(tree.graph[key])
             for item in tree.graph["interfaces"]:
-                known_item = interfaces.setdefault(item["name"], {**item, "external": True})
-                known_item["definitions"] = known_item["definitions"] or item["definitions"]
+                joined = interfaces.setdefault(item["name"], {**item, "external": True})
+                joined["definitions"] = joined["definitions"] or item["definitions"]
         graph["interfaces"] = [interfaces[name] for name in sorted(interfaces)]
         candidates = Candidates(self.selected.root)
         packages = []

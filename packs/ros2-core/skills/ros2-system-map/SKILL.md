@@ -59,8 +59,8 @@ A package is external when the selected source uses it but does not contain it. 
    python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --external-uses uses.json
    ```
 
-   - `packages[].uses`: each interface, executable, component, launch file, parameter file, or package folder that is used, with `evidence`. For an interface, `evidence` has one place in each file. `interface header` means that the source includes the header but does not write the type name.
-   - `packages[].versions`: candidates from `package.xml`, `find_package`, `.repos` files, `.gitmodules`, and CMake `FetchContent` or `ExternalProject`. `conflict` is true when two of them cannot hold together. Only files in the source root are read.
+   - `packages[].uses`: each interface, executable, component, launch file, parameter file, or package folder that is used, with its `places`. For an interface, `places` has one place in each file. `interface header` means that the source includes the header but does not write the type name.
+   - `packages[].versions`: candidates from `package.xml`, `find_package`, `.repos` files, `.gitmodules`, and CMake `FetchContent` or `ExternalProject`. `conflict` is true when two of them cannot hold together; declarations with different `condition` attributes are not compared. Only files in the source root are read.
    - `repositories`: every repository in a dependency file. One repository can hold several packages, so match the other packages by hand. A submodule has its commit in git: `git -C <repository> ls-tree HEAD <path>`.
    - `unresolved`: uses whose package name depends on a launch argument or expression.
 2. Ask the user which packages to read, and confirm the repository and the revision of each one. Show all candidates with their files, and name each conflict. If there is no candidate, propose the branch of the target ROS distribution and say that it is your proposal. Never select a revision silently. Do not send names from a private workspace to a hosting site or a search engine; request only the confirmed repository.
@@ -96,7 +96,7 @@ A package is external when the selected source uses it but does not contain it. 
    ```
 
    `package_url` is the web page of the package folder at that commit. The command makes each link from it: `<package_url>/<path>#L<line>`. On GitHub, use `/blob/` as shown.
-6. Run the command with `--external-sources <directory>`, and add this option to every later command for this map. The command refuses bad input with the reason. With `--external-uses`, the new report shows what is still not read. A use whose evidence has a `url` is in an external file, such as `Vector3` in `Twist.msg`. Read these only when the user wants to go deeper.
+6. Run the command with `--external-sources <directory>`, and add this option to every later command for this map. The command refuses bad input with the reason. With `--external-uses`, the new report shows what is still not read. A use whose places all have a `url` is in an external file, such as `Vector3` in `Twist.msg`. Read these only when the user wants to go deeper.
 7. Delete the temporary directory after the last run. The page does not need it.
 
 **Temporary copy.** If single files cannot be read, or the user wants the full package, ask the user before you clone. State the repository, the commit, and the temporary location. After consent, make the copy outside the source root, treat it as read-only, and do not build or run anything in it:

@@ -22,7 +22,14 @@ SUBMODULE = re.compile(r"""^[ \t]*\[submodule[ \t]+"([^"]*)"\](.*?)(?=^[ \t]*\[|
 
 
 def without_credentials(text: str) -> str:
-    return re.sub(r"(https?://)[^/\s@\"']*@", r"\1", text)
+    return re.sub(r"(\w://)[^/\s\"']*@", r"\1", text)
+
+
+def repository(url: object) -> str:
+    """Return host and path, which are the same for the https and the ssh address of a repository."""
+    text = re.sub(r"^\w+://(?:[^/]*@)?|^[^/@:]+@", "", str(url)).rstrip("/").removesuffix(".git")
+    host, _, path = text.partition("/") if "://" in str(url) else text.partition(":")
+    return f"{host.lower()}/{path}"
 
 
 class Candidates:
@@ -49,6 +56,8 @@ class Candidates:
             if limits := LIMIT.findall(match.group(2)):
                 self.add(self.limits, "package.xml", path, find_line(text, match.start()), match.group(3),
                          ", ".join(f"{SIGNS[sign]} {version}" for sign, version in limits), " ".join(match.group().split()))
+                condition = re.search(r"""\bcondition\s*=\s*("[^"]*"|'[^']*')""", match.group(2))
+                self.limits[-1]["condition"] = condition and condition.group(1)[1:-1]
 
     def read_cmake(self, path: Path, text: str) -> None:
         for name, arguments, line in cmake_commands(text):
@@ -120,8 +129,11 @@ def excluded(limits: list[tuple[str, tuple[int, ...]]]) -> bool:
 def is_conflict(candidates: list[dict[str, object]]) -> bool:
     """Tell whether two declarations cannot hold together. A branch and a version limit cannot be compared."""
     for one, other in combinations(candidates, 2):
+        conditions = {item.get("condition") for item in (one, other)}
+        if len(conditions) > 1 and None not in conditions:
+            continue  # They can apply to different ROS distributions.
         if one["url"] and other["url"]:
-            if len({str(item["url"]).rstrip("/").removesuffix(".git") for item in (one, other)}) > 1:
+            if repository(one["url"]) != repository(other["url"]):
                 return True
             if one["version"] and other["version"] and one["version"] != other["version"]:
                 return True

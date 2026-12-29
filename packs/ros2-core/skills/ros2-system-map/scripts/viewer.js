@@ -214,7 +214,7 @@ const externalLink = name => `${select('package', name, name)} ${externalState(n
 
 function externalIndex() {
   // A use in a file of another external package is not a use by the selected source.
-  const isDirect = item => item.uses.some(use => use.evidence.some(place => !place.url));
+  const isDirect = item => item.uses.some(use => use.places.some(place => !place.url));
   const entry = item => `${externalLink(item.name)} <small>${counted(item.uses.length, 'use')}${item.conflict ? ', versions conflict' : ''}</small>`;
   const all = [...externals.values()];
   return section('Used by the selected source', all.filter(isDirect).map(entry))
@@ -227,7 +227,7 @@ function externalUnresolved() {
 }
 
 const versionItem = item => configured(`${item.version === null ? '<span class="warn">no version known</span>' : code(item.version)}
-  <small>${escape(item.kind)}</small>${item.url ? `<br>${outside(item.url, breakable(item.url))}` : ''}<br>${code(item.expression)}`, item);
+  <small>${escape(item.kind)}</small>${item.condition ? `<br>only ${code(item.condition)}` : ''}${item.url ? `<br>${outside(item.url, breakable(item.url))}` : ''}<br>${code(item.expression)}`, item);
 
 function externalRepositories() {
   return section('Repositories in dependency files', (graph.dependency_repositories ?? []).map(item =>
@@ -257,7 +257,7 @@ function externalUses(name) {
     .map(entry => `<pre>${escape(entry.content)}</pre>${source(entry.evidence)}`).join('') ?? '';
   return section('Uses', (item?.uses ?? []).map(use => `${code(use.name)} <small>${escape(use.kind)}</small>
     ${use.read ? '' : `<span class="external">${missing}</span>`}${use.kind === 'interface' ? definition(use) : ''}
-    <div class="meta">${use.note ? `${escape(use.note)}<br>` : ''}Used at: ${use.evidence.map(source).join('<br>')}</div>`));
+    <div class="meta">${use.note ? `${escape(use.note)}<br>` : ''}Used at: ${use.places.map(source).join('<br>')}</div>`));
 }
 
 // Launch configuration

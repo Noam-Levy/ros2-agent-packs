@@ -30,7 +30,7 @@ def by_name(graph):
 
 
 def uses(package, **only):
-    return {(use["kind"], use["name"]): [(e["path"], e["line"]) for e in use["evidence"]] for use in package["uses"]
+    return {(use["kind"], use["name"]): [(e["path"], e["line"]) for e in use["places"]] for use in package["uses"]
             if all(use[key] == value for key, value in only.items())}
 
 
@@ -89,6 +89,26 @@ class UsesTests(unittest.TestCase):
             "maps": {("package folder", "maps"): [("p/b.launch.xml", 3)]},
             "worlds": {("package folder", "worlds"): [("p/a.launch.py", 7)]}})
 
+    def test_packages_in_ros2_commands_are_uses(self):
+        graph = extract_sources({
+            "p/package.xml": PACKAGE.format(""),
+            "p/a.launch.py": "from launch import LaunchDescription\nfrom launch.actions import ExecuteProcess\n"
+                             "from launch.substitutions import FindExecutable\n"
+                             "def generate_launch_description():\n    pkg = f()\n    return LaunchDescription([\n"
+                             "        ExecuteProcess(cmd=['ros2', 'launch', 'a', 'x.launch.py']),\n"
+                             "        ExecuteProcess(cmd=['ros2 run b tool'], shell=True),\n"
+                             "        ExecuteProcess(cmd=[FindExecutable(name='ros2'), 'run', 'c', 'tool']),\n"
+                             "        ExecuteProcess(cmd=['ros2', 'launch', pkg, 'x.launch.py'])])\n",
+            "p/b.launch.xml": '<launch>\n<executable cmd="ros2 run d tool"/></launch>'})
+        self.assertEqual({name: uses(package) for name, package in by_name(graph).items()}, {
+            "a": {("launch file", "x.launch.py"): [("p/a.launch.py", 7)]}, "b": {("executable", "tool"): [("p/a.launch.py", 8)]},
+            "c": {("executable", "tool"): [("p/a.launch.py", 9)]}, "d": {("executable", "tool"): [("p/b.launch.xml", 2)]}})
+
+    def test_a_namespace_of_the_source_is_not_an_external_package(self):
+        graph = extract_sources({"p/package.xml": PACKAGE.format(""), "p/a.cpp":
+                                 "namespace lib { namespace action { struct Move {}; } }\nlib::action::Move move;\nq::action::Go go;\n"})
+        self.assertEqual(list(by_name(graph)), ["q"])
+
     def test_python_imports_are_uses(self):
         graph = extract_sources({"p/package.xml": PACKAGE.format(""), "p/a.py": (
             "from geometry_msgs.msg import Point, Pose as P\nimport nav_msgs.srv as s\nfrom std_msgs import msg\n"
@@ -128,6 +148,10 @@ class VersionTests(unittest.TestCase):
             ("repos", None, None, None), ("fetchcontent_declare", "w", "https://e.org/w.git", None)])
         self.assertNotIn("secret", json.dumps(graph))
         self.assertIn("${TAG}", graph["dependency_repositories"][3]["expression"])
+        for url in ("HTTPS://bob:secret@e.org/y", "ssh://bob:secret@e.org/y", "https://bob:se@secret@e.org/y"):
+            graph = extract_sources({"a.repos": f"repositories:\n  y:\n    type: git\n    url: {url}\n"})
+            self.assertTrue(graph["dependency_repositories"][0]["url"].endswith("://e.org/y"))
+            self.assertNotIn("secret", json.dumps(graph))
 
     def conflict(self, *attributes, repos=()):
         files = {f"p{i}/package.xml": f"<package><name>p{i}</name><depend {a}>driver</depend></package>"
@@ -147,6 +171,11 @@ class VersionTests(unittest.TestCase):
         self.assertTrue(self.conflict(repos=[(url, "main"), (url, "humble")]))
         self.assertTrue(self.conflict(repos=[(url, "main"), ("https://e.org/fork/driver", "main")]))
         self.assertFalse(self.conflict(repos=[(url, "main"), (url + ".git", "main")]))
+        self.assertFalse(self.conflict(repos=[("https://e.org/a/driver", "main"), ("git@e.org:a/driver.git", "main"),
+                                              ("ssh://git@e.org/a/driver", "main")]))
+        limits = ('version_lt="2" condition="$ROS_DISTRO == humble"', 'version_gte="2" condition="$ROS_DISTRO == jazzy"')
+        self.assertFalse(self.conflict(*limits))
+        self.assertTrue(self.conflict(limits[0], 'version_gte="2"'))
 
 
 def fetched(files, entries, root_files=None, **options):
@@ -233,6 +262,14 @@ class ReadTests(unittest.TestCase):
         self.assertIn("no recognized node", graph["instances"][0]["implementation_note"])
         self.assertEqual(graph["launch_files"][1]["includes"][0]["file"], {"path": "p/b.launch.xml", "line": 1})
 
+    def test_a_default_package_is_read_but_gives_no_proven_link(self):
+        graph = fetched({**FILES, "d/CMakeLists.txt": "install(PROGRAMS run.py DESTINATION lib/d RENAME run)", "d/run.py":
+                         "from rclpy.node import Node\nclass Run(Node):\n    pass\nRun('x')\n"}, {"d": ENTRY}, {
+            "p/package.xml": PACKAGE.format(""),
+            "p/a.launch.xml": '<launch><arg name="q" default="d"/><node pkg="$(var q)" exec="run"/></launch>'})
+        self.assertEqual(list(uses(by_name(graph)["d"], read=True)), [("executable", "run")])
+        self.assertEqual(graph["instances"][0]["implementations"], [])
+
     def test_bad_input_is_refused_with_its_reason(self):
         def refused(reason, entries, files=FILES, **options):
             with self.subTest(reason=reason, entries=entries), self.assertRaisesRegex(ValueError, reason):
@@ -256,6 +293,7 @@ class ReadTests(unittest.TestCase):
         refused("cannot read", "{")
         refused("cannot read", "[" * 100000)
         refused("no entry for e", {"d": ENTRY}, {**FILES, "e/package.xml": PACKAGE.format("")})
+        refused("no entry for stray.msg", {"d": ENTRY}, {**FILES, "stray.msg": "int8 a"})
         refused("does not exist", {"d": ENTRY}, {})
         refused("names the package q", {"d": ENTRY}, {"d/package.xml": "<package><name>q</name></package>"})
         refused("another package", {"d": ENTRY}, {**FILES, "d/sub/package.xml": PACKAGE.format("")})
@@ -354,7 +392,7 @@ class PageTests(unittest.TestCase):
         lidar = next(package for package in graph["external_packages"] if package["name"] == "acme_lidar")
         lidar["source"].update(url="javascript:alert(1)", package_url='https://e.org/"onclick="alert(1)', version=hostile)
         lidar["uses"][0].update(name=hostile, note=hostile, kind=hostile)
-        lidar["uses"][0]["evidence"][0]["url"] = "javascript:alert(1)"
+        lidar["uses"][0]["places"][0]["url"] = "javascript:alert(1)"
         lidar["versions"][0].update(url="data:text/html,x", version=hostile, expression=hostile, kind=hostile)
         graph["external_unresolved"][0].update(kind=hostile, expression=hostile)
         graph["dependency_repositories"][0].update(name=hostile)
