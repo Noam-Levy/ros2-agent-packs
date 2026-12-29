@@ -1,6 +1,6 @@
 ---
 name: ros2-system-map
-description: Build and explore an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, code symbols, and used external packages in selected source trees.
+description: Build and explore an offline static map of ROS 2 packages, nodes, topics, services, actions, interface definitions, QoS findings, launch configuration, code symbols, and used external packages in selected source trees, and show what changed since an earlier map and what the changes can affect.
 ---
 
 # ROS 2 system map
@@ -115,7 +115,7 @@ In the map, everything from an external file is marked external, its path starts
 
 The script does not call a model. You, the agent that runs this skill, write one concise description for each function and class. A map is complete only when the command reports `0 of N symbols have no description`.
 
-1. If the user has an earlier page of the same source root, add `--earlier <earlier.html>` to each command below. It can be the same file as the output. The command reuses the description of each symbol whose code is unchanged, so only new and changed symbols remain. Write the list of symbols that need a description:
+1. If the user has an earlier page of the same source root, add `--earlier <earlier.html>` to each command below. Use a copy of it that no command writes to, because the page also shows the [changes since the earlier map](#compare-with-an-earlier-map). The command reuses the description of each symbol whose code is unchanged, so only new and changed symbols remain. Write the list of symbols that need a description:
 
    ```bash
    python3 <path-to-this-skill>/scripts/build_static_map.py <source-root> <output.html> --undescribed todo.json
@@ -134,6 +134,20 @@ The script does not call a model. You, the agent that runs this skill, write one
 The page labels each description as model inferred, and marks each symbol that has none. A description never changes layout or style. Ids hold the file path and the qualified name, not the content: when the source of a symbol changes, write its description again, and do not pass its old batch. The command warns about descriptions of symbols that no longer exist.
 
 With `--earlier`, a symbol is unchanged when its file path, qualified name, and code are the same. Comments, line breaks, spacing, and moved lines do not count as a change. Python docstrings, decorators, and a change anywhere inside a class or an outer function do count. In a C++ file where an `#if` branch opens or closes a brace that the branch does not match, any change in the file counts. A description in `--descriptions` replaces a reused one. A page from a version that did not record the code of symbols is refused.
+
+## Compare with an earlier map
+
+`--earlier <earlier.html>` also compares the new map with that page. Give the page that the user supplies; the command keeps no history. Do not use the output file as the earlier page: the next run then compares the new map with itself. The command prints the number of changes, and a `note` for each condition that can make the comparison misleading. Report the notes.
+
+- `revision` records the map: the commit of each git repository in the source root and if it has uncommitted changes, the target environment, and the analysis time. It holds no remote URL, user name, or absolute path. Changes in `.html` and `.json` files are not counted, because the command writes such files and the map does not read them.
+- Add `--environment <name>`, such as `humble`, when the user names the target environment. Without it, the command records `ROS_DISTRO` of the sourced environment, or `unknown`. The name is a label: QoS defaults are always those of ROS 2 Humble.
+- The time makes each page different. Set `SOURCE_DATE_EPOCH` for a page that is the same, byte for byte, for the same input.
+- `comparison.changes` lists added, removed, and changed packages, external packages, dependency declarations, nodes, endpoints with their QoS, connections, interface definitions, launch files, node instances, and symbols. Changes in the launch views are listed once, with the views they apply to. New and solved errors are first, then connections and interface definitions.
+- A renamed or moved item is one removed and one added item. Do not report it as a rename. Moved lines, and comments in code, are not a change. A changed class can be a class with a changed member; `note` says so.
+- When a node moves to another file and keeps its id, its connections and endpoints are compared as usual. When an id gets or loses its `@file`, a note says that it is the same node.
+- `comparison.relations` holds what depends on the changes, as `[dependent, relation, on]` with numbers in `things` and `relation_names`. The page shows the direct effects first, and one more step each time the user asks. Report them as potential impact, and never as proof that something breaks. `hidden` gives the number of unresolved items that can hide more.
+- The values in a parameter file are compared only when they decide a final name in a launch view. Changes in build files show only through what they change in the map.
+- A page of another source tree, or of another folder of the same tree, gives a note. So does a page from another version of this tool. An older page without `revision` gives its descriptions, but no comparison.
 
 ## Launch configuration
 
@@ -178,7 +192,7 @@ With `--earlier`, a symbol is unchanged when its file path, qualified name, and 
 
 ## Scope and limitations
 
-This version covers static communication, launch configuration, and code symbols. It does not yet cover runtime snapshots or map revision comparisons. In the source view, names from parameters, loops, or other expressions stay unresolved. A launch view also resolves names from parameters, constructor defaults, and variables with one value; a value that the code can change stays unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one file become one node. The QoS of services and actions is not read. A creation method that Python code stores in a variable and calls later is not recognised. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
+This version covers static communication, launch configuration, and code symbols. It does not yet cover runtime snapshots. In the source view, names from parameters, loops, or other expressions stay unresolved. A launch view also resolves names from parameters, constructor defaults, and variables with one value; a value that the code can change stays unresolved. Python class boundaries use Python's AST; C++ boundaries use brace matching, so macros and unusual C++ syntax may remain unrecognized. Classes are matched by name without namespace, and classes with the same name in one file become one node. The QoS of services and actions is not read. A creation method that Python code stores in a variable and calls later is not recognised. Type adapters are not resolved to their ROS type, and the services that ROS adds to each node are not listed. Generic publishers and subscriptions, `tf2_ros` broadcasters and listeners, and the camera info topics of `image_transport` camera calls are not extracted.
 
 The symbol index holds every Python function and class, every C++ class and function that has a body, and every pure virtual function. It does not hold other C++ functions without a body in the source root, lambdas, or code that a macro generates. `calls` holds only the calls that source proves. A call through an object of unknown type, or to an overloaded name, is in `unresolved_calls` with its source line. A call to a name that no symbol in the source root has is not listed. The configuration of an instance does not show what a group with `scoped=False` changes, or the ROS arguments inside `arguments` and `ros_arguments`; the raw text is shown there, and the launch views apply them.
 

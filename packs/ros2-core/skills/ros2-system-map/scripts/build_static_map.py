@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from comparison import compare
 from connections import connect
 from cpp_names import CppNames
 from cpp_qos import CppQos
@@ -24,6 +25,7 @@ from launch_python import PythonLaunch, is_launch_file
 from launch_source import LaunchFile, without_trees
 from launch_values import literal
 from launch_views import launch_views
+from map_revision import map_revision
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_name, python_interface
 from python_names import PyNames
 from python_qos import python_qos
@@ -264,8 +266,8 @@ def read_descriptions(paths: list[Path]) -> dict[str, str]:
     return found
 
 
-def read_earlier(path: Path) -> list[dict[str, object]]:
-    """Return the symbols of a page that this command wrote before."""
+def read_earlier(path: Path) -> dict[str, object]:
+    """Return the graph of a page that this command wrote before."""
     try:
         page = path.read_text(encoding="utf-8")
     except (OSError, ValueError) as error:
@@ -283,7 +285,7 @@ def read_earlier(path: Path) -> list[dict[str, object]]:
     if "symbols" not in graph or not all("code" in item and "description" in item for item in symbols):
         raise ValueError(f"{path} was made by an older version, which did not record the code of each symbol; "
                          "its descriptions cannot be reused, so run the command without --earlier")
-    return symbols
+    return graph
 
 
 def relative_to_page(item: object, root: Path, folder: Path) -> object:
@@ -303,7 +305,10 @@ def main() -> None:
     parser.add_argument("--descriptions", type=Path, nargs="+", default=[], metavar="JSON",
                         help="files that map symbol ids to model-written descriptions")
     parser.add_argument("--earlier", type=Path, metavar="HTML",
-                        help="earlier page of this source tree; the descriptions of unchanged symbols are reused")
+                        help="earlier page of this source tree; the map shows the changes since then, and reuses the descriptions of "
+                             "unchanged symbols")
+    parser.add_argument("--environment", metavar="NAME",
+                        help="target ROS environment, such as humble; the default is that of the sourced ROS environment")
     parser.add_argument("--undescribed", type=Path, metavar="JSON",
                         help="write the symbols that still need a description to this file")
     parser.add_argument("--external-uses", type=Path, metavar="JSON",
@@ -316,7 +321,8 @@ def main() -> None:
         parser.error(f"source directory does not exist: {root}")
     try:
         descriptions = read_descriptions(args.descriptions)
-        earlier = read_earlier(args.earlier) if args.earlier else []
+        earlier = read_earlier(args.earlier) if args.earlier else None
+        revision = map_revision(root, args.output.parent.resolve(), args.environment)
     except ValueError as error:
         parser.error(str(error))
     try:
@@ -324,10 +330,16 @@ def main() -> None:
     except ExternalSourceError as error:
         parser.error(str(error))
     symbols, instances = graph["symbols"], graph["instances"]
-    reused = {key: text for key, text in reusable(symbols, earlier).items() if key not in descriptions}
+    reused = {key: text for key, text in reusable(symbols, earlier["symbols"] if earlier else []).items() if key not in descriptions}
     for symbol_id in describe(symbols, {**reused, **descriptions}):
         print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
+    graph["revision"] = revision
+    if earlier and "revision" in earlier:
+        graph["comparison"] = compare(graph, earlier, root)
+    elif earlier:
+        print(f"warning: {args.earlier} was made by an older version, which did not record its source revision; its descriptions are "
+              "reused, but the map does not show the changes since then", file=sys.stderr)
     packages = graph["external_packages"]
     if args.external_uses:
         write_json(args.external_uses, {"packages": packages, "unresolved": graph["external_unresolved"],
@@ -335,6 +347,7 @@ def main() -> None:
     if args.undescribed:
         write_json(args.undescribed, missing)
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    same_file = args.earlier is not None and args.output.exists() and args.output.samefile(args.earlier)
     # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.
     args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8",
                            errors="backslashreplace")
@@ -344,6 +357,14 @@ def main() -> None:
     print(f"{sum(not item['source'] for item in packages)} of {len(packages)} external packages were not read")
     if args.earlier:
         print(f"{len(reused)} descriptions reused from {args.earlier}")
+    if "comparison" in graph:
+        changes = graph["comparison"]["changes"]
+        print(f"{len(changes)} changes since the earlier map")
+        for note in graph["comparison"]["notes"]:
+            print(f"note: {note}")
+        if changes and same_file:
+            print(f"warning: the new page replaced {args.earlier}; to see these changes in the next map too, run the command with a copy of "
+                  "the earlier page", file=sys.stderr)
     print(f"{len(missing)} of {len(symbols)} symbols have no description")
 
 

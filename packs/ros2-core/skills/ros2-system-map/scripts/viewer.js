@@ -111,7 +111,17 @@ const views = {
   overview: {
     find: () => graph,
     title: () => scene.launch ? ['Launch view', scene.launch.id] : ['Map', 'Overview'],
-    sections: [overviewCounts, overviewFindings, overviewLaunch, overviewPackages],
+    sections: [overviewCounts, overviewChanges, overviewFindings, overviewLaunch, overviewRevision, overviewPackages],
+  },
+  changes: {
+    find: () => graph.comparison,
+    title: () => ['Map', 'Changes'],
+    sections: [changesIntroduction, changesByGroup],
+  },
+  change: {
+    find: index => graph.comparison?.changes[index],
+    title: change => [title(change.entity), change.name],
+    sections: [changeState, changeParts, changeImpact],
   },
   launched: {
     find: id => scene.launch ? scene.nodes.get(id) : undefined,
@@ -626,6 +636,9 @@ function related(kind, key) {
     found.package.add(entity);
     scene.nodes.forEach(node => node.package === entity && found.node.add(node.id));
     if (!found.node.size && (scene.launch || externals.has(entity))) return null;
+  } else if (kind === 'change') {
+    addChange(found, entity, addBoxes);
+    if (!found.node.size && !found.channel.size) return null;
   } else {
     let owner = kind === 'symbol' ? entity : null;
     while (owner && !owner.node) owner = symbols.get(owner.parent);
@@ -663,7 +676,7 @@ function paint() {
   byId('focus').disabled = !hasSelection();
 }
 
-const hasSelection = () => !['overview', 'unattributed', 'launch', 'code', 'external'].includes(selection.kind);
+const hasSelection = () => !['overview', 'changes', 'unattributed', 'launch', 'code', 'external'].includes(selection.kind);
 
 function choose(kind, key, {move = false} = {}) {
   const view = views[kind], entity = view.find(key);
@@ -696,6 +709,7 @@ function switchView(id) {
   scene = id ? launchScene(launchViews.get(id)) : sourceScene;
   [drawingWidth, drawingHeight] = drawings.get(id).size;
   canvas.replaceChildren(...drawings.get(id).parts);
+  markChanges(id);
   if (byId('view')) byId('view').value = id;
   search.value = '';
   matches = null;
