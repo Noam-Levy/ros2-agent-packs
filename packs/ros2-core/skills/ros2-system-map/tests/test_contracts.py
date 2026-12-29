@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import test_viewer_browser as viewer
 from test_static_map import CPP, NODE, SKILL_ROOT, builder, extract_sources
 
 
@@ -110,7 +111,7 @@ class A(Node):
 class B(Node):
   def f(self): self.create_service(S, 'x', cb)
 """}))
-        self.assertRegex(page, r'aria-label="Service /x: \S+/A to \S+/B')
+        self.assertRegex(page, r'aria-label="Service /x"')
 
 
 def package(name):
@@ -511,14 +512,11 @@ class PageTests(unittest.TestCase):
                           ("topic", "/log"): [("qos", "incomplete")], ("topic", "/mode"): [("interface", "error")],
                           ("service", "/reset"): [], ("action", "/dock"): []})
 
-    def test_each_connection_shows_its_worst_finding(self):
-        edges = {name: (classes, note) for classes, name, note in
-                 re.findall(r'<path class="([^"]+)"[^>]*aria-label="\w+ (/\w+): [^"(]*(\([^"]*\))?"', self.page)}
-        self.assertEqual(edges["/battery"], ("edge error", "(error)"))
-        self.assertEqual(edges["/state"], ("edge warning", "(warning)"))
-        self.assertEqual(edges["/log"], ("edge incomplete", "(incomplete)"))
-        self.assertEqual(edges["/reset"], ("edge", ""))
-        self.assertIn("2 errors, 1 warning, 1 incomplete", self.page)
+    def test_canvas_shows_errors_and_warnings_as_text(self):
+        labels = re.findall(r'data-select="channel"[^>]*aria-label="([^"]+)"', self.page)
+        self.assertEqual(sorted(labels), ["Action /dock", "Service /reset", "Topic /battery, 1 error", "Topic /log",
+                                          "Topic /mode, 1 error", "Topic /state, 1 warning"])
+        self.assertIn('<tspan class="error"> · 1 error</tspan>', self.page)
 
     def test_all_evidence_links_resolve_from_the_page(self):
         paths = []
@@ -533,6 +531,54 @@ class PageTests(unittest.TestCase):
         self.assertGreater(len(paths), 20)
         for path in set(paths):
             self.assertTrue((self.path.parent / path).resolve().is_file(), path)
+
+
+@unittest.skipUnless(viewer.BROWSER, "no Chrome or Chromium is installed")
+class ContractBrowserTests(unittest.TestCase):
+    drive = viewer.BrowserTests.drive
+
+    @classmethod
+    def setUpClass(cls):
+        cls.graph = builder.extract(SKILL_ROOT / "fixtures" / "contracts_ws")
+
+    def test_overview_lists_findings_and_opens_the_connection(self):
+        result = self.drive("""const overview = text('#details');
+            click([...document.querySelectorAll('#details [data-select=connection]')].find(e => e.textContent === '/battery'));
+            return {overview, details: text('#details'), tables: document.querySelectorAll('#details table').length};""")
+        self.assertIn("Errors: these cannot communicate 2", result["overview"])
+        self.assertIn("Warnings: these work, but their QoS is not equal 1", result["overview"])
+        self.assertIn("1 check not established", result["overview"])
+        for part in ("Incompatible QoS. reliability: offered best_effort, requested reliable", "float32 volts",
+                     "robot_msgs/msg/Battery.msg:1", "Publisher QoS", "from a named profile: rclcpp::SensorDataQoS",
+                     "Subscriber QoS", "written in source: ReliabilityPolicy.RELIABLE", "ROS default"):
+            self.assertIn(part, result["details"])
+        self.assertEqual(result["tables"], 2)
+
+    def test_service_and_action_connections_show_their_contract(self):
+        result = self.drive("""const open = key => { click(item('channel', key)); click(one('#details [data-select=connection]')); return text('#details'); };
+            return {service: open('service /reset'), action: open('action /dock'), log: open('topic /log')};""")
+        for part in ("service client operator/Operator", "service server robot/Robot", "bool soft"):
+            self.assertIn(part, result["service"])
+        self.assertNotIn("QoS", result["service"])
+        self.assertIn("string dock", result["action"])
+        self.assertIn("external", result["log"])
+        self.assertIn("Not established", result["log"])
+
+    def test_source_text_is_escaped(self):
+        graph = extract_sources({
+            "m/package.xml": package("m"), "m/msg/X.msg": "# <img src=x onerror=boom>\n",
+            "m/a.cpp": """class P : public rclcpp::Node { P() { create_publisher<m::msg::X>("/t", f("<b id='bad'>")); } };
+class S : public rclcpp::Node { S() { create_subscription<m::msg::X>("/t", 1, cb); } };"""})
+        result = self.drive("""click(item('channel', 'topic /t')); click(one('#details [data-select=connection]'));
+            return {text: text('#details'), tags: document.querySelectorAll('#details img, #bad').length};""", graph)
+        self.assertIn("<img src=x", result["text"])
+        self.assertEqual(result["tags"], 0)
+
+    def test_finding_text_fits_its_box(self):
+        result = self.drive("""return {outside: [...document.querySelectorAll('#canvas .channel text')].filter(text => {
+            const a = text.getBBox(), b = text.closest('g').querySelector('rect').getBBox();
+            return a.x + a.width > b.x + b.width; }).map(text => text.textContent)};""")
+        self.assertEqual(result["outside"], [])
 
 
 if __name__ == "__main__":

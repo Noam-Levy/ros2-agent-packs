@@ -4,138 +4,257 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from collections import Counter
+from pathlib import Path
+
+from layout import CHANNEL, NODE, Box, Item, groups, layered, page_width, shelves
 
 
-RENDERER_VERSION = "1.3.0"
-LEVELS = ["error", "warning", "incomplete"]
-CONTRACT_CSS = """.edge.error{stroke:#c62828;stroke-dasharray:8 4}.edge.warning{stroke:#b7791f}.edge.incomplete{stroke-dasharray:2 4}
-.finding{border-left:4px solid #587789;padding:4px 8px}.finding.error{border-color:#c62828}.finding.warning{border-color:#b7791f}
-.qos{border-collapse:collapse;font-size:13px}.qos th,.qos td{text-align:left;padding:2px 6px 2px 0;vertical-align:top}pre{overflow:auto}"""
-CONTRACT_JS = r"""
-const provenance={explicit:'explicit',profile:'from profile',default:'ROS default',unknown:'not established','not used':'not used with keep_all'};
-function qosTable(e){if(!e.qos)return '';const rows=Object.entries(e.qos.settings).map(([k,s])=>`<tr><th scope="row">${esc(k)}</th><td>${s.value===null?'unknown':esc(s.value)+(typeof s.value==='number'&&k!=='depth'?' s':'')}</td><td>${esc(provenance[s.provenance]??s.provenance)}<br><code>${esc(s.source)}</code> ${source(s.evidence)}</td></tr>`).join('');
-return `<details open><summary>${esc(e.role)} QoS: <code>${esc(e.qos.expression??'not written')}</code></summary><table class="qos">${rows}</table></details>`}
-function findingList(c){return (c.findings??[]).map(f=>`<p class="finding ${esc(f.level)}"><strong>${esc(f.level)}</strong> ${esc(f.message)}</p>`).join('')}
-function definition(e){if(!e.interface_type)return `<p><code>${esc(e.interface??'unknown')}</code>: interface type not established.</p>`;
-const i=(graph.interfaces??[]).find(x=>x.name===e.interface_type);
-if(!i||i.external)return `<p><code>${esc(e.interface_type)}</code>: external. Its definition is not in the source boundary.</p>`;
-return i.definitions.map(d=>`<details open><summary><code>${esc(i.name)}</code></summary><pre>${esc(d.content)}</pre>${source(d.evidence)}</details>`).join('')}
-function contract(a,b){return '<h3>Interface</h3>'+definition(a)+(a.interface_type!==b.interface_type||!a.interface_type?definition(b):'')+qosTable(a)+qosTable(b)}
-"""
+RENDERER_VERSION = "2.1.0"
+# The kinds with their own style in viewer.css, and the roles at the two ends of a connection.
+KINDS = {"topic": "publisher → subscriber", "service": "client → server", "action": "client → server"}
+MARGIN, HEADING, FRAME_PADDING = 32, 44, 14
+NODE_HEIGHT, CHANNEL_HEIGHT = 52, 30
+MAX_CHARACTERS = 38
 
 
-def worst(edge: dict[str, object]) -> str:
-    """Return the most serious finding level of a connection, or empty text."""
-    return min((str(finding["level"]) for finding in edge.get("findings", [])), key=LEVELS.index, default="")
+def quote(value: object) -> str:
+    return html.escape(str(value), quote=True)
 
 
-def finding_summary(connections: list[dict[str, object]]) -> str:
-    counts = Counter(finding["level"] for edge in connections for finding in edge.get("findings", []))
-    parts = [f"{counts[level]} {level}{'s' if counts[level] > 1 and level != 'incomplete' else ''}" for level in LEVELS if counts[level]]
-    return f"<p>Findings: {', '.join(parts)}.</p>" if parts else ""
+def shorten(text: str) -> str:
+    """Keep the start and the end, because long names in one package often start alike."""
+    half = (MAX_CHARACTERS - 1) // 2
+    return text if len(text) <= MAX_CHARACTERS else f"{text[:half]}…{text[-half:]}"
+
+
+def counted(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def title(kind: str) -> str:
+    return kind[:1].upper() + kind[1:]
+
+
+def style(kind: str) -> str:
+    return kind if kind in KINDS else "other"
+
+
+def control(kind: str, key: object, label: str, classes: str, content: str) -> str:
+    return (f'<g class="{classes}" role="button" tabindex="0" data-select="{kind}" data-key="{quote(key)}" '
+            f'aria-label="{quote(label)}"><title>{quote(label)}</title>{content}</g>')
+
+
+def rectangle(box: Box, radius: float) -> str:
+    return f'<rect x="{box.x:g}" y="{box.y:g}" width="{box.width:g}" height="{box.height:g}" rx="{radius:g}"/>'
+
+
+def path_data(points: list[tuple[float, float]]) -> str:
+    """Return curves between columns, and straight parts where the line goes through a column."""
+    (x, y), *rest = points
+    parts = [f"M {x:g} {y:g}"]
+    for next_x, next_y in rest:
+        if y == next_y:
+            parts.append(f"L {next_x:g} {next_y:g}")
+        else:
+            middle = (x + next_x) / 2
+            parts.append(f"C {middle:g} {y:g}, {middle:g} {next_y:g}, {next_x:g} {next_y:g}")
+        x, y = next_x, next_y
+    return " ".join(parts)
+
+
+class Canvas:
+    """Collect the drawing of one graph."""
+
+    def __init__(self, graph: dict[str, object]) -> None:
+        self.nodes = {str(node["id"]): node for node in sorted(graph["nodes"], key=lambda n: str(n["id"]))}
+        self.unresolved = Counter(str(e["node"]) for e in graph["endpoints"] if e["name"] is None)
+        self.endpoints = Counter(str(e["node"]) for e in graph["endpoints"])
+        owner = {str(e["id"]): str(e["node"]) for e in graph["endpoints"]}
+        self.links: dict[tuple[Item, Item], list[int]] = {}
+        for number, connection in enumerate(graph["connections"]):
+            channel = (CHANNEL, str(connection["kind"]), str(connection["name"]))
+            source, target = ((NODE, owner[str(connection[end])]) for end in ("source", "target"))
+            self.links.setdefault((source, channel), []).append(number)
+            self.links.setdefault((channel, target), []).append(number)
+        self.kinds = sorted({channel[1] for link in self.links for channel in link if channel[0] == CHANNEL},
+                            key=lambda kind: (list(KINDS).index(kind) if kind in KINDS else len(KINDS), kind))
+        self.findings: dict[Item, Counter[str]] = {}
+        for connection in graph["connections"]:
+            channel = (CHANNEL, str(connection["kind"]), str(connection["name"]))
+            self.findings.setdefault(channel, Counter()).update(str(item["level"]) for item in connection.get("findings", []))
+        self.lines: list[str] = []
+        self.items: list[str] = []
+        self.width = self.height = 0.0
+        self.draw()
+
+    def note(self, node_id: str) -> str:
+        missing = self.unresolved[node_id]
+        return f"{missing} unresolved" if missing else ""
+
+    def finding_note(self, channel: Item) -> str:
+        counts = self.findings[channel]
+        return ", ".join(counted(counts[level], level) for level in ("error", "warning") if counts[level])
+
+    def subtitle(self, node_id: str, connected: bool) -> str:
+        return str(self.nodes[node_id]["package"]) if connected else counted(self.endpoints[node_id], "endpoint")
+
+    def size(self, item: Item, connected: bool = True) -> tuple[float, float]:
+        if item[0] == CHANNEL:
+            note = self.finding_note(item)
+            return max(120, 58 + 7.3 * len(shorten(item[2]) + (f" · {note}" if note else ""))), CHANNEL_HEIGHT
+        subtitle = shorten(self.subtitle(item[1], connected)) + self.note(item[1])
+        return max(170, 30 + 8 * len(shorten(str(self.nodes[item[1]]["name"]))), 48 + 6.7 * len(subtitle)), NODE_HEIGHT
+
+    def node(self, node_id: str, box: Box, connected: bool) -> str:
+        node, note = self.nodes[node_id], self.note(node_id)
+        warning = f'<tspan class="warn"> · {note}</tspan>' if note else ""
+        label = f"Node {node['name']}, package {node['package']}" + (f", {note}" if note else "")
+        return control("node", node_id, label, "node", rectangle(box, 8)
+                       + f'<text x="{box.x + 14:g}" y="{box.y + 22:g}">{quote(shorten(str(node["name"])))}</text>'
+                       f'<text class="sub" x="{box.x + 14:g}" y="{box.y + 40:g}">'
+                       f'{quote(shorten(self.subtitle(node_id, connected)))}{warning}</text>')
+
+    def channel(self, kind: str, name: str, box: Box) -> str:
+        middle = box.y + box.height / 2
+        note = self.finding_note((CHANNEL, kind, name))
+        warning = f'<tspan class="{"error" if "error" in note else "warn"}"> · {note}</tspan>' if note else ""
+        radius = {"topic": box.height / 2, "service": 3}.get(kind, 9)
+        return control("channel", f"{kind} {name}", f"{title(kind)} {name}" + (f", {note}" if note else ""), f"channel kind-{style(kind)}",
+                       rectangle(box, radius)
+                       + f'<text class="tag" x="{box.x + 13:g}" y="{middle + 4:g}">{quote(kind[:1].upper())}</text>'
+                       f'<text x="{box.x + 30:g}" y="{middle + 4:g}">{quote(shorten(name))}{warning}</text>')
+
+    def line(self, link: tuple[Item, Item], points: list[tuple[float, float]]) -> str:
+        numbers = self.links[link]
+        kind, name = next(item for item in link if item[0] == CHANNEL)[1:]
+        # A line that several connections share selects their topic, service or action.
+        select, key = ("connection", numbers[0]) if len(numbers) == 1 else ("channel", f"{kind} {name}")
+        data = path_data(points)
+        return (f'<g class="line kind-{style(kind)}"><path class="hit" d="{data}" data-select="{select}" '
+                f'data-key="{quote(key)}"/><path class="edge" data-connections="{" ".join(map(str, numbers))}" d="{data}" '
+                f'marker-end="url(#arrow-{style(kind)})"/></g>')
+
+    def heading(self, text: str, y: float) -> None:
+        self.items.append(f'<text class="heading" x="{MARGIN}" y="{y + 18:g}">{quote(text)}</text>')
+
+    def draw(self) -> None:
+        drawings = [layered(group, {item: self.size(item) for link in group for item in link})
+                    for group in groups(list(self.links))]
+        connected = {item[1] for link in self.links for item in link if item[0] == NODE}
+        members: dict[str, list[str]] = {}
+        for node_id, node in self.nodes.items():
+            if node_id not in connected:
+                members.setdefault(str(node["package"]), []).append(node_id)
+        frames = sorted((self.frame(package, ids) for package, ids in members.items()),
+                        key=lambda frame: (-frame[1][1], frame[0]))
+        sizes = [(drawing.width, drawing.height) for drawing in drawings]
+        width = page_width([*sizes, *(size for _, size, _ in frames)])
+        y = float(MARGIN)
+        if drawings:
+            self.heading(f"Connected nodes ({len(connected)})", y)
+            y += HEADING
+            for drawing, position in zip(drawings, shelves(sizes, width, 72)):
+                self.add(drawing, position[0] + MARGIN, position[1] + y)
+            y = self.height + 40
+        if frames:
+            self.heading(f"Nodes without connections ({len(self.nodes) - len(connected)}), by package", y)
+            y += HEADING
+            for (package, size, boxes), position in zip(frames, shelves([size for _, size, _ in frames], width, 20)):
+                self.add_frame(package, Box(position[0] + MARGIN, position[1] + y, *size), boxes)
+        self.width, self.height = max(self.width, 480) + MARGIN, max(self.height, 160) + MARGIN
+
+    def grow(self, box: Box) -> None:
+        self.width, self.height = max(self.width, box.x + box.width), max(self.height, box.y + box.height)
+
+    def add(self, drawing, x: float, y: float) -> None:
+        for link, points in drawing.lines.items():
+            self.lines.append(self.line(link, [(px + x, py + y) for px, py in points]))
+        for item, box in drawing.boxes.items():
+            box = box.moved(x, y)
+            self.items.append(self.node(item[1], box, True) if item[0] == NODE else self.channel(*item[1:], box))
+            self.grow(box)
+
+    def frame(self, package: str, ids: list[str]) -> tuple[str, tuple[float, float], dict[str, Box]]:
+        """Place the nodes of one package in a grid that is not much higher than wide."""
+        columns = math.ceil(len(ids) / 8)
+        width = max(self.size((NODE, node_id), False)[0] for node_id in ids)
+        width = max(width, (30 + 7.9 * len(shorten(package)) - FRAME_PADDING) / columns)
+        boxes = {node_id: Box(FRAME_PADDING + i % columns * (width + 10), 36 + i // columns * (NODE_HEIGHT + 8),
+                              width, NODE_HEIGHT) for i, node_id in enumerate(ids)}
+        last = list(boxes.values())
+        return package, (max(box.x for box in last) + width + FRAME_PADDING, last[-1].y + NODE_HEIGHT + FRAME_PADDING), boxes
+
+    def add_frame(self, package: str, frame: Box, boxes: dict[str, Box]) -> None:
+        self.items.append(control("package", package, f"Package {package}", "package", rectangle(frame, 12)
+                                  + f'<text x="{frame.x + FRAME_PADDING:g}" y="{frame.y + 24:g}">{quote(shorten(package))}</text>'))
+        self.items.extend(self.node(node_id, box.moved(frame.x, frame.y), False) for node_id, box in boxes.items())
+        self.grow(frame)
+
+    def svg(self) -> str:
+        arrows = "".join(f'<marker id="arrow-{name}" class="kind-{name}" markerUnits="userSpaceOnUse" markerWidth="9" '
+                         'markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L9,4 L0,8 z"/></marker>'
+                         for name in dict.fromkeys(map(style, self.kinds)))
+        return (f'<svg id="canvas" tabindex="0" role="group" aria-label="ROS 2 graph, arrow keys pan" viewBox="0 0 {math.ceil(self.width)} '
+                f'{math.ceil(self.height)}"><defs>{arrows}</defs>{"".join(self.lines)}{"".join(self.items)}</svg>')
+
+    def legend(self) -> str:
+        rows = ['<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="node"><rect x="8" y="1" width="28" height="14" '
+                'rx="4"/></g></svg>Node</li>']
+        rows += [f'<li><svg viewBox="0 0 44 16" aria-hidden="true"><g class="line kind-{style(kind)}"><path class="edge" '
+                 f'd="M 0 8 L 44 8" marker-end="url(#arrow-{style(kind)})"/></g></svg>{quote(title(kind))}: '
+                 f'{KINDS.get(kind, "source → target")}</li>' for kind in self.kinds]
+        if self.unresolved:
+            rows.append('<li><span class="warn">unresolved</span>name not known from source</li>')
+        return "".join(rows)
 
 
 def render(graph: dict[str, object]) -> str:
-    nodes = graph["nodes"]
-    endpoints = graph["endpoints"]
-    connections = graph["connections"]
-    assert isinstance(nodes, list) and isinstance(endpoints, list) and isinstance(connections, list)
-    ordered = sorted(nodes, key=lambda n: str(n["id"]))
-    endpoint_index = {str(e["id"]): e for e in endpoints}
-    node_ids = {str(node["id"]) for node in ordered}
-    adjacency = {node_id: set() for node_id in node_ids}
-    indegree = {node_id: 0 for node_id in node_ids}
-    for edge in connections:
-        source_node = str(endpoint_index[str(edge["source"])]["node"])
-        target_node = str(endpoint_index[str(edge["target"])]["node"])
-        if source_node in node_ids and target_node in node_ids and target_node not in adjacency[source_node]:
-            adjacency[source_node].add(target_node)
-            indegree[target_node] += 1
-    ready = sorted(node_id for node_id, degree in indegree.items() if degree == 0)
-    ranks = {node_id: 0 for node_id in ready}
-    visited = set()
-    while ready:
-        current = ready.pop(0)
-        visited.add(current)
-        for target in sorted(adjacency[current]):
-            ranks[target] = max(ranks.get(target, 0), ranks[current] + 1)
-            indegree[target] -= 1
-            if indegree[target] == 0:
-                ready.append(target)
-                ready.sort()
-    max_rank = max(ranks.values(), default=0)
-    for node_id in sorted(node_ids - visited):
-        ranks[node_id] = max_rank + 1
-    columns: dict[int, list[dict[str, object]]] = {}
-    for node in ordered:
-        columns.setdefault(ranks[str(node["id"])], []).append(node)
-    width, row, box_width = max(760, 48 + (max(columns, default=0) + 1) * 420), 96, 280
-    boxes = {}
-    for rank, column in sorted(columns.items()):
-        for i, node in enumerate(column):
-            boxes[str(node["id"])] = (24 + rank * 420, 24 + i * row)
-    height = max(180, 48 + max((len(column) for column in columns.values()), default=0) * row)
-    unresolved = Counter(str(e["node"]) for e in endpoints if e["name"] is None)
-    unattributed = graph["unattributed"]
-    node_svg = []
-    for node in ordered:
-        x, y = boxes[str(node["id"])]
-        missing = unresolved[str(node["id"])]
-        note = f'<tspan class="warn"> · {missing} unresolved</tspan>' if missing else ""
-        node_svg.append(f'<g class="node" role="button" tabindex="0" aria-label="Node {html.escape(str(node["name"]), quote=True)}" data-node="{html.escape(str(node["id"]), quote=True)}"><rect x="{x}" y="{y}" width="{box_width}" height="56" rx="9"/><text x="{x+14}" y="{y+24}">{html.escape(str(node["name"]))}</text><text class="sub" x="{x+14}" y="{y+43}">{html.escape(str(node["package"]))}{note}</text></g>')
-    pairs = [frozenset((str(endpoint_index[str(e["source"])]["node"]), str(endpoint_index[str(e["target"])]["node"])))
-             for e in connections]
-    pair_sizes, pair_used = Counter(pairs), Counter()
-    edge_svg = []
-    for i, edge in enumerate(connections):
-        pub, sub = endpoint_index[str(edge["source"])], endpoint_index[str(edge["target"])]
-        x1, y1 = boxes[str(pub["node"])]
-        x2, y2 = boxes[str(sub["node"])]
-        # Connections between the same two nodes are spread over the box height so that each can be selected.
-        size = pair_sizes[pairs[i]]
-        shift = (pair_used[pairs[i]] - (size - 1) / 2) * min(8, 48 / size)
-        pair_used[pairs[i]] += 1
-        y1, y2 = f"{y1 + 28 + shift:g}", f"{y2 + 28 + shift:g}"
-        if x2 > x1:
-            start_x, end_x = x1 + box_width, x2
-            bend = (start_x + end_x) / 2
-            d = f"M {start_x} {y1} C {bend} {y1}, {bend} {y2}, {end_x} {y2}"
-        elif x2 < x1:
-            start_x, end_x = x1, x2 + box_width
-            bend = min(x1, x2) - 70
-            d = f"M {start_x} {y1} C {bend} {y1}, {bend} {y2}, {end_x} {y2}"
-        else:
-            start_x, end_x = x1 + box_width, x2 + box_width
-            bend = start_x + 70
-            d = f"M {start_x} {y1} C {bend} {y1}, {bend} {y2}, {end_x} {y2}"
-        label = f"{str(edge['kind']).capitalize()} {edge['name']}: {pub['node']} to {sub['node']}" + (f" ({worst(edge)})" if worst(edge) else "")
-        edge_svg.append(f'<path class="{f"edge {worst(edge)}".strip()}" role="button" tabindex="0" aria-label="{html.escape(label, quote=True)}" data-edge="{i}" d="{d}" marker-end="url(#arrow)"/>')
-    summary = finding_summary(connections)
-    if unattributed:
-        plural = "endpoint" if len(unattributed) == 1 else "endpoints"
-        summary += (f'<details><summary>{len(unattributed)} {plural} without a known node</summary>'
-                   '<div id="unattributed"></div></details>')
+    canvas = Canvas(graph)
+    assets = Path(__file__).parent
+    css, script = ((assets / name).read_text(encoding="utf-8") for name in ("viewer.css", "viewer.js"))
+    missing = len(graph["unattributed"])
+    unattributed = (f'<button type="button" data-select="unattributed" data-key="">{counted(missing, "endpoint")} '
+                    'without a known node</button>') if missing else ""
     graph_json = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     return f'''<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ROS 2 static graph map</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ROS 2 system map</title>
 <style>
-{CONTRACT_CSS}
-body{{margin:0;font:15px system-ui,sans-serif;color:#17212b;background:#f3f6f8}}header{{padding:18px 24px;background:#102a43;color:white}}main{{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;padding:16px}}section,.details{{background:white;border:1px solid #d8e0e7;border-radius:10px;overflow:auto}}svg{{width:100%;min-width:760px}}.node rect{{fill:#e3f2fd;stroke:#1479a8;stroke-width:2}}.node text{{font-weight:650;fill:#132f40}}.node .sub{{font-size:12px;font-weight:400;fill:#49616f}}.node .warn{{fill:#9a4b00;font-weight:650}}.edge{{fill:none;stroke:#587789;stroke-width:2}}.details{{padding:16px;min-height:180px}}button{{font:inherit;color:inherit}}.node,.edge{{cursor:pointer}}.node:focus rect,.edge:focus,.edge.selected{{stroke:#e87900;stroke-width:4}}code{{overflow-wrap:anywhere}}a{{color:#075e8b}}@media(max-width:850px){{main{{grid-template-columns:1fr}}}}
-</style>
-<header><strong>ROS 2 static graph map</strong><div>Source-derived nodes and communication connections</div></header>
-<main><section><svg role="img" aria-label="ROS 2 node and communication graph" viewBox="0 0 {width} {height}"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#587789"/></marker></defs>{''.join(edge_svg)}{''.join(node_svg)}</svg></section><aside class="details" id="details" aria-live="polite">Select a node or connection to inspect details.{summary}</aside></main>
+{css}</style></head>
+<body>
+<header>
+<h1>ROS 2 system map</h1>
+<div class="search" role="search">
+<input id="search" type="search" placeholder="Search nodes, packages, topics" aria-label="Search nodes, packages, topics, services and actions" autocomplete="off" spellcheck="false" aria-controls="results">
+<div id="results" hidden></div>
+</div>
+<a class="skip" href="#details">Skip to details</a>
+</header>
+<main>
+<section aria-label="Graph canvas">
+<div id="stage">{canvas.svg()}</div>
+<div class="bar">
+<div class="controls" role="group" aria-label="View">
+<button type="button" id="zoom-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+<button type="button" id="zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+<button type="button" id="fit" title="Show the whole graph (0)">Fit</button>
+<button type="button" id="focus" title="Show the selection (F)" disabled>Focus</button>
+</div>
+<ul id="legend" aria-label="Legend">{canvas.legend()}</ul>
+<details id="help"><summary>Help</summary><div><p>Drag to pan. Scroll or pinch to zoom.</p>
+<p>On the canvas: <kbd>Tab</kbd> next box, <kbd>Enter</kbd> select, arrows pan, <kbd>+</kbd> <kbd>−</kbd> zoom, <kbd>0</kbd> fit, <kbd>F</kbd> focus on the selection, <kbd>D</kbd> details, <kbd>Esc</kbd> clear.</p></div></details>
+</div>
+</section>
+<aside aria-label="Details">
+<nav aria-label="Details views"><button type="button" data-select="overview" data-key="">Overview</button>{unattributed}</nav>
+<div id="details" tabindex="-1"></div>
+</aside>
+</main>
+<p id="status" role="status"></p>
 <script id="graph-data" type="application/json">{graph_json}</script>
 <script>
-const graph=JSON.parse(document.getElementById('graph-data').textContent), details=document.getElementById('details');
-function esc(s){{return String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]))}}
-function source(e){{const path=e.path.split('/').map(encodeURIComponent).join('/');return `<a href="${{path}}#L${{e.line}}">${{esc(e.path)}}:${{e.line}}</a>`}}
-{CONTRACT_JS}
-function name(e){{return e.name===null?`unresolved: <code>${{esc(e.name_expression)}}</code>`:`<code>${{esc(e.name)}}</code>`}}
-function endpoint(e){{return `<p>${{esc(e.kind)}} ${{esc(e.role)}} ${{name(e)}} (${{esc(e.interface??'unknown type')}})<br>${{source(e.evidence)}}</p>`}}
-const unattributed=document.getElementById('unattributed');if(unattributed)unattributed.innerHTML=graph.unattributed.map(endpoint).join('');
-function activate(el,action){{el.addEventListener('click',action);el.addEventListener('keydown',event=>{{if(event.key==='Enter'||event.key===' '){{event.preventDefault();action()}}}})}}
-document.querySelectorAll('.node').forEach(el=>activate(el,()=>{{const n=graph.nodes.find(x=>x.id===el.dataset.node), eps=graph.endpoints.filter(x=>x.node===n.id);details.innerHTML=`<h2>${{esc(n.name)}}</h2><p>Package: <code>${{esc(n.package)}}</code></p><p>Implementation: ${{source(n.evidence)}}</p><h3>Endpoints</h3>${{eps.length?eps.map(endpoint).join(''):'<p>No statically recognized endpoints.</p>'}}`}}));
-document.querySelectorAll('.edge').forEach(el=>activate(el,()=>{{const c=graph.connections[Number(el.dataset.edge)],p=graph.endpoints.find(x=>x.id===c.source),s=graph.endpoints.find(x=>x.id===c.target);document.querySelectorAll('.edge').forEach(x=>x.classList.remove('selected'));el.classList.add('selected');details.innerHTML=`<h2>${{esc(c.kind)}} <code>${{esc(c.name)}}</code></h2>${{findingList(c)}}<p>${{esc(p.role)}}: <code>${{esc(p.node)}}</code>, type <code>${{esc(p.interface??'unknown')}}</code><br>${{source(p.evidence)}}</p><p>${{esc(s.role)}}: <code>${{esc(s.node)}}</code>, type <code>${{esc(s.interface??'unknown')}}</code><br>${{source(s.evidence)}}</p>${{contract(p,s)}}`}}));
-</script></html>'''
+{script}</script>
+</body></html>
+'''

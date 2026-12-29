@@ -40,9 +40,7 @@ class StaticMapTests(unittest.TestCase):
         self.assertIn('id="graph-data" type="application/json"', first)
         self.assertNotIn("https://", first)
         self.assertNotIn("http://", first)
-        self.assertIn('role="button" tabindex="0" aria-label="Topic /chatter:', first)
-        self.assertIn("event.key==='Enter'||event.key===' '", first)
-        self.assertIn('d="M 304 148 C 374.0 148, 374.0 52, 444 52"', first)
+        self.assertIn('data-key="topic /chatter" aria-label="Topic /chatter"', first)
         embedded = first.split('<script id="graph-data" type="application/json">', 1)[1].split("</script>", 1)[0]
         self.assertEqual(json.loads(embedded), graph)
 
@@ -445,7 +443,9 @@ class C(Node):
   def f(self): self.create_subscription(M, '/b', c, 1); self.create_publisher(M, '/c', 1)
 """}))
         width = int(re.search(r'viewBox="0 0 (\d+)', page).group(1))
-        self.assertLessEqual(max(int(x) + 280 for x in re.findall(r'<rect x="(\d+)"', page)), width)
+        boxes = re.findall(r'data-select="node".*?<rect x="(\d+)" y="\d+" width="([\d.]+)"', page)
+        self.assertEqual(len(boxes), 3)
+        self.assertLessEqual(max(int(x) + float(size) for x, size in boxes), width)
 
     def test_parallel_connections_do_not_overlap(self):
         page = builder.render(extract_sources({"n.py": NODE + """
@@ -454,8 +454,8 @@ class A(Node):
 class B(Node):
   def f(self): self.create_subscription(M, '/a', c, 1); self.create_subscription(M, '/b', c, 1)
 """}))
-        paths = re.findall(r'data-edge="\d+" d="([^"]+)"', page)
-        self.assertEqual(len(set(paths)), 2)
+        paths = re.findall(r'data-connections="\d+" d="([^"]+)"', page)
+        self.assertEqual(len(set(paths)), 4)
 
     def test_symlinked_package_is_read_once(self):
         with tempfile.TemporaryDirectory() as directory:

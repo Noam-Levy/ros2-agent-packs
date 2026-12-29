@@ -41,13 +41,16 @@ The embedded graph records both a schema version and renderer version.
 ## Read and report the result
 
 - Open the generated HTML directly in a browser; it embeds graph data and all styling and interaction code.
-- Select a node to see its package, implementation evidence, and recognized endpoints. Select a directional edge to see its endpoints, findings, interface definition, QoS settings, and source evidence. Service and action edges go from client to server.
+- The canvas draws each shared topic, service or action once, between its endpoints, so many publishers and subscribers do not hide each other. Nodes without connections are below, grouped by package.
+- Select a node to see its package, implementation evidence, and endpoints. Select a topic to see all its endpoints and connections. Select a line, or a connection in the panel, to see its two endpoints, findings, interface definition, QoS settings, and source evidence. Service and action lines go from client to server.
+- The overview lists each connection that has an error or a warning, and its topic shows the number on the canvas.
+- Search finds nodes, packages, topics, services and actions by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
 - Connections compare topic names in the root namespace, so `chat` matches `/chat`. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - Each connection has `findings`. An `error` means that the endpoints cannot communicate: incompatible QoS by the DDS request/offered rules, or different interface types with the same name. A `warning` means compatible QoS with unequal settings, which includes a different history depth. An `incomplete` finding names the facts that are missing; do not report it as an error or as compatible.
 - QoS override parameters can change settings at runtime. The map shows the values in the source.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.
-- Report unresolved names and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved names on each node, and lists unattributed endpoints in the details panel.
+- Report unresolved names and unattributed endpoints when you describe a node or the system. The page shows the number of unresolved names on each node, and a button above the details panel lists the endpoints without a known node.
 - Report unsupported or unresolved constructs as unknown. Do not infer names, interface fields, QoS values, endpoints, or node identity to fill gaps.
 - The generated graph is also available as JSON in the page's `graph-data` script element.
 
