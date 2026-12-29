@@ -8,10 +8,13 @@ This glossary defines terms used by the proposed `ros2-system-map` skill and its
 An interactive HTML view of one or more selected ROS 2 source repositories, their configured ROS entities, and their code structure. A map may include a separately labeled runtime snapshot.
 
 **Source boundary**:
-The repositories selected for analysis, including explicitly added external package sources. Anything outside this boundary is shown as external unless its source is added.
+The repositories selected for analysis, without their test code, plus the external package sources that were read. Anything outside this boundary is shown as external.
 
 **External package source**:
-A read-only package source added by local path or Git URL at a selected revision. Version declarations found in manifests are evidence and candidate suggestions, not implicit source selection.
+The parts of a package outside the selected repositories that the selected code uses, such as its interface definitions and launched nodes, read at one fixed revision. Version declarations found in manifests are evidence and candidate suggestions, not implicit source selection. _Avoid_: dependency clone, vendored package.
+
+**Test code**:
+Source that exists only to test the system: test directories, test files, and packages made for tests. It is outside the source boundary.
 
 ## ROS graph
 
@@ -25,10 +28,13 @@ A configured or observed instance of a node, with its namespace, remappings, par
 ROS entities and connections inferred from source, package metadata, launch descriptions, and configuration without observing a running system.
 
 **Runtime snapshot**:
-An optional observation of a running ROS graph, labeled with the environment and capture time. It supplements static topology and does not silently replace it.
+An optional observation of a running ROS graph, labeled with the environment and capture time. It is taken on the computer that generates the map. It supplements static topology and does not silently replace it.
+
+**Runtime-only node**:
+An observed node whose full name does not equal the full name of any node instance in the static topology. It is shown in its own group and is never matched by similarity.
 
 **Map revision**:
-A generated map tied to a particular source revision and analysis time. A later invocation can compare its map revision with the last available revision.
+A generated map tied to a particular source revision and analysis time. A later invocation can compare its map revision with an earlier one, which the user supplies as its generated page.
 
 **Target environment**:
 The ROS distribution and relevant environment context used to interpret one map revision. A revision has one labeled target environment; another distribution or configuration produces another revision.
@@ -51,13 +57,10 @@ An incompatible publisher/subscriber QoS pairing is an error; a compatible pairi
 ## Code structure
 
 **Workspace symbol index**:
-The source-level index of every function and class in the selected workspace repositories, connected to its containing files and discoverable code relationships.
+The source-level index of every function and class in the source boundary, connected to its containing files and discoverable code relationships.
 
 **Symbol description**:
-A concise model-generated explanation of a function or class included in the generated map. Every indexed symbol receives a description during map generation; deeper explanations may be requested later.
-
-**Map presentation**:
-The renderer-owned visual style and deterministic layout of a system map. Model-generated descriptions supply content and do not define the page's styling.
+A concise model-generated explanation of a function or class included in the generated map. Every indexed symbol has a description, written during map generation or reused from an earlier map when the symbol's code is unchanged; deeper explanations may be requested later.
 
 **Map presentation**:
 The renderer-owned visual style and deterministic layout of a system map. Model-generated descriptions supply content and do not define the page's styling.
