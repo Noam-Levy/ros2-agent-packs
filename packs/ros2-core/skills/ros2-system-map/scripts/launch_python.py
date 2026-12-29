@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import replace
 
-from launch_source import LaunchFile, Scoped, setting
+from launch_source import Group, Guard, LaunchFile, Scoped, Step, setting
+from launch_values import Tree
 from python_source import KEYWORD_ONLY, PyFile, python_argument, unpacked_arguments
 from python_values import FUNCTIONS, PyValues, from_launch
 
@@ -19,6 +21,8 @@ INSTANCES = {"Node": "node", "LifecycleNode": "node", "ComposableNodeContainer":
              "ComposableNode": "component", "ComposableLifecycleNode": "component"}
 NAMESPACES = {"PushRosNamespace", "PushROSNamespace"}
 SCOPED = {*NAMESPACES, "SetRemap", "SetParameter", "SetParametersFromFile", "SetUseSimTime"}
+CONFIGURATIONS = {"DeclareLaunchArgument", "SetLaunchConfiguration", "UnsetLaunchConfiguration"}
+TIMERS = {"TimerAction", "RosTimer"}
 PROCESSES = {"ExecuteProcess", "ExecuteLocal"}
 # Launch calls that can start the actions in their arguments. Other launch calls only refer to an action.
 STARTERS = re.compile(r"RegisterEventHandler|OpaqueFunction|On[A-Z]\w*")
@@ -26,7 +30,7 @@ STARTED = re.compile(r"event_handler|function|entities|on_\w+")  # their argumen
 # The launch_ros names before ROS 2 Foxy.
 OLD_KEYWORDS = {name: f"node_{name}" for name in ("executable", "name", "namespace", "plugin")}
 EXITS = (ast.Return, ast.Continue, ast.Break, ast.Raise)
-KNOWN = {*CONTAINERS, *INSTANCES, *SCOPED, *PROCESSES, "IncludeLaunchDescription"}
+KNOWN = {*CONTAINERS, *INSTANCES, *SCOPED, *PROCESSES, *CONFIGURATIONS, "IncludeLaunchDescription"}
 
 
 def is_launch_file(file: PyFile) -> bool:
@@ -68,8 +72,9 @@ class PythonLaunch:
         self.file, self.values = file, PyValues(source)
         self.imported = {local for local, full in source.imports.items() if from_launch(full)}
         self.tree = source.tree
-        # Call -> the places that use it: (container, actions before it, expressions that lead to it).
-        self.uses: dict[ast.AST, list[tuple[ast.Call | None, list[tuple[ast.Call, tuple]], tuple]]] = {}
+        # Call -> the places that use it: (container, actions before it, expressions that lead to it, position there).
+        self.uses: dict[ast.AST, list[tuple[ast.Call | None, list[tuple[ast.Call, tuple]], tuple, int]]] = {}
+        self.conditions: dict[ast.AST, Guard] = {}
 
     def action(self, item: ast.AST) -> str | None:
         """Return the name of the launch action that an expression constructs."""
@@ -77,13 +82,13 @@ class PythonLaunch:
             return None
         name = self.values.name(item)
         first = ast.unparse(item.func).split(".")[0]
-        return name if name in KNOWN | {"DeclareLaunchArgument"} and (self.values.star or first in self.imported) else None
+        return name if name in KNOWN and (self.values.star or first in self.imported) else None
 
     def text(self, item: ast.expr | None) -> dict[str, object] | None:
         if item is None:
             return None
         value, default = self.values.resolve(item)
-        return setting(value, default, ast.unparse(self.values.follow(item)))
+        return setting(value, default, ast.unparse(self.values.follow(item)), self.values.tree(item))
 
     def keyword(self, call: ast.Call, name: str, index: int = KEYWORD_ONLY) -> dict[str, object] | None:
         found = python_argument(call, index, name)
@@ -191,8 +196,8 @@ class PythonLaunch:
     def find_uses(self) -> None:
         def use(container: ast.Call | None, found) -> None:
             before: list[tuple[ast.Call, tuple]] = []
-            for call, sites in found:
-                self.uses.setdefault(call, []).append((container, list(before), sites))
+            for index, (call, sites) in enumerate(found):
+                self.uses.setdefault(call, []).append((container, list(before), sites, index))
                 if self.action(call) in SCOPED:
                     before.append((call, sites))
 
@@ -220,18 +225,34 @@ class PythonLaunch:
                     reported.add(part)
                     self.file.unresolved("the map does not know which actions this adds", ast.unparse(part), part.lineno)
 
-    def contexts(self, call: ast.Call, seen: frozenset = frozenset()) -> list[tuple[list, list, list]]:
-        """Return (scoped actions, containers, expressions that lead here) for each way a call is used."""
+    def contexts(self, call: ast.Call, seen: frozenset = frozenset()) -> list[tuple[list, list, list, Step]]:
+        """Return (scoped actions, containers, expressions that lead here, order) for each way a call is used."""
         found = []
         uses = self.uses.get(call, [])
         # A list that a function returns is only the root when nothing else uses it.
-        for container, before, sites in [item for item in uses if item[0]] or uses:
-            outer = [([], [], [])] if container is None or container in seen else self.contexts(container, seen | {call})
-            for scoped, containers, path in outer:
-                entry = (scoped + before, [*containers, container] if container else containers, [*path, *sites])
-                if entry not in found:
-                    found.append(entry)
-        return found or [([], [], [])]
+        for container, before, sites, index in [item for item in uses if item[0]] or uses:
+            start = container or call
+            outer = [([], [], [], Step((start.lineno, start.col_offset)))] if container is None or container in seen \
+                else self.contexts(container, seen | {call})
+            for scoped, containers, path, step in outer:
+                entry = scoped + before, [*containers, container] if container else containers, [*path, *sites]
+                if entry not in [item[:3] for item in found]:
+                    found.append((*entry, self.inside(step, container, sites, index)))
+        return found or [([], [], [], Step((call.lineno, call.col_offset)))]
+
+    def inside(self, step: Step, container: ast.Call | None, sites: tuple, index: int) -> Step:
+        """Return the step of an action from the step of the action around it."""
+        name = self.action(container)
+        if name in TIMERS or any(self.starts(item) and self.values.name(item) != "OpaqueFunction" for item in sites):
+            # The group around it has ended when the timer or event comes.
+            return Step((*step.position, index), is_delayed=True)
+        return Step((*step.position, index), (*step.groups, self.group(container, step)) if name == "GroupAction" else step.groups,
+                    is_delayed=step.is_delayed)
+
+    def group(self, call: ast.Call, step: Step) -> Group:
+        scoped, forwarding = (True if (given := python_argument(call, KEYWORD_ONLY, name)) is None else self.values.resolve(given)[0]
+                              for name in ("scoped", "forwarding"))
+        return Group(step.position, scoped if isinstance(scoped, bool) else None, forwarding is not False)
 
     def guards(self, items: list[ast.AST]) -> tuple[list[str], list[str]]:
         """Return the conditions and loops of the source around each item."""
@@ -267,13 +288,32 @@ class PythonLaunch:
             loops += [text for text in reversed(outer_loops) if text not in loops]
         return conditions, loops
 
-    def circumstances(self, call: ast.Call, containers: list, path) -> tuple[list[str], list[str]]:
+    def circumstances(self, call: ast.Call, containers: list, path) -> tuple[list[str], list[str], tuple[Guard, ...]]:
         conditions, loops = self.guards([*containers, *path, call])
+        guards = [self.source_guard(text) for text in conditions]
         for item in filter(self.values.is_launch_call, [*containers, *path, call]):
-            condition = python_argument(item, KEYWORD_ONLY, "condition")
-            if condition and (text := ast.unparse(self.values.follow(condition))) not in conditions:
-                conditions.append(text)
-        return conditions, loops
+            condition = self.values.follow(python_argument(item, KEYWORD_ONLY, "condition"))
+            if condition and not (isinstance(condition, ast.Constant) and condition.value is None):
+                guards.append(self.conditions.setdefault(item, self.guard(condition)))
+                if (text := ast.unparse(condition)) not in conditions:
+                    conditions.append(text)
+        return conditions, loops, tuple(guards)
+
+    def source_guard(self, condition: str) -> Guard:
+        """Return a condition of the Python program, which the map does not work out."""
+        inner = re.fullmatch(r"if not \((.*)\)", condition, re.DOTALL)
+        return Guard(condition, ("unknown", inner.group(1) if inner else condition.removeprefix("if "), str(self.file.path)), bool(inner))
+
+    def guard(self, condition: ast.expr) -> Guard:
+        shown, tree = ast.unparse(condition), None
+        name = self.values.name(condition) if isinstance(condition, ast.Call) else ""
+        if name in {"IfCondition", "UnlessCondition"}:
+            tree = self.values.tree(python_argument(condition, 0, "predicate_expression"))
+        elif name in {"LaunchConfigurationEquals", "LaunchConfigurationNotEquals"}:
+            variable, expected = python_argument(condition, 0, "launch_configuration_name"), python_argument(condition, 1, "expected_value")
+            if variable and expected:
+                tree = "equals", ("argument", self.values.tree(variable), None), self.values.tree(expected)
+        return Guard(shown, tree or ("unknown", shown, str(self.file.path)), name in {"UnlessCondition", "LaunchConfigurationNotEquals"})
 
     def remappings(self, item: ast.expr | None) -> list[dict[str, object]]:
         found = []
@@ -292,7 +332,7 @@ class PythonLaunch:
         if not self.is_list(found) or any(isinstance(self.values.follow(element), ast.Call) for element in elements):
             return self.text(item)
         known = [None if self.is_list(element) else self.values.resolve(element)[0] for element in elements]
-        return setting(None if None in known else known, None, ast.unparse(found))
+        return {**self.file.unknown(ast.unparse(found)), "value": None if None in known else known}
 
     def is_list(self, item: ast.expr | None) -> bool:
         found = self.values.follow(item)
@@ -342,24 +382,50 @@ class PythonLaunch:
         found = Scoped()
         for call, sites in calls:
             name = self.action(call)
-            conditions, _ = self.circumstances(call, [], sites)
-            if name in NAMESPACES:
-                namespace = self.keyword(call, "namespace", 0) or setting(None, None, ast.unparse(call))
-                found.namespaces.append({**namespace, "conditions": conditions, "evidence": self.file.at(call.lineno)})
-            elif name == "SetRemap":
-                source, target = self.keyword(call, "src", 0), self.keyword(call, "dst", 1)
-                found.remappings.append(self.file.remapping(source, target, ast.unparse(call), call.lineno, conditions))
-            elif name == "SetParametersFromFile":
-                path = self.keyword(call, "filename", 0) or setting(None, None, ast.unparse(call))
-                found.parameters.append(self.file.parameter_file(path, False, call.lineno, conditions))
-            else:
-                item = python_argument(call, 0 if name == "SetUseSimTime" else 1, "value")
-                key = "use_sim_time" if name == "SetUseSimTime" else (self.keyword(call, "name", 0) or {}).get("value")
-                found.parameters.append(self.file.parameter(
-                    key, self.parameter_value(item) if key and item else None, ast.unparse(call), call.lineno, conditions))
+            conditions, *_ = self.circumstances(call, [], sites)
+            entry = self.scoped_entry(call, conditions)
+            (found.namespaces if name in NAMESPACES else found.remappings if name == "SetRemap" else found.parameters).append(entry)
         return found
 
-    def include(self, call: ast.Call, scoped: Scoped, conditions, loops) -> None:
+    def scoped_entry(self, call: ast.Call, conditions: list[str]) -> dict[str, object]:
+        """Return the namespace, remapping or parameter that an action sets for later nodes."""
+        name = self.action(call)
+        if name in NAMESPACES:
+            namespace = self.keyword(call, "namespace", 0) or self.file.unknown(ast.unparse(call))
+            return {**namespace, "conditions": conditions, "evidence": self.file.at(call.lineno)}
+        if name == "SetRemap":
+            source, target = self.keyword(call, "src", 0), self.keyword(call, "dst", 1)
+            return self.file.remapping(source, target, ast.unparse(call), call.lineno, conditions)
+        if name == "SetParametersFromFile":
+            path = self.keyword(call, "filename", 0) or self.file.unknown(ast.unparse(call))
+            return self.file.parameter_file(path, False, call.lineno, conditions)
+        item = python_argument(call, 0 if name == "SetUseSimTime" else 1, "value")
+        key = "use_sim_time" if name == "SetUseSimTime" else (self.keyword(call, "name", 0) or {}).get("value")
+        return self.file.parameter(key, self.parameter_value(item) if key and item else None, ast.unparse(call), call.lineno, conditions)
+
+    def add_effects(self, call: ast.Call) -> None:
+        """Record what an action changes for later actions, once for each place that uses it."""
+        name = self.action(call)
+        if call not in self.uses:
+            return
+        for _, containers, path, step in self.contexts(call):
+            conditions, _, guards = self.circumstances(call, containers, path)
+            step = replace(step, guards=guards)
+            if name == "GroupAction":
+                step = replace(step, position=(*step.position, -1), groups=(*step.groups, self.group(call, step)))
+                given = python_argument(call, KEYWORD_ONLY, "launch_configurations")
+                for key, value in zip(given.keys, given.values) if isinstance(given, ast.Dict) else ():
+                    self.file.effect("set", step, {"name": self.values.tree(key), "value": self.values.tree(value)})
+            elif name in SCOPED:
+                kind = "namespace" if name in NAMESPACES else "remapping" if name == "SetRemap" else "parameter"
+                self.file.effect(kind, step, self.scoped_entry(call, conditions))
+            else:
+                value = python_argument(call, 1, "default_value" if name == "DeclareLaunchArgument" else "value")
+                self.file.effect({"D": "argument", "S": "set", "U": "unset"}[name[0]], step, {
+                    "name": self.values.tree(python_argument(call, 0, "name")), "value": self.values.tree(value) if value else None,
+                    "evidence": self.file.at(call.lineno)})
+
+    def include(self, call: ast.Call, scoped: Scoped, conditions, loops, step: Step) -> None:
         source = self.values.follow(python_argument(call, 0, "launch_description_source"))
         if isinstance(source, ast.Call) and self.values.name(source).endswith("LaunchDescriptionSource") and source.args:
             source = source.args[0]
@@ -372,20 +438,24 @@ class PythonLaunch:
             pairs = [(*pair.elts, pair) if isinstance(pair, ast.Tuple) and len(pair.elts) == 2 else (None, pair, pair)
                      for pair in map(self.values.follow, self.values.items(given))]
         arguments = [{"name": self.values.resolve(key)[0] if key else None, "value": self.text(value),
-                      "evidence": self.file.at(item.lineno)} for key, value, item in pairs]
-        self.file.include(self.text(source) or setting(None, None, ast.unparse(call)), arguments, conditions, loops,
-                          scoped, call.lineno)
+                      "tree": self.values.tree(key) if key else None, "evidence": self.file.at(item.lineno)} for key, value, item in pairs]
+        self.file.include(self.text(source) or self.file.unknown(ast.unparse(call)), arguments, conditions, loops,
+                          scoped, call.lineno, step)
 
-    def process(self, call: ast.Call) -> tuple[ast.expr | None, ast.expr | None]:
-        """Return the package and executable of a process that starts a package executable."""
+    def process(self, call: ast.Call) -> tuple[ast.expr | None, ast.expr | None, list[ast.expr]]:
+        """Return the package, the executable and its arguments, for a process that starts a package executable."""
         command = self.values.items(python_argument(call, KEYWORD_ONLY, "cmd"))
         program = self.values.follow(command[0]) if command else None
         if isinstance(program, ast.Call) and self.values.name(program) == "ExecutableInPackage":
-            return python_argument(program, 1, "package"), python_argument(program, 0, "executable")
+            return python_argument(program, 1, "package"), python_argument(program, 0, "executable"), command[1:]
         if len(command) > 3 and [self.values.resolve(item)[0] for item in command[:2]] == ["ros2", "run"] \
                 and not str(self.values.resolve(command[2])[0]).startswith("-"):
-            return command[2], command[3]
-        return None, None
+            return command[2], command[3], command[4:]
+        return None, None, []
+
+    def tokens(self, call: ast.Call, name: str) -> list[Tree]:
+        """Return each word that an argument adds to the command line of a node."""
+        return [self.values.tree(item) for item in self.values.items(python_argument(call, KEYWORD_ONLY, name))]
 
     def read(self) -> None:
         self.find_uses()
@@ -393,36 +463,42 @@ class PythonLaunch:
                        key=lambda item: (item.lineno, item.col_offset))
         for call in calls:
             name = self.action(call)
+            if name in SCOPED | CONFIGURATIONS | {"GroupAction"}:
+                self.add_effects(call)
             if name == "DeclareLaunchArgument":
-                self.file.argument(self.keyword(call, "name", 0) or setting(None, None, ast.unparse(call)),
+                self.file.argument(self.keyword(call, "name", 0) or self.file.unknown(ast.unparse(call)),
                                    self.keyword(call, "default_value", 1), call.lineno)
                 continue
             package, executable = self.keyword(call, "package"), self.keyword(call, "executable")
+            tokens = self.tokens(call, "arguments"), self.tokens(call, "ros_arguments")
             if name in PROCESSES:
-                package, executable = map(self.text, self.process(call))
+                *program, given = self.process(call)
+                package, executable = map(self.text, program)
+                tokens = list(map(self.values.tree, given)), []
                 if not executable:
                     self.file.unresolved("the map cannot tell if this process is a node", ast.unparse(call), call.lineno)
                     continue
             elif name not in INSTANCES and name != "IncludeLaunchDescription":
                 continue
-            for before, containers, path in self.contexts(call):
+            for before, containers, path, step in self.contexts(call):
                 scoped = self.scoped(before)
-                conditions, loops = self.circumstances(call, containers, path)
+                conditions, loops, guards = self.circumstances(call, containers, path)
+                step = replace(step, guards=guards)
                 if name == "IncludeLaunchDescription":
-                    self.include(call, scoped, conditions, loops)
+                    self.include(call, scoped, conditions, loops, step)
                     continue
                 arguments, ros_arguments = (
                     ast.unparse(self.values.follow(found)) if (found := python_argument(call, KEYWORD_ONLY, key)) else None
                     for key in ("arguments", "ros_arguments"))
                 self.file.instance(
-                    INSTANCES.get(name, "process"), call.lineno, scoped, package=package,
+                    INSTANCES.get(name, "process"), call.lineno, scoped, step, package=package,
                     executable=executable, plugin=self.keyword(call, "plugin"),
                     name=self.keyword(call, "name"), namespace=self.keyword(call, "namespace"),
                     remappings=self.remappings(python_argument(call, KEYWORD_ONLY, "remappings")),
                     parameters=self.parameters(python_argument(call, KEYWORD_ONLY, "parameters")),
                     conditions=conditions, loops=loops, container=self.container(containers),
                     arguments=arguments, ros_arguments=ros_arguments,
-                    unpacked_arguments=unpacked_arguments(call), traced=call in self.uses)
+                    unpacked_arguments=unpacked_arguments(call), traced=call in self.uses, tokens=tokens)
 
     def container(self, containers: list[ast.Call]) -> dict[str, object] | None:
         """Return the name of the component container that loads a component."""

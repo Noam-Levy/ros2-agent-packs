@@ -19,7 +19,7 @@ from executables import Implementations
 from external_source import ExternalPackages, ExternalSourceError, Tree, read_sources
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
-from launch_source import LaunchFile
+from launch_source import LaunchFile, without_trees
 from interface_source import INTERFACE_SUFFIXES, cpp_aliases, cpp_interface, interface_finding, interface_name, python_interface
 from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_bases, python_endpoints, python_scan
@@ -140,6 +140,7 @@ def extract(root: Path, external: Path | None = None) -> dict[str, object]:
     ExternalPackages(selected, [(source, read_tree(source.folder)) for source in sources])
     graph = selected.graph
     graph["connections"] = connect(graph["endpoints"])
+    graph.update({key: without_trees(graph[key]) for key in ("launch_files", "instances")})
     graph["nodes"].sort(key=lambda n: str(n["id"]))
     graph["endpoints"].sort(key=lambda e: str(e["id"]))
     graph["unattributed"].sort(key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))
