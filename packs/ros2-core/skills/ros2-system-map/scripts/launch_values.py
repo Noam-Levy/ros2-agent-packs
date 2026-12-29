@@ -123,19 +123,27 @@ def evaluate(tree: Tree, look_up: Callable[[str, "Known | None"], Known]) -> Kno
     return Known(None, f"not {symbols[0]}" if kind == "not" else f"$({kind} {' '.join(symbols)})")
 
 
+def unescaped(part: Tree) -> Tree:
+    return literal(re.sub(r"\\(.)", r"\1", part[1])) if part[0] == "text" else part
+
+
 def markup_tree(source: str, file: str) -> Tree:
     """Read a text of an XML or YAML launch file, with its nested `$(...)` substitutions."""
     def read(position: int, inside: bool) -> tuple[list[Tree], int]:
-        parts, start = [], position
+        parts, start, quote = [], position, ""
         while position < len(source):
             if source.startswith("$(", position):
                 parts.append(literal(source[start:position]))
                 inner, end = read(position + 2, True)
                 parts.append(substitution(inner, source[position:end]))
                 start = position = end
-            elif inside and source[position] == ")":
+            elif inside and not quote and source[position] == ")":
                 return [*parts, literal(source[start:position])], position + 1
+            elif source[position] == "\\":
+                position += 2
             else:
+                if inside and source[position] in (quote or "'\"") and (quote or source[position - 1] == " "):
+                    quote = "" if quote else source[position]
                 position += 1
         return [*parts, literal(source[start:])], position
 
@@ -144,6 +152,10 @@ def markup_tree(source: str, file: str) -> Tree:
         name, _, first = parts[0][1].lstrip().partition(" ")
         given = [part for part in [literal(first), *parts[1:]] if part != literal("")]
         given = [literal(part[1].strip()) if len(given) == 1 and part[0] == "text" else part for part in given]
+        if given and given[0][0] == given[-1][0] == "text" and re.match(r"""(['"]).*(?<!\\)\1$""", given[0][1][:1] + given[-1][1][-2:]):
+            given[0] = literal(given[0][1][1:])
+            given[-1] = literal(given[-1][1][:-1])
+        given = [unescaped(part) for part in given]
         value = given[0] if len(given) == 1 else ("join", *given)
         if name == "var" and given:
             return "argument", value, None
@@ -152,12 +164,8 @@ def markup_tree(source: str, file: str) -> Tree:
         if name == "dirname":
             return literal("$(dirname)")
         if name == "eval" and given:
-            # The expression is one quoted text.
-            if given[0][0] == "text" and given[-1][0] == "text" and (quote := given[0][1][:1]) in {"'", '"'} and given[-1][1].endswith(quote):
-                given[0] = literal(given[0][1][1:])
-                given[-1] = literal(given[-1][1][:-1])
             return ("python", *given)
         return "unknown", written, file
 
-    parts = [part for part in read(0, False)[0] if part != literal("")]
+    parts = [unescaped(part) for part in read(0, False)[0] if part != literal("")]
     return parts[0] if len(parts) == 1 else ("join", *parts) if parts else literal("")

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from cpp_qos import CppQos
-from cpp_source import CPP_CLASS, CPP_NODE_BASES, CppConstants, CppFile, argument, arguments, cpp_bases, find_line
+from cpp_source import CPP_CLASS, CPP_NODE_BASES, CppConstants, CppFile, argument, arguments, cpp_bases, find_line, open_brackets
 from launch_values import Tree, literal
 from ros_source import SELF, ClassGraph, Endpoint, evidence
 
@@ -210,23 +210,33 @@ class CppNames:
                           for header, first, end, _ in file.blocks)
             if last is None or repeats and len(before) != len(values):
                 return None
-            return self.only([item[1] for item in before[last:]])
+            return self.only([item[1:] for item in before[last:]])
         if place.key and (place.key, name) not in self.followed:
             self.followed[place.key, name] = None
             self.followed[place.key, name] = self.member(name, place)
         return self.followed.get((place.key, name))
 
     def member(self, name: str, place: Place) -> Tree | None:
-        found = [item for other, first, end in self.related(place.key)
-                 for item in self.values(name, other, first, end, Place(other, first, place.key), False)]
-        return self.only([value for _, value, _ in found])
+        found = []
+        for other, first, end in self.related(place.key):
+            for at, value, always in self.values(name, other, first, end, Place(other, first, place.key), False):
+                is_initial = other.at(other.functions, at) is None or bool(other.header_before(at))
+                found.append((None if is_initial else (other.path, *self.function(Place(other, at, None))), value, always))
+        found.sort(key=lambda item: item[0] is not None)
+        # Only an initial value, or one in the same function, is certain to be older than the next one.
+        if len(found) == 2 and found[0][0] not in {None, found[1][0]}:
+            found = [(function, value, False) for function, value, _ in found]
+        return self.only([item[1:] for item in found])
 
-    def only(self, values: list[Tree]) -> Tree | None:
-        """Return the value of all assignments, when they agree. A parameter that is not set keeps the value before it."""
-        if len(values) == 2 and values[1][0] == "parameter" and values[1][2] is None and values[0][0] == "text":
-            return (*values[1][:2], values[0], values[1][3])
-        values = values[-1:] if len(values) == 2 and values[1][0] == "parameter" and values[1][2] else values
-        return values[0] if values and all(value == values[0] for value in values) else None
+    def only(self, values: list[tuple[Tree, bool]]) -> Tree | None:
+        """Return the value of all (value, is certain to run), when they agree. A parameter that is not set keeps the value before it."""
+        trees = [value for value, _ in values]
+        if len(trees) == 2 and trees[1][0] == "parameter" and values[1][1]:
+            if trees[1][2]:
+                return trees[1]
+            if trees[0][0] == "text":
+                return (*trees[1][:2], trees[0], trees[1][3])
+        return trees[0] if trees and all(tree == trees[0] for tree in trees) else None
 
     def values(self, name: str, file: CppFile, start: int, end: int, place: Place, is_local: bool) -> list[tuple[int, Tree, bool]]:
         """Return (offset, value, is certain to run) for each place that can set a variable. An unknown change gives an unknown value."""
@@ -236,7 +246,8 @@ class CppNames:
             here = Place(file, at, place.key, place.bindings)
             owner = file.at(file.functions, at)
             prefix = re.split(r"[;{}]", file.code[start:at])[-1]
-            always = not re.search(r"\b(?:if|else|for|while|do|case|default)\b|\?|&&|\|\|", prefix) and self.is_direct(file, start, at)
+            is_direct = self.is_direct(file, start if is_local else self.function(here)[0], at)
+            always = not re.search(r"\b(?:if|else|for|while|do|case|default)\b|\?|&&|\|\|", prefix) and is_direct
             rest = file.code[after:end]
             is_declared = bool(re.search(r"(?:\bstring|\bauto|\bchar|string_view)\s*(?:const\s*)?[&*]?\s*$", prefix)) and not re.search(r"\($|,\s*$", prefix)
             if not is_local and owner and name in owner.parameters or not is_local and self.is_shadowed(name, file, at):
@@ -261,7 +272,10 @@ class CppNames:
                 given = arguments(file.code, file.source, opening) if opening is not None else None
                 own = self.tree(given[0][2], here) if given and call.group(2) and len(given[0]) > 2 else None
                 value = self.parameter(given[0][0], here, own) if given and given[0][0] != name and self.is_own(call.group(1), here) else None
-                found.append((at, value or UNPROVEN, True))
+                before = prefix[:prefix.rindex("get_parameter")]
+                # The condition of an `if` runs also when its branch does not.
+                runs = always or is_direct and re.fullmatch(r"\s*if\s*\([^&|?]*", before) and open_brackets(before) > 0
+                found.append((at, value or UNPROVEN, bool(runs)))
             elif self.qos.can_change(file, at, after) and not KEEPS_ARGUMENT.search(prefix):
                 found.append((at, UNPROVEN, False))
         return found if declared or not is_local else []
@@ -308,7 +322,7 @@ class CppNames:
                 here = Place(file, first + len(header), key)
                 bindings = {name: self.tree(text, here) for name, text in defaults.items()}
                 bindings.update({name: OPTIONS if given is None else tree
-                                 for name, tree in zip(function.parameters, given or [UNPROVEN])})
+                                 for name, tree in zip(function.parameters, [UNPROVEN] if given is None else given)})
                 found.append(self.base_name(key, header, file, first, bindings, level))
         if not found:
             return no_name("the constructor of this node is not read", key[0])
@@ -342,13 +356,22 @@ class CppNames:
             if parent:
                 found = self.node_name(parent, trees, level + 1)
             elif called in CPP_NODE_BASES and trees:
-                # The second argument is the namespace, or else the options.
-                has_namespace = len(trees) > 1 and (trees[1][0] in {"text", "join", "parameter"} or len(trees) > 2)
-                found = NodeName(trees[0], trees[1] if has_namespace else None, drops_options=OPTIONS not in trees)
+                found = NodeName(trees[0], self.namespace(given[0], here), drops_options=OPTIONS not in trees)
             else:
                 break
             return self.with_options(found, file, given[0])
         return no_name("the call of the ROS node constructor is not read", file.path)
+
+    def namespace(self, given: list[str], place: Place) -> Tree | None:
+        """Return the second argument of a ROS node constructor, unless it holds the options of the node."""
+        second = argument(given, 1)
+        tree = self.tree(second, place) if second else None
+        if tree is None or tree == OPTIONS or "NodeOptions" in second:
+            return None
+        names = "|".join(re.findall(r"[A-Za-z_]\w*", hide_texts(second)))
+        declared = re.compile(rf"\bNodeOptions\b[\s&*>]*(?:const\s*)?&?\s*(?:{names})\b|\bauto\b[\s&]*(?:{names})\s*=[^;]*\bNodeOptions\b")
+        files = [place.file, *place.file.included.values()]
+        return None if names and any(declared.search(file.code) for file in files) else tree
 
     def with_options(self, found: NodeName, file: CppFile, given: list[str]) -> NodeName:
         """Add what the node options in the arguments of a constructor change."""
@@ -370,7 +393,5 @@ class CppNames:
         start = file.source.find(f'"{name}"', position)
         opening = self.opening(file, 0, start) if start >= 0 else None
         given = arguments(file.code, file.source, opening) if opening is not None else None
-        second = argument(given[0], 1) if given else None
-        namespace = self.tree(second, Place(file, position, None)) if second else None
-        found = NodeName(literal(name), namespace if namespace and (namespace[0] == "text" or len(given[0]) > 2) else None)
+        found = NodeName(literal(name), self.namespace(given[0], Place(file, position, None)) if given else None)
         return self.with_options(found, file, given[0]) if given else found

@@ -87,8 +87,74 @@ class ParameterTests(unittest.TestCase):
         view = xml_view(body)
         self.assertEqual((names(view), topics(view)), (["/ns/other"], ["/ns/cmd_vel"]))
 
+    def test_own_parameters_reach_a_node_with_its_own_namespace_in_a_group(self):
+        view = python_view("""GroupAction([PushRosNamespace('g'), Node(package='p', executable='drive', name='dd', namespace='own',
+          parameters=[{'command_topic': 'mine'}])])""")
+        self.assertEqual((names(view), topics(view)), (["/g/own/dd"], ["/g/own/mine"]))
+
+    def test_value_that_only_one_branch_sets_is_unresolved(self):
+        declare = 'declare_parameter("filtered", "scan_filtered")'
+        for code, expected in ((f'std::string topic = "scan"; if (on) {{ topic = {declare}; }}', None),
+                               (f'std::string topic = "scan"; if (on) topic = {declare};', None),
+                               (f'std::string topic; if (on) topic = {declare}; else topic = {DECLARE[:-1]};', None),
+                               (f'{DECLARE} std::string topic = "scan"; if (on) get_parameter("command_topic", topic);', None),
+                               (f'{DECLARE} std::string topic = "scan"; if (on) {{ get_parameter("command_topic", topic); }}', None),
+                               (f'{DECLARE} std::string topic = "scan"; if (on && get_parameter("command_topic", topic)) {{}}', None),
+                               (f'{DECLARE} std::string topic = "scan"; if (!get_parameter("command_topic", topic)) {{ return; }}', "/cmd_vel"),
+                               (f'{DECLARE} std::string topic = "scan"; get_parameter("command_topic", topic);', "/cmd_vel"),
+                               (f'std::string topic = "scan"; topic = {declare};', "/scan_filtered")):
+            with self.subTest(code):
+                self.assert_topics([expected], '<node pkg="p" exec="drive"/>', {"p/drive.cpp": DRIVE.replace(DECLARE, "").replace(READ, code)})
+
+    def test_member_that_only_one_branch_sets_is_unresolved(self):
+        first, second = (f'topic_ = declare_parameter("{name}", "{name}");' for name in ("one", "two"))
+        for code, initial, expected in ((f"if (on) {first} else {second}", "", None), (f"if (on) {{ {first} }}", ' = "scan"', None),
+                                        (first, ' = "scan"', "/one"), (first, "", "/one")):
+            with self.subTest(code + initial):
+                source = DRIVE.replace(DECLARE, "").replace(READ, code).replace("(topic,", "(topic_,")
+                more = {"p/drive.cpp": source.replace("  }\n};", f"  }}\n  std::string topic_{initial};\n}};")}
+                self.assert_topics([expected], '<node pkg="p" exec="drive"/>', more)
+
+    def test_python_value_that_only_one_branch_sets_is_unresolved(self):
+        body, declare = '<node pkg="p" exec="tool"/>', "self.declare_parameter('filtered', 'scan_filtered').value"
+        for code, expected in ((f"topic = 'scan'\nif on:\n    topic = {declare}", None),
+                               (f"if on:\n    self.t = {declare}\nelse:\n    self.t = 'scan'\ntopic = self.t", None),
+                               (f"topic = {declare} if on else 'scan'", None), (f"topic = 'scan'\ntopic = {declare}", "/scan_filtered")):
+            with self.subTest(code):
+                self.assert_topics([expected], body, tool(code))
+
+    def test_python_attribute_that_setattr_can_change_is_unresolved(self):
+        for code, expected in (("for k, v in given.items():\n    setattr(self, k, v)", None), ("setattr(self, 't', given)", None),
+                               ("self.__dict__.update(given)", None), ("vars(self).update(given)", None), ("setattr(self, 'other', given)", "/a")):
+            with self.subTest(code):
+                self.assert_topics([expected], '<node pkg="p" exec="tool"/>', tool(f"self.t = 'a'\n{code}\ntopic = self.t"))
+
 
 class NameTests(unittest.TestCase):
+    def test_namespace_in_code_that_is_not_known_keeps_the_names_unresolved(self):
+        node = '<node pkg="p" exec="drive"/>'
+        own = DRIVE.replace("Drive()", "explicit Drive(const std::string & ns)", 1).replace('Node("drive")', 'Node("drive", ns)')
+        named = """int main() { std::string ns = getenv("NS"); auto node = rclcpp::Node::make_shared("c5", ns);
+          auto pub = node->create_publisher<std_msgs::msg::String>("out", 10); }"""
+        for source in (own.replace("<Drive>()", '<Drive>(getenv("NS"))'), named):
+            with self.subTest(source):
+                view = xml_view(node, **{"p/drive.cpp": source})
+                self.assertEqual((names(view), topics(view)), ([None], [None]))
+                self.assertIn("namespace", view["nodes"][0]["reason"])
+        for source, expected in ((own.replace("<Drive>()", '<Drive>("r1")'), "/r1/drive"),
+                                 (DRIVE.replace('Node("drive")', 'Node("drive", rclcpp::NodeOptions())'), "/drive"),
+                                 (named.replace("std::string ns = getenv(\"NS\")", "rclcpp::NodeOptions ns"), "/c5"),
+                                 (named.replace("std::string ns = getenv(\"NS\")", "auto ns = rclcpp::NodeOptions()"), "/c5")):
+            with self.subTest(source):
+                self.assertEqual(names(xml_view(node, **{"p/drive.cpp": source})), [expected])
+        for value, expected in (("os.getenv('NS')", None), ("'r1'", "/r1/tool")):
+            view = xml_view('<node pkg="p" exec="tool"/>', **tool("topic = 't'", f"super().__init__('tool', namespace={value})"))
+            self.assertEqual(names(view), [expected])
+
+    def test_constructor_without_arguments_uses_its_defaults(self):
+        source = DRIVE.replace("Drive()", 'explicit Drive(const std::string & name = "fusion")', 1).replace('Node("drive")', "Node(name)")
+        self.assertEqual(names(xml_view('<node pkg="p" exec="drive"/>', **{"p/drive.cpp": source})), ["/fusion"])
+
     def test_component_that_does_not_pass_its_options_on_is_unresolved(self):
         body = """ComposableNodeContainer(package='rclcpp_components', executable='component_container', name='box', namespace='',
           composable_node_descriptions=[ComposableNode(package='p', plugin='Talk', name='given', namespace='cn')])"""
@@ -126,6 +192,18 @@ class ConnectionTests(unittest.TestCase):
                 view = xml_view(f"""<arg name="m"/><node pkg="p" exec="talk" if="$(eval &quot;'$(var m)' == 'a'&quot;)"/>
                   <node pkg="p" exec="listen" if="$(eval &quot;'$(var m)' {second}&quot;)"/>""")
                 self.assertEqual(len(linked(view)), count)
+
+    def test_escaped_quotes_in_an_expression_are_read(self):
+        for first, second in ((r"'\'$(var m)\' == \'map\''", r"'\'$(var m)\' != \'map\''"), (r"'(\'$(var m)\' == \'map\')'", r"'not (\'$(var m)\' == \'map\')'"),
+                              ("&quot;'$(var m)' == 'map'&quot;", "&quot;'$(var m)' != 'map'&quot;"), (r"&quot;\&quot;$(var m)\&quot; == 'map'&quot;", "'False'")):
+            with self.subTest(first):
+                view = xml_view(f"""<arg name="m" default="map"/><group if="$(eval {first})"><node pkg="p" exec="talk"/></group>
+                  <group if="$(eval {second})"><node pkg="p" exec="listen"/></group>""")
+                self.assertEqual([node["starts"] for node in view["nodes"]], [True, False])
+                self.assertEqual(linked(view), [])
+                view = xml_view(f"""<arg name="m"/><node pkg="p" exec="talk" if="$(eval {first})"/>
+                  <node pkg="p" exec="listen" if="$(eval {second})"/>""")
+                self.assertEqual(linked(view), [])
 
     def test_node_has_the_endpoints_of_its_base_class(self):
         base = """class Base : public rclcpp::Node {

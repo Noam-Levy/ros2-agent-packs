@@ -109,6 +109,12 @@ class PyNames:
                         or isinstance(other, ast.Assign) and parent[other] is cls and any(
                             isinstance(target, ast.Name) and target.id == item.attr for target in other.targets):
                     stored.append((file, other.value))
+                elif isinstance(other, ast.Call) and dotted(other.func) == "setattr" and dotted(other.args[0]) == "self":
+                    if not isinstance(other.args[1], ast.Constant) or other.args[1].value == item.attr:
+                        return None
+                elif isinstance(other, ast.Attribute) and other.attr == "__dict__" and dotted(other.value) == "self" \
+                        or isinstance(other, ast.Call) and ast.unparse(other) == "vars(self)":
+                    return None
         # A value in another file has its own names.
         return stored[0][1] if len(stored) == 1 and stored[0][0] is place.file else None
 

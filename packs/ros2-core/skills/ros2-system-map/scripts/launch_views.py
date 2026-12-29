@@ -89,6 +89,20 @@ def repeats(loop: str) -> bool:
         isinstance(items, ast.Call) and bool(re.fullmatch(r"range\([1-9]\d*\)", ast.unparse(items)))
 
 
+def without_not(symbol: str) -> tuple[str, bool]:
+    """Return the symbol of a Python expression in one form, without `not` around it, and whether there was one."""
+    mark, is_opposite = hidden("python"), False
+    if not symbol.startswith(mark):
+        return symbol, False
+    try:
+        item = ast.parse(symbol[len(mark):].replace("\0", "\1").strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return symbol, False
+    while isinstance(item, ast.UnaryOp) and isinstance(item.op, ast.Not):
+        item, is_opposite = item.operand, not is_opposite
+    return mark + ast.unparse(item), is_opposite
+
+
 def shown(known: Known | None) -> dict[str, object] | None:
     return known and {"value": known.value if isinstance(known.value, str) else None, "expression": known.shown}
 
@@ -225,6 +239,8 @@ class LaunchView:
             symbol, negated = found.symbol, guard.is_negated
             while symbol.startswith("not "):
                 symbol, negated = symbol[4:], not negated
+            symbol, is_opposite = without_not(symbol)
+            negated = negated is not is_opposite
             self.visit.known[id(guard)] = Condition(guard.text, (symbol, negated), None if holds is None else holds is not guard.is_negated)
         return self.visit.known[id(guard)]
 
@@ -347,8 +363,8 @@ class LaunchView:
             return unit
         pushed = None
         for content, applies, number in self.current("namespace"):
-            namespace = nested(pushed, content)
-            pushed = namespace if applies else Known(None, hidden(number) + namespace.symbol)
+            around = nested(pushed, content)
+            pushed = around if applies else Known(None, hidden(number) + around.symbol)
         unit.namespace, namespace = nested(pushed, unit.namespace), nested(pushed, namespace)
         given = [(content, applies) for content, applies, _ in self.current("parameter")] + [
             (self.parameter(entry), True) for entry in own["parameters"]]
