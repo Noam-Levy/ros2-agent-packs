@@ -7,6 +7,7 @@ import argparse
 import ast
 import json
 import os
+import re
 import sys
 from collections import Counter
 from functools import lru_cache
@@ -63,19 +64,29 @@ def source_files(root: Path, suffixes: set[str] = SOURCE_SUFFIXES) -> list[Path]
     return sorted((p for p in files if p.is_file()), key=lambda p: p.relative_to(root).as_posix())
 
 
-def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list[Path]], markup: list[Path]) -> list[LaunchFile]:
+def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list[Path]], markup: list[Path],
+                      unreadable: list[tuple[Path, Exception]]) -> list[LaunchFile]:
     """Read each file that describes a launch, whatever its name is."""
     found = []
 
     def launch_file(path: Path) -> LaunchFile:
         return LaunchFile(path, root, packages, package_for(path, root))
 
+    def add_unreadable(path: Path, error: Exception) -> None:
+        file = launch_file(path)
+        file.unresolved("this file cannot be parsed", str(error), getattr(error, "lineno", None) or 1)
+        found.append(file)
+
     def read_python(source: PyFile) -> None:
         file = launch_file(source.path)
         PythonLaunch(source, file).read()
-        if file.instances or any(file.record[key] for key in ("arguments", "includes", "unresolved")):
+        if file.instances or any(file.record[key] for key in ("arguments", "includes", "unresolved")) \
+                or any(isinstance(item, ast.FunctionDef) and item.name == "generate_launch_description"
+                       for item in source.tree.body):
             found.append(file)
 
+    for path, error in unreadable:
+        add_unreadable(path, error)
     for source in python:
         if is_launch_file(source):
             read_python(source)
@@ -93,6 +104,7 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
                 file = launch_file(path)
         except (ExpatError, SyntaxError, ValueError, RecursionError) as error:
             print(f"warning: skipped {path}: {error}", file=sys.stderr)
+            add_unreadable(path, error)
             continue
         if element and element.tag == "launch":
             read_markup(file, element)
@@ -105,6 +117,7 @@ def extract(root: Path) -> dict[str, object]:
     packages: set[str] = set()
     python: list[PyFile] = []
     cpp: list[CppFile] = []
+    unreadable: list[tuple[Path, Exception]] = []
     for path in source_files(root):
         source = path.read_text(errors="replace")
         package = package_for(path, root)
@@ -116,6 +129,8 @@ def extract(root: Path) -> dict[str, object]:
                 python.append(file)
             except (SyntaxError, ValueError, RecursionError) as error:
                 print(f"warning: skipped {path}: {error}", file=sys.stderr)
+                if re.search(r"^\s*(?:from|import)\s+launch", source, re.MULTILINE):
+                    unreadable.append((path, error))
         else:
             uncommented = CPP_COMMENT_OR_LITERAL.sub(
                 lambda m: blank(m.group()) if m.group().startswith("/") else m.group(), source)
@@ -158,9 +173,10 @@ def extract(root: Path) -> dict[str, object]:
     for path in markup:
         if path.name == "package.xml" and (name := package_name(path)):
             folders.setdefault(name, []).append(path.parent)
-    launch = read_launch_files(root, python, folders, markup)
+    launch = read_launch_files(root, python, folders, markup, unreadable)
     instances = [instance for file in launch for instance in file.instances]
-    implementations = Implementations(root, folders, python, cpp, set(nodes))
+    symbols = SymbolIndex(root, python, cpp)
+    implementations = Implementations(root, folders, python, cpp, symbols, set(nodes))
     instance_ids: Counter[str] = Counter()
     for instance in instances:
         implementations.link(instance)
@@ -202,7 +218,7 @@ def extract(root: Path) -> dict[str, object]:
             "packages": sorted(packages), "nodes": sorted(nodes.values(), key=lambda n: str(n["id"])),
             "endpoints": sorted(endpoints, key=lambda e: str(e["id"])), "connections": connections,
             "launch_files": [file.record for file in launch], "instances": instances,
-            "symbols": SymbolIndex(root, python, cpp).records(set(nodes)),
+            "symbols": symbols.records(set(nodes)),
             "unattributed": sorted(unattributed, key=lambda e: (e["evidence"]["path"], e["evidence"]["line"]))}
 
 

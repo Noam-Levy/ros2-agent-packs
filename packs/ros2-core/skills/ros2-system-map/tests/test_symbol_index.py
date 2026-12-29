@@ -21,6 +21,15 @@ def extract_file(name, text):
         return builder.extract(Path(directory))
 
 
+def extract_files(files):
+    with tempfile.TemporaryDirectory() as directory:
+        for name, text in files.items():
+            path = Path(directory) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return builder.extract(Path(directory))
+
+
 def run(*arguments):
     return subprocess.run([sys.executable, str(SKILL_ROOT / "scripts" / "build_static_map.py"), *map(str, arguments)],
                           capture_output=True, text=True)
@@ -78,6 +87,7 @@ template <typename T> struct Box : Base<T> {
   struct Inner { int size() const { return 1; } };
 };
 template <> struct Box<int> { void only() {} };
+union Raw { int bits() { return 1; } };
 template <> struct other::Adapter<int, a::X> { void convert() {} };
 enum class Color { red };
 }
@@ -91,9 +101,9 @@ extern "C" { void c_entry(void) { try { } catch (...) { } } }
         self.assertEqual([s["name"] for s in graph["symbols"]], [
             "a::b::Box", "a::b::Box::Box", "a::b::Box::~Box", "a::b::Box::operator==", "a::b::Box::operator()",
             "a::b::Box::Inner", "a::b::Box::Inner::size", "a::b::Box", "a::b::Box::only",
-            "a::b::other::Adapter", "a::b::other::Adapter::convert",
+            "a::b::Raw", "a::b::Raw::bits", "a::b::other::Adapter", "a::b::other::Adapter::convert",
             "TEST(Suite, first)", "TEST(Suite, second)", "c_entry"])
-        self.assertEqual(len({s["id"] for s in graph["symbols"]}), 14)
+        self.assertEqual(len({s["id"] for s in graph["symbols"]}), 16)
 
     def test_uncertain_calls_are_not_linked(self):
         graph = extract_file("a.py", """
@@ -109,9 +119,20 @@ def helper():
     inner()
 """)
         use, = [s for s in graph["symbols"] if s["name"] == "use"]
-        self.assertEqual((use["calls"], use["unresolved_calls"]), ([], ["go", "helper"]))
+        self.assertEqual((use["calls"], use["unresolved_calls"]), ([], [
+            {"name": "go", "evidence": {"path": "a.py", "line": 7}}, {"name": "helper", "evidence": {"path": "a.py", "line": 8}}]))
         helper, = [s for s in graph["symbols"] if s["name"] == "helper"]
         self.assertEqual(helper["calls"], ["a.py::helper.inner"])
+
+    def test_same_name_in_another_package_is_not_a_link(self):
+        graph = extract_files({
+            "a/package.xml": "<package><name>a</name></package>", "b/package.xml": "<package><name>b</name></package>",
+            "a/a.cpp": "void use() { now(); b::later(); }", "b/b.cpp": "void now() {} namespace b { void later() {} }",
+            "a/a/m.py": "from utils import helper\nfrom b.utils import other\ndef run():\n    helper()\n    other()\n",
+            "b/b/utils.py": "def helper(): pass\ndef other(): pass\n"})
+        calls = {s["name"]: (s["calls"], [c["name"] for c in s["unresolved_calls"]]) for s in graph["symbols"]}
+        self.assertEqual(calls["use"], (["b/b.cpp::b::later"], ["now"]))
+        self.assertEqual(calls["run"], (["b/b/utils.py::other"], ["helper"]))
 
 
 class DescriptionTests(unittest.TestCase):

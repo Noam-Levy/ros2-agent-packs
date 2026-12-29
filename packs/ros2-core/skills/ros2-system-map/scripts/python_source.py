@@ -112,6 +112,9 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
     return declared, calls
 
 
+KEYWORD_ONLY = 99  # the position of an argument that has no position
+
+
 def python_argument(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
     if index < len(call.args) and not any(isinstance(arg, ast.Starred) for arg in call.args[:index + 1]):
         return call.args[index]

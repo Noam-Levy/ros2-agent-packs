@@ -236,6 +236,146 @@ install(PROGRAMS scripts/tool.py DESTINATION lib/${PROJECT_NAME})
             "p/launch/a.launch.xml": "<launch><node pkg='p' exec='a'/><node pkg='p' exec='b'/></launch>"})
         self.assertEqual([i["implementations"] for i in graph["instances"]], [["p/A"], ["p/B"]])
 
+    def one(self, body, **more):
+        instance, = python_launch("\ndef generate_launch_description():\n" + body, **more)["instances"]
+        return instance
+
+    def test_actions_apply_in_source_order_with_their_conditions(self):
+        late = self.one("""
+    ld = LaunchDescription()
+    if robot:
+        ld.add_action(PushRosNamespace('robot'))
+    ld.add_action(Node(package='p', executable='n'))
+    return ld
+""")
+        self.assertEqual([(n["value"], n["conditions"]) for n in late["pushed_namespaces"]], [("robot", ["if robot"])])
+        early = self.one("""
+    ld = LaunchDescription()
+    if robot:
+        ld.add_action(Node(package='p', executable='n'))
+    ld.add_action(PushRosNamespace('robot'))
+    return ld
+""")
+        self.assertEqual((early["pushed_namespaces"], early["conditions"]), ([], ["if robot"]))
+        listed = self.one("""
+    actions = []
+    actions.append(PushRosNamespace('robot'))
+    actions += [Node(package='p', executable='n')]
+    return LaunchDescription([GroupAction(actions)])
+""")
+        self.assertEqual(values(listed["pushed_namespaces"]), ["robot"])
+
+    def test_code_after_an_early_exit_is_conditional(self):
+        graph = python_launch("""
+def generate_launch_description():
+    if sim:
+        return LaunchDescription([Node(package='p', executable='sim')])
+    ld = LaunchDescription()
+    for robot in robots:
+        if robot.off:
+            continue
+        ld.add_action(Node(package='p', executable='real'))
+    return ld
+""")
+        self.assertEqual([i["conditions"] for i in graph["instances"]],
+                         [["if sim"], ["if not (sim)", "if not (robot.off)"]])
+
+    def test_changed_containers_are_not_proven(self):
+        for change in ("params['ctl']['gain'] = 2", "alias = params; alias['a'] = 2", "tweak(params)",
+                       "params['ctl'].update(x=1)"):
+            node = self.one(f"""
+    params = {{'ctl': {{'gain': 1}}}}
+    {change}
+    return LaunchDescription([Node(package='p', executable='n', parameters=[params])])
+""")
+            self.assertEqual([(p["kind"], p["expression"]) for p in node["parameters"]], [("unresolved", "params")], change)
+        node = self.one("""
+    name = 'a'
+    def change():
+        nonlocal name
+        name = 'b'
+    change()
+    return LaunchDescription([Node(package='p', executable='n', name=name)])
+""")
+        self.assertIsNone(node["name"]["value"])
+
+    def test_default_that_a_group_replaces_is_not_reported(self):
+        node = self.one("""
+    return LaunchDescription([DeclareLaunchArgument('ns', default_value='d'), GroupAction(
+        [Node(package='p', executable='n', name=LaunchConfiguration('ns'))], launch_configurations={'ns': 'other'})])
+""")
+        self.assertIsNone(node["name"]["default"])
+
+    def test_actions_that_are_not_understood_are_unresolved(self):
+        graph = python_launch("""
+from functools import partial
+from other.tools import make_node
+Camera = partial(Node, package='camera')
+class Special(Node):
+    pass
+def generate_launch_description():
+    return LaunchDescription([make_node('cam'), *more_nodes(), Special(), Camera(executable='c'),
+                              LogInfo(msg='hello'), GroupAction([PushRosNamespace('x')], scoped=False)])
+""")
+        found = "\n".join(u["expression"] for u in graph["launch_files"][0]["unresolved"])
+        for text in ("make_node('cam')", "more_nodes()", "Special()", "Camera(executable='c')", "scoped=False"):
+            self.assertIn(text, found)
+        self.assertNotIn("LogInfo(msg='hello')", found.splitlines())
+        self.assertEqual(graph["instances"], [])
+
+    def test_file_that_cannot_be_read_stays_in_the_graph(self):
+        graph = extract_sources({
+            **PACKAGE, "p/a.launch.xml": "<launch><node></launch>", "p/b.launch.py": "from launch import (",
+            "p/c.launch.yaml": '"launch":\n- node:\n    pkg: p\n',
+            "p/d.launch.yaml": "%YAML 1.2\n---\nlaunch: [{node: {pkg: p}}]\n",
+            "p/e.launch.yaml": "launch:\n- group:\n  - push_ros_namespace:\n      namespace: x\n  - node: {pkg: p}\n"
+                               "  - node:\n      pkg: p\n      exec: n\n      param:\n      - name: list\n        value: [1, 2]\n"})
+        records = {f["id"][2]: f for f in graph["launch_files"]}
+        self.assertEqual(sorted(records), ["a", "b", "c", "d", "e"])
+        self.assertTrue(all(f["unresolved"] for key, f in records.items() if key != "c"))
+        node = graph["instances"][-1]
+        self.assertEqual((values(node["pushed_namespaces"]), node["parameters"][0]["value"]["value"]), (["x"], "[1, 2]"))
+        self.assertEqual(records["e"]["unresolved"][0]["evidence"]["line"], 5)
+
+    def test_ros_arguments_and_names_with_substitutions(self):
+        self.assertIn("a:=b", self.one("""
+    return LaunchDescription([Node(package='p', executable='n', ros_arguments=['-r', 'a:=b'])])
+""")["ros_arguments"])
+        graph = extract_sources({**PACKAGE, "p/a.launch.xml": "<launch><node pkg='p' exec='n' args='x' ros_args='-r a:=b'>"
+                                 "<param name='$(var p).gain' value='1'/></node></launch>"})
+        node, = graph["instances"]
+        self.assertEqual((node["arguments"], node["ros_arguments"]), ("x", "-r a:=b"))
+        self.assertEqual((node["parameters"][0]["kind"], node["parameters"][0]["name"]), ("unresolved", None))
+        self.assertIn("$(var p).gain", node["parameters"][0]["expression"])
+
+    def implementations(self, **files):
+        files = {name.replace("__", "/").replace("_dot_", "."): text for name, text in files.items()}
+        graph = extract_sources({**PACKAGE, "p/l.launch.xml": "<launch><node pkg='p' exec='n'/></launch>", **files})
+        return graph["instances"][0]["implementations"], graph["instances"][0]["implementation_note"]
+
+    def test_executable_is_not_linked_without_certainty(self):
+        node = "class {0} : public rclcpp::Node {{}}; "
+        cmake = "add_executable(n main.cpp)"
+        found, note = self.implementations(**{
+            "p/CMakeLists.txt": "if(SIM)\nadd_executable(n sim.cpp)\nelse()\nadd_executable(n real.cpp)\nendif()",
+            "p/sim.cpp": node.format("Sim") + "int main() { Sim s; }",
+            "p/real.cpp": node.format("Real") + "int main() { Real r; }"})
+        self.assertEqual(found, [])
+        self.assertIn("more than once", note)
+        other = {"q/package.xml": "<package><name>q</name></package>",
+                 "q/a.hpp": "namespace q { " + node.format("Camera") + "}",
+                 "q/q/cam.py": "from rclpy.node import Node\nclass Viewer(Node): pass\n"}
+        for name, expected in (("vendor", []), ("q", ["q/Camera"])):
+            main = f"int main() {{ rclcpp::spin(std::make_shared<{name}::Camera>()); }}"
+            self.assertEqual(self.implementations(**{"p/CMakeLists.txt": cmake, "p/main.cpp": main, **other})[0], expected)
+            script = f"from {name}.cam import Viewer\ndef main():\n    Viewer()\n"
+            self.assertEqual(self.implementations(**{
+                "p/setup.py": "setup(entry_points={'console_scripts': ['n = p.m:main']})", "p/p/m.py": script, **other})[0],
+                ["q/Viewer"] if expected else [])
+        self.assertEqual(self.implementations(**{
+            "p/CMakeLists.txt": cmake, "p/main.cpp": node.format("Foo") + node.format("Bar")
+            + "void unused() { Bar b; } void run() { Foo f; } int main() { run(); }"})[0], ["p/Foo"])
+
 
 if __name__ == "__main__":
     unittest.main()

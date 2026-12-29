@@ -5,10 +5,13 @@ from __future__ import annotations
 import ast
 import posixpath
 
-from python_source import PyFile, own_statements, python_argument
+from python_source import KEYWORD_ONLY, PyFile, own_statements, python_argument
 
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+CONTAINER_VALUES = (ast.List, ast.Dict, ast.BinOp, ast.ListComp, ast.DictComp)
+READERS = {"len", "print", "str", "list", "dict", "tuple", "set", "sorted", "enumerate", "zip", "any", "all"}
+LAUNCH_METHODS = {"add_action", "add_entity"}
 MUTATORS = {"append", "extend", "insert", "remove", "pop", "clear", "update", "setdefault", "sort", "reverse"}
 SHARE_FUNCTIONS = {"FindPackageShare", "get_package_share_directory", "get_package_share_path"}
 JOIN_FUNCTIONS = {"os.path.join", "PathJoinSubstitution"}
@@ -22,7 +25,11 @@ class PyValues:
         self.file = file
         self.parent = {child: item for item in ast.walk(file.tree) for child in ast.iter_child_nodes(item)}
         self.scopes: dict[ast.AST, dict[str, list[tuple[ast.AST, ast.expr | None]]]] = {}
-        self.changed: dict[ast.AST, set[str]] = {}
+        # Names by the scope that binds them: changed in place, passed to unknown code, and their aliases.
+        self.changed: set[tuple[ast.AST, str]] = set()
+        self.passed: set[tuple[ast.AST, str]] = set()
+        self.aliases: dict[tuple[ast.AST, str], list[tuple[ast.AST, str]]] = {}
+        self.find_changes()
         self.defaults: dict[str, list[ast.expr | None]] = {}
         self.active: set[str] = set()
         for call in (item for item in ast.walk(file.tree) if isinstance(item, ast.Call)):
@@ -31,6 +38,39 @@ class PyValues:
                 key = self.resolve(python_argument(call, 0, "name"))[0]
                 default = python_argument(call, 1, "default_value") if name == "DeclareLaunchArgument" else None
                 self.defaults.setdefault(str(key), []).append(default)
+            elif name == "GroupAction" and (given := python_argument(call, KEYWORD_ONLY, "launch_configurations")):
+                for key in given.keys if isinstance(given, ast.Dict) else ():
+                    self.defaults.setdefault(str(self.resolve(key)[0]), []).append(None)
+
+    def find_changes(self) -> None:
+        def key(item: ast.AST) -> tuple[ast.AST, str] | None:
+            while isinstance(item, (ast.Subscript, ast.Attribute)):
+                item = item.value
+            return (self.home(item), item.id) if isinstance(item, ast.Name) else None
+
+        for item in ast.walk(self.file.tree):
+            changed = None
+            if isinstance(item, ast.Subscript) and not isinstance(item.ctx, ast.Load):
+                changed = key(item)
+            elif isinstance(item, ast.AugAssign):
+                changed = key(item.target)
+            elif isinstance(item, (ast.Global, ast.Nonlocal)):
+                scope = self.scope(item)
+                while not isinstance(scope, ast.Module):
+                    scope = self.scope(scope)
+                    self.changed.update((scope, name) for name in item.names)
+            elif isinstance(item, ast.Assign) and isinstance(item.value, ast.Name):
+                self.aliases.setdefault(key(item.value), []).extend(filter(None, map(key, item.targets)))
+            elif isinstance(item, ast.Call):
+                method = item.func.attr if isinstance(item.func, ast.Attribute) else ""
+                if method in MUTATORS:
+                    changed = key(item.func.value)
+                if method not in MUTATORS | LAUNCH_METHODS and self.name(item) not in READERS \
+                        and not self.file.full_name(item.func).startswith("launch"):
+                    given = [*item.args, *(argument.value for argument in item.keywords if argument.arg)]
+                    self.passed.update(key(value) for value in given if isinstance(value, ast.Name))
+            if changed:
+                self.changed.add(changed)
 
     def name(self, call: ast.Call) -> str:
         """Return the name of a launch, launch_ros or ament class or function, or the full name of anything else."""
@@ -50,7 +90,6 @@ class PyValues:
         if scope in self.scopes:
             return self.scopes[scope]
         found = self.scopes[scope] = {}
-        changed = self.changed[scope] = set()
         for item in ast.walk(scope.args) if isinstance(scope, FUNCTIONS) else ():
             if isinstance(item, ast.arg):
                 found.setdefault(item.arg, []).append((scope, None))
@@ -58,28 +97,26 @@ class PyValues:
             if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
                 statement = self.parent[item]
                 if isinstance(statement, ast.AugAssign):
-                    changed.add(item.id)
                     continue
                 plain = isinstance(statement, ast.Assign) and item in statement.targets \
                     or isinstance(statement, (ast.AnnAssign, ast.NamedExpr))
                 found.setdefault(item.id, []).append((statement, statement.value if plain else None))
             elif isinstance(item, (*FUNCTIONS[:2], ast.ClassDef)):
                 found.setdefault(item.name, []).append((item, None))
-            elif isinstance(item, ast.Subscript) and not isinstance(item.ctx, ast.Load) and isinstance(item.value, ast.Name):
-                changed.add(item.value.id)
-            elif isinstance(item, ast.Attribute) and item.attr in MUTATORS and isinstance(item.value, ast.Name):
-                changed.add(item.value.id)
         return found
+
+    def home(self, use: ast.Name) -> ast.AST:
+        """Return the scope that binds a name, or the module."""
+        scope = self.scope(use)
+        while use.id not in self.bindings(scope) and not isinstance(scope, ast.Module):
+            scope = self.scope(scope)
+        return scope
 
     def binding(self, use: ast.Name) -> tuple[ast.AST, ast.expr | None] | None:
         """Return the only assignment of a name that can reach its use."""
-        scope = home = self.scope(use)
-        while use.id not in self.bindings(scope):
-            if isinstance(scope, ast.Module):
-                return None
-            scope = self.scope(scope)
-        found = self.bindings(scope)[use.id]
-        if scope is home and not isinstance(scope, ast.Lambda):
+        scope = self.home(use)
+        found = self.bindings(scope).get(use.id, [])
+        if scope is self.scope(use) and not isinstance(scope, ast.Lambda):
             if len(found) > 1 and any(item is not scope and self.parent[item] is not scope for item, _ in found):
                 return None
             position = (use.lineno, use.col_offset)
@@ -90,20 +127,24 @@ class PyValues:
             return before[-1] if before else None
         return found[0] if len(found) == 1 else None
 
-    def is_changed(self, use: ast.Name) -> bool:
-        scope = self.scope(use)
-        while True:
-            self.bindings(scope)
-            if use.id in self.changed[scope]:
+    def is_changed(self, use: ast.Name, value: ast.expr) -> bool:
+        """Return whether the object in a variable can differ from the expression assigned to it."""
+        # An operator can also join texts, and unknown code cannot change a text.
+        is_container = isinstance(value, CONTAINER_VALUES) and not isinstance(self.resolve(value)[0], str)
+        pending, seen = [(self.home(use), use.id)], set()
+        while pending:
+            key = pending.pop()
+            if key in self.changed or is_container and key in self.passed:
                 return True
-            if isinstance(scope, ast.Module):
-                return False
-            scope = self.scope(scope)
+            if key not in seen:
+                seen.add(key)
+                pending.extend(self.aliases.get(key, ()))
+        return False
 
     def follow(self, item: ast.expr | None) -> ast.expr | None:
         """Replace a name by the expression assigned to it, as far as that is certain."""
-        while isinstance(item, ast.Name) and not self.is_changed(item) \
-                and (found := self.binding(item)) and found[1] is not None:
+        while isinstance(item, ast.Name) and (found := self.binding(item)) and found[1] is not None \
+                and not self.is_changed(item, found[1]):
             item = found[1]
         return item
 

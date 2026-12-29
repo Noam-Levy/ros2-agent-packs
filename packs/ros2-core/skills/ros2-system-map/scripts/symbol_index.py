@@ -13,7 +13,7 @@ from python_source import PyFile, dotted
 from ros_source import evidence
 
 
-CPP_CLASS = re.compile(r"\b(?<!enum )(?:class|struct)\s+(?:\w+\s+)*?((?:\w+\s*::\s*)*)(\w+)(?:\s+final)?\s*(?::(?!:)(.*))?$", re.DOTALL)
+CPP_CLASS = re.compile(r"\b(?<!enum )(?:class|struct|union)\s+(?:\w+\s+)*?((?:\w+\s*::\s*)*)(\w+)(?:\s+final)?\s*(?::(?!:)(.*))?$", re.DOTALL)
 CPP_OPERATOR = re.compile(r"\boperator\s*(?:\(\s*\)|\[\s*\]|\"\"\s*\w+|[^\s\w(]+|[\w:<>&*\s]+?)(?=\s*\()")
 CPP_SCOPE = r"((?:\w+\s*(?:<[^<>]*>)?\s*::\s*)*)"
 CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?:<[\w:\s,*&]*>)?\s*(?=\()")
@@ -145,9 +145,13 @@ class SymbolIndex:
         self.bases = {symbol.id: [self.base(symbol, base) for base in symbol.bases]
                       for symbol in self.symbols if symbol.kind == "class"}
 
-    def only(self, found: list[Symbol], file: PyFile | CppFile) -> Symbol | None:
-        """Return the one candidate; the same file wins over the package, and the package over the workspace."""
-        for group in ([s for s in found if s.file is file], [s for s in found if s.file.package == file.package], found):
+    def only(self, found: list[Symbol], file: PyFile | CppFile, qualified: bool) -> Symbol | None:
+        """Return the one candidate; the same file wins over the package, and the package over the workspace.
+
+        A name without its namespace or package says nothing about other packages.
+        """
+        for group in ([s for s in found if s.file is file], [s for s in found if s.file.package == file.package],
+                      found if qualified else []):
             if group:
                 return group[0] if len(group) == 1 else None
         return None
@@ -158,7 +162,7 @@ class SymbolIndex:
             found = [s for s in self.named.get(name.split("::")[-1], ()) if s.kind == "class" and isinstance(s.file, CppFile)
                      and f"::{s.qualified}".endswith(f"::{name}")]
             if found:
-                return self.only(found, file)
+                return self.only(found, file, "::" in name)
         return None
 
     def python_name(self, file: PyFile, full: str) -> Symbol | None:
@@ -173,7 +177,7 @@ class SymbolIndex:
             path = symbol.file.path.with_suffix("").as_posix().removesuffix("/__init__")
             if path.endswith("/" + module) if module else symbol.file is file:
                 found.append(symbol)
-        return self.only(found, file)
+        return self.only(found, file, len(parts) > 2)
 
     def base(self, symbol: Symbol, name: str) -> Symbol | None:
         found = self.python_name(symbol.file, name) if isinstance(symbol.file, PyFile) else self.cpp_class(symbol.file, name)
@@ -193,7 +197,7 @@ class SymbolIndex:
         return False, None
 
     def python_calls(self, symbol: Symbol):
-        """Yield (name, called symbol or None) for each call in a Python function."""
+        """Yield (name, line, called symbol or None) for each call in a Python function."""
         function = symbol.body
         local = {item.arg for item in ast.walk(function.args) if isinstance(item, ast.arg)}
         pending, calls = list(function.body), []
@@ -209,37 +213,39 @@ class SymbolIndex:
         for call in calls:
             text = dotted(call.func)
             receiver, _, name = text.rpartition(".")
+            line = call.lineno
             if receiver in {"self", "cls", "super()"}:
                 owner = symbol.owner()
                 if receiver == "super()" and owner:
                     results = [self.member(base, name) for base in self.bases[owner.id]]
-                    yield name, next((found for known, found in results if known), None)
+                    yield name, line, next((found for known, found in results if known), None)
                 else:
-                    yield name, self.member(owner, name)[1]
+                    yield name, line, self.member(owner, name)[1]
             elif text.split(".")[0] in local:
-                yield name, None
+                yield name, line, None
             elif nested := [] if receiver else self.members.get((symbol.id, name)):
-                yield name, nested[0] if len(nested) == 1 else None
+                yield name, line, nested[0] if len(nested) == 1 else None
             else:
-                yield name, self.python_name(symbol.file, symbol.file.full_name(call.func))
+                yield name, line, self.python_name(symbol.file, symbol.file.full_name(call.func))
 
     def cpp_calls(self, symbol: Symbol):
-        """Yield (name, called symbol or None) for each call in a C++ function."""
+        """Yield (name, line, called symbol or None) for each call in a C++ function."""
         start, end = symbol.body
         code = symbol.file.code[start:end]
         for match in CPP_CREATED.finditer(code):
             name = match.group(1) or match.group(2)
-            yield name.split("::")[-1], self.cpp_class(symbol.file, name)
+            yield name.split("::")[-1], find_line(symbol.file.code, start + match.start()), self.cpp_class(symbol.file, name)
         for match in CPP_CALL.finditer(code):
             receiver, access, name = match.groups()
             if name not in self.named:
                 continue
+            line = find_line(symbol.file.code, start + match.start(3))
             before = code[max(0, match.start() - 60):match.start()].rstrip()
             word = re.search(r"\w+$", before)
             if word and word.group() not in CPP_BEFORE_CALL:
                 continue  # A variable declaration, such as `Type name(value)`.
             if before.endswith((".", "->")) or access in {".", "->"} and receiver != "this":
-                yield name, None
+                yield name, line, None
                 continue
             candidates = [s for s in self.named[name] if isinstance(s.file, CppFile)]
             if access == "::":
@@ -247,26 +253,26 @@ class SymbolIndex:
                 known, found = self.member(owner, name)
                 functions = [s for s in candidates if s.kind == "function" and f"::{s.qualified}".endswith(f"::{receiver}::{name}")]
                 if known or functions:
-                    yield name, found if known else self.only(functions, symbol.file)
+                    yield name, line, found if known else self.only(functions, symbol.file, True)
                 continue
             known, found = self.member(symbol.owner(), name)
             if not known and receiver != "this":
                 found = self.cpp_class(symbol.file, name) or \
-                    self.only([s for s in candidates if s.kind == "function"], symbol.file)
-            yield name, found
+                    self.only([s for s in candidates if s.kind == "function"], symbol.file, False)
+            yield name, line, found
 
     def records(self, node_ids: set[str]) -> list[dict[str, object]]:
         records = []
         for symbol in self.symbols:
             calls: set[str] = set()
-            unresolved: set[str] = set()
+            unresolved: dict[str, int] = {}
             if symbol.kind != "class":
                 find = self.python_calls if isinstance(symbol.file, PyFile) else self.cpp_calls
-                for name, found in find(symbol):
+                for name, line, found in find(symbol):
                     if found:
                         calls.add(found.id)
                     elif name in self.named:
-                        unresolved.add(name)
+                        unresolved[name] = min(line, unresolved.get(name, line))
             node = f"{symbol.file.package}/{symbol.name}"
             records.append({
                 "id": symbol.id, "name": symbol.qualified, "kind": symbol.kind, "package": symbol.file.package,
@@ -274,7 +280,9 @@ class SymbolIndex:
                 "node": node if symbol.kind == "class" and node in node_ids else None,
                 "bases": [{"name": name, "symbol": found.id if found else None}
                           for name, found in zip(symbol.bases, self.bases.get(symbol.id, ()))],
-                "calls": sorted(calls), "unresolved_calls": sorted(unresolved), "description": None,
+                "calls": sorted(calls), "description": None,
+                "unresolved_calls": [{"name": name, "evidence": evidence(symbol.file.path, self.root, line)}
+                                     for name, line in sorted(unresolved.items())],
                 "end_line": symbol.end_line, "evidence": evidence(symbol.file.path, self.root, symbol.line)})
         return records
 

@@ -89,7 +89,7 @@ class LaunchFile:
 
     def instance(self, kind: str, line: int, scoped: Scoped, *, package=None, executable=None, plugin=None, name=None,
                  namespace=None, remappings=(), parameters=(), conditions=(), loops=(), container=None,
-                 arguments=None, unpacked_arguments=None, traced=True) -> None:
+                 arguments=None, ros_arguments=None, unpacked_arguments=None, traced=True) -> None:
         target = plugin or executable
         self.instances.append({
             "id": f"{self.record['id']}:{kind}:{target['expression'] if target else '?'}:{line}", "kind": kind,
@@ -97,4 +97,4 @@ class LaunchFile:
             "name": name, "namespace": namespace, "pushed_namespaces": scoped.namespaces,
             "remappings": [*scoped.remappings, *remappings], "parameters": [*scoped.parameters, *parameters],
             "conditions": list(conditions), "loops": list(loops), "container": container, "arguments": arguments,
-            "unpacked_arguments": unpacked_arguments, "traced": traced, "evidence": self.at(line)})
+            "ros_arguments": ros_arguments, "unpacked_arguments": unpacked_arguments, "traced": traced, "evidence": self.at(line)})

@@ -65,7 +65,7 @@ def yaml_lines(source: str) -> list[tuple[int, str | None, int]]:
         text = re.match(r"""(?:"[^"]*"|'[^']*'|(?<!\s)#|[^"'#])*""", raw.rstrip())
         rest = raw.rstrip()[text.end():]
         content = text.group().rstrip()
-        if raw.lstrip().startswith("#") or not raw.strip() or raw.rstrip() == "---":
+        if raw.lstrip().startswith("#") or not raw.strip() or raw.rstrip() == "---" or raw.startswith("%"):
             continue
         known = (not rest or rest.startswith("#")) and "\t" not in raw
         lines.append((len(raw) - len(raw.lstrip()), content.lstrip() if known else None, number))
@@ -94,7 +94,7 @@ def yaml_scalar(text: str) -> str:
     return text
 
 
-def yaml_element(tag: str, line: int, lines: list) -> Element:
+def yaml_element(tag: str, line: int, lines: list, skip) -> Element:
     """Read a block mapping as an element: scalars become attributes, nested blocks become children."""
     element = Element(tag, line)
     i = 0
@@ -112,30 +112,34 @@ def yaml_element(tag: str, line: int, lines: list) -> Element:
         if value is not None:
             if block or key in element.attributes:
                 raise UnsupportedYaml
-            element.attributes[key] = yaml_scalar(value)
+            # The value of a parameter can be a list; its text is shown as it is.
+            simple = key == "value" and re.fullmatch(r"\[[^\[\]{}&*]*\]", value)
+            element.attributes[key] = value if simple else yaml_scalar(value)
         elif not block:
             element.attributes[key] = ""
         elif block[0][1] is not None and block[0][1].startswith("-"):
-            element.children.extend(yaml_sequence(key, number, block))
+            element.children.extend(yaml_sequence(key, number, block, skip))
         else:
-            element.children.append(yaml_element(key, number, block))
+            element.children.append(yaml_element(key, number, block, skip))
         i = end
     return element
 
 
-def yaml_sequence(tag: str, line: int, block: list) -> list[Element]:
+def yaml_sequence(tag: str, line: int, block: list, skip) -> list[Element]:
     if tag not in SEQUENCE_OF_ACTIONS:
-        return [yaml_element(tag, item[0][2], item) for item in yaml_items(block) if item]
+        return [yaml_element(tag, item[0][2], item, skip) for item in yaml_items(block) if item]
     group = Element(tag, line)
-    for item in yaml_items(block):
-        if item:
-            group.children.extend(yaml_actions(item))
+    for item in filter(None, yaml_items(block)):
+        try:
+            group.children.extend(yaml_actions(item, skip))
+        except UnsupportedYaml:
+            skip(item[0][2])
     return [group]
 
 
-def yaml_actions(item: list) -> list[Element]:
+def yaml_actions(item: list, skip) -> list[Element]:
     """Read one `- action:` entry, which can hold a mapping or, for a group, a sequence."""
-    holder = yaml_element("", item[0][2], item)
+    holder = yaml_element("", item[0][2], item, skip)
     actions = [Element(key, item[0][2], {"value": value} if value else {}) for key, value in holder.attributes.items()]
     return [*holder.children, *actions]
 
@@ -143,26 +147,21 @@ def yaml_actions(item: list) -> list[Element]:
 def parse_yaml(source: str, file: LaunchFile) -> Element | None:
     """Return the launch element, or None if the file is not a launch file."""
     lines = yaml_lines(source)
-    if not lines or lines[0][:2] != (0, "launch:"):
+    first = re.match(r"""(['"]?)launch\1\s*:(.*)""", lines[0][1] or "") if lines and lines[0][0] == 0 else None
+    if not first:
         return None
-    root = Element("launch", lines[0][2])
     raw = source.splitlines()
 
     def skip(number: int) -> None:
         file.unresolved("this YAML syntax is not supported", raw[number - 1].strip(), number)
 
     try:
-        items = yaml_items(lines[1:])
+        if first.group(2):
+            raise UnsupportedYaml
+        return yaml_sequence("launch", lines[0][2], lines[1:], skip)[0]
     except UnsupportedYaml:
-        skip(lines[1][2])
-        return root
-    for item in items:
-        try:
-            if item:
-                root.children.extend(yaml_actions(item))
-        except UnsupportedYaml:
-            skip(item[0][2])
-    return root
+        skip(lines[0][2])
+        return Element("launch", lines[0][2])
 
 
 def read_markup(file: LaunchFile, root: Element) -> None:
@@ -183,20 +182,25 @@ def read_markup(file: LaunchFile, root: Element) -> None:
             else:
                 declare(child)
 
-    def parameters(element: Element, conditions=(), prefix="") -> list[dict[str, object]]:
+    def parameter(child: Element, prefix: str, conditions=()) -> dict[str, object]:
+        name = child.setting("name", defaults) or setting(None, None, "?")
+        value = child.setting("value", defaults)
+        if isinstance(name["value"], str) and value:
+            return file.parameter(prefix + name["value"], value, str(value["expression"]), child.line, conditions)
+        text = f"{prefix}{name['expression']} = {value['expression'] if value else '?'}"
+        return file.parameter(None, None, text, child.line, conditions)
+
+    def parameters(element: Element, prefix="") -> list[dict[str, object]]:
         found = []
         for child in element.children:
             if child.tag != "param":
                 continue
-            name = prefix + child.attributes.get("name", "")
             if path := child.setting("from", defaults):
-                found.append(file.parameter_file(path, False, child.line, conditions))
-            elif nested := parameters(child, conditions, name + "."):
+                found.append(file.parameter_file(path, False, child.line))
+            elif nested := parameters(child, f"{prefix}{child.attributes.get('name', '?')}."):
                 found.extend(nested)
             else:
-                value = child.setting("value", defaults)
-                found.append(file.parameter(name or None, value, name if value is None else value["expression"],
-                                            child.line, conditions))
+                found.append(parameter(child, prefix))
         return found
 
     def remapping(child: Element, conditions=()) -> dict[str, object]:
@@ -213,7 +217,7 @@ def read_markup(file: LaunchFile, root: Element) -> None:
                       name=element.setting("name", defaults), namespace=element.setting("namespace", defaults),
                       remappings=[remapping(c) for c in element.children if c.tag == "remap"],
                       parameters=parameters(element), conditions=conditions, container=container,
-                      arguments=element.attributes.get("args") or element.attributes.get("ros_args"))
+                      arguments=element.attributes.get("args"), ros_arguments=element.attributes.get("ros_args"))
 
     def walk(element: Element, scoped: Scoped, conditions: list[str]) -> None:
         for child in element.children:
@@ -247,12 +251,10 @@ def read_markup(file: LaunchFile, root: Element) -> None:
             elif tag == "set_remap":
                 scoped += Scoped(remappings=[remapping(child, inner)])
             elif tag in {"set_parameter", "set_parameters_from_file"}:
-                value = child.setting("value", defaults)
                 path = child.setting("filename", defaults)
                 scoped += Scoped(parameters=[
                     file.parameter_file(path, False, child.line, inner) if path else
-                    file.parameter(child.attributes.get("name"), value, value["expression"] if value else "?",
-                                   child.line, inner)])
+                    parameter(child, "", inner)])
             elif tag != "arg" and tag not in IGNORED:
                 text = " ".join([child.tag, *(f'{key}="{value}"' for key, value in child.attributes.items())])
                 reason = "the map cannot tell if this process is a node" if tag == "executable" \

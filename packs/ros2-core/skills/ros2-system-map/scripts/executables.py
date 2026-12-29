@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from cpp_source import CPP_NODE_VARIABLE, CppFile, find_line
 from python_source import PyFile
 from python_values import PyValues
 from ros_source import evidence
+from symbol_index import Symbol, SymbolIndex
 
 
 CMAKE_TOKEN = re.compile(r'#\[\[.*?\]\]|#[^\n]*|"(?:\\.|[^"\\])*"|[()]|[^\s()"#]+', re.DOTALL)
@@ -55,11 +57,12 @@ class CMakePackage:
     def __init__(self, folder: Path, add_executable, add_component) -> None:
         self.add_executable, self.add_component = add_executable, add_component
         self.functions: dict[str, tuple[list[str], list]] = {}
-        self.targets: dict[str, tuple[Path, int, list[Path]]] = {}
+        self.targets: dict[str, list[tuple[Path, int, list[Path]]]] = {}
         self.renamed: dict[str, str] = {}
         self.read(folder, {})
-        for target, (path, line, sources) in self.targets.items():
-            add_executable(self.renamed.get(target, target), Executable(path, line, sources))
+        for target, declarations in self.targets.items():
+            for path, line, sources in declarations:
+                add_executable(self.renamed.get(target, target), Executable(path, line, sources))
 
     def read(self, folder: Path, variables: dict[str, str | None]) -> None:
         file = folder / "CMakeLists.txt"
@@ -119,7 +122,9 @@ class CMakePackage:
                 self.read(file.parent / args[0], dict(variables))
             elif name in {"add_executable", "ament_auto_add_executable"} and args and not {"ALIAS", "IMPORTED"} & set(args):
                 folder = Path(variables["CMAKE_CURRENT_SOURCE_DIR"] or file.parent)
-                self.targets[args[0]] = (file, line, [folder / item for item in args[1:] if item not in SKIPPED_SOURCES])
+                found = file, line, [folder / item for item in args[1:] if item not in SKIPPED_SOURCES]
+                if found not in self.targets.setdefault(args[0], []):
+                    self.targets[args[0]].append(found)
             elif name == "set_target_properties" and "OUTPUT_NAME" in args[:-1]:
                 self.renamed[args[0]] = args[args.index("OUTPUT_NAME") + 1]
             elif name == "rclcpp_components_register_node" and "PLUGIN" in args[:-1]:
@@ -146,8 +151,8 @@ class Implementations:
     """Links a package executable or component to the node implementations it runs, with the evidence."""
 
     def __init__(self, root: Path, packages: dict[str, list[Path]], python: list[PyFile], cpp: list[CppFile],
-                 node_ids: set[str]) -> None:
-        self.root, self.packages, self.node_ids = root, packages, node_ids
+                 symbols: SymbolIndex, node_ids: set[str]) -> None:
+        self.root, self.packages, self.symbols, self.node_ids = root, packages, symbols, node_ids
         self.sources: dict[Path, PyFile | CppFile] = {file.path: file for file in [*python, *cpp]}
         self.executables: dict[tuple[str, str], list[Executable]] = {}
         self.components: dict[tuple[str, str], tuple[Path, int]] = {}
@@ -182,21 +187,36 @@ class Implementations:
                                 setup.path, entry.lineno, [module.with_name(module.name + ".py"), module / "__init__.py"],
                                 function=match.group(3)))
 
-    def node(self, package: str, name: str) -> str | None:
-        """Return the node implementation with a class name; the package itself wins over other packages."""
-        name = re.split(r"::|\.", name)[-1]
-        if f"{package}/{name}" in self.node_ids:
-            return f"{package}/{name}"
-        others = [item for item in self.node_ids if item.split("/", 1)[1] == name]
-        return others[0] if len(others) == 1 else None
+    def class_node(self, symbol: Symbol | None) -> str | None:
+        node = f"{symbol.file.package}/{symbol.name}" if symbol and symbol.kind == "class" else None
+        return node if node in self.node_ids else None
 
     def component(self, package: str, plugin: str) -> tuple[list[str], list, str | None]:
-        registered = self.components.get((package, plugin.removeprefix("::")))
+        plugin = plugin.removeprefix("::")
+        registered = self.components.get((package, plugin))
         if not registered:
             return [], [], f"no registration of component {plugin} was found in package {package}"
         chain = [evidence(registered[0], self.root, registered[1])]
-        node = self.node(package, plugin)
-        return ([node], chain, None) if node else ([], chain, f"the class of component {plugin} is not a recognized node")
+        nodes = {self.class_node(symbol) for symbol in self.symbols.named.get(plugin.split("::")[-1], ())
+                 if symbol.qualified == plugin and symbol.file.package == package} - {None}
+        return (sorted(nodes), chain, None) if nodes else ([], chain, f"the class of component {plugin} is not a recognized node")
+
+    def started(self, item: Executable) -> tuple[dict[str, dict[str, object]], str | None]:
+        """Return the nodes that an executable constructs, with the place, or the reason why none is known."""
+        sources = [self.sources[path] for path in (Path(os.path.normpath(path)) for path in item.sources) if path in self.sources]
+        if not sources:
+            return {}, "no source file of this executable was read"
+        nodes: dict[str, dict[str, object]] = {}
+        for file in sources:
+            is_python = isinstance(file, PyFile)
+            for name, line, is_class in python_constructed(file, item.function) if is_python else cpp_constructed(file):
+                if is_class:
+                    node = self.class_node(self.symbols.python_name(file, name) if is_python else self.symbols.cpp_class(file, name))
+                else:
+                    node = f"{file.package}/{name}" if f"{file.package}/{name}" in self.node_ids else None
+                if node:
+                    nodes.setdefault(node, evidence(file.path, self.root, line))
+        return nodes, None if nodes else "no recognized node is constructed where this executable starts"
 
     def executable(self, package: str, name: str) -> tuple[list[str], list, str | None]:
         found = self.executables.get((package, name), [])
@@ -205,22 +225,11 @@ class Implementations:
         chain = [evidence(item.path, self.root, item.line) for item in found]
         if len(found) > 1:
             return [], chain, f"package {package} declares executable {name} more than once"
-        item = found[0]
-        if item.plugin:
-            nodes, more, note = self.component(package, item.plugin)
+        if found[0].plugin:
+            nodes, more, note = self.component(package, found[0].plugin)
             return nodes, chain + [entry for entry in more if entry not in chain], note
-        sources = [self.sources[path] for path in map(resolved, item.sources) if path in self.sources]
-        if not sources:
-            return [], chain, "no source file of this executable was read"
-        nodes: dict[str, dict[str, object]] = {}
-        for file in sources:
-            used = python_constructed(file, item.function) if isinstance(file, PyFile) else cpp_constructed(file)
-            for class_name, line in used:
-                if (node := self.node(package, class_name)) and node not in nodes:
-                    nodes[node] = evidence(file.path, self.root, line)
-        if not nodes:
-            return [], chain, "no recognized node is constructed where this executable starts"
-        return sorted(nodes), chain + [nodes[node] for node in sorted(nodes)], None
+        started, note = self.started(found[0])
+        return sorted(started), chain + [started[node] for node in sorted(started)], note
 
     def link(self, instance: dict[str, object]) -> None:
         """Add the implementations of a node instance, or the reason why none is known."""
@@ -235,25 +244,21 @@ class Implementations:
         instance.update(zip(("implementations", "implementation_evidence", "implementation_note"), found))
 
 
-def resolved(path: Path) -> Path:
-    # CMake paths can hold `..`; symbolic links stay, because source paths keep them as well.
-    parts: list[str] = []
-    for part in path.parts:
-        parts = parts[:-1] if part == ".." else [*parts, part]
-    return Path(*parts)
+def cpp_constructed(file: CppFile) -> list[tuple[str, int, bool]]:
+    """Return (name, line, is a class) for what main() constructs, also through functions of the same file."""
+    functions = [(start, end, function.name) for _, start, end, function in file.functions]
+    reached = [item for item in functions if item[2] == "main"]
+    for start, end, _ in reached:
+        called = set(re.findall(r"\b(\w+)\s*(?:<[^<>;]*>)?\s*\(", file.code[start:end]))
+        reached.extend(item for item in functions if item[2] in called and item not in reached)
+    found = [(next(filter(None, match.groups())), match.start(), True) for match in CPP_CONSTRUCTED.finditer(file.code)]
+    found += [(match.group(4), match.start(), False) for match in CPP_NODE_VARIABLE.finditer(file.source)]
+    return [(name.removeprefix("::"), find_line(file.code, position), is_class) for name, position, is_class in found
+            if any(start <= position < end for start, end, _ in reached)]
 
 
-def cpp_constructed(file: CppFile) -> list[tuple[str, int]]:
-    """Return the classes and node names constructed in a file that defines main()."""
-    if not re.search(r"\bmain\s*\(", file.code):
-        return []
-    found = [(next(filter(None, match.groups())), match.start()) for match in CPP_CONSTRUCTED.finditer(file.code)]
-    found += [(match.group(4), match.start()) for match in CPP_NODE_VARIABLE.finditer(file.source)]
-    return [(name, find_line(file.code, start)) for name, start in found]
-
-
-def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, int]]:
-    """Return the calls that run when a function, or the module itself, starts."""
+def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, int, bool]]:
+    """Return (name, line, is a class) for the calls that run when a function, or the module itself, starts."""
     functions = {item.name: item for item in file.tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
     pending = [functions[function]] if function in functions else [
         item for item in file.tree.body if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
@@ -267,7 +272,7 @@ def python_constructed(file: PyFile, function: str | None) -> list[tuple[str, in
                 seen.add(name)
                 pending.append(functions[name])
             elif name in {"rclpy.create_node", "rclpy.Node"} and item.args and isinstance(item.args[0], ast.Constant):
-                found.append((str(item.args[0].value), item.lineno))
+                found.append((str(item.args[0].value), item.lineno, False))
             else:
-                found.append((name, item.lineno))
+                found.append((name, item.lineno, True))
     return found
