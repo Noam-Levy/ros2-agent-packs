@@ -52,20 +52,22 @@ class TestCodeTests(unittest.TestCase):
     def test_test_files_are_recognized_by_name_and_content(self):
         for name, text in {
                 "a_test.cpp": '#include <gmock/gmock.h>\nint main() { }\n', "suite.cpp": GTEST, "a_test.py": "import pytest\n",
-                "test_a.py": "def test_it():\n    assert True\n", "conftest.py": "", "a_launch.test.py": "import launch_testing\n",
+                "test_a.py": "def test_it():\n    assert True\n", "conftest.py": "", "b_test.cpp": '#include "fixture.hpp"\nTEST_F(A, b) { }\n',
+                "test_b.py": "import os, unittest\n", "mock_arm.hpp": '#include <gmock/gmock.h>\nclass M {\n  MOCK_METHOD(int, x, ());\n};\n', "a_launch.test.py": "import launch_testing\n",
                 "check.py": "def generate_test_description():\n    pass\n"}.items():
             with self.subTest(name):
-                extra = NODE % ("B", "B") if name.endswith("cpp") else PY_NODE % "B"
+                extra = NODE % ("B", "B") if name.endswith("pp") else PY_NODE % "B"
                 self.assertEqual(names(extract({"p/package.xml": manifest("p"), f"p/src/{name}": text + extra})[0]), [])
 
     def test_production_code_with_a_similar_name_stays(self):
         files = {"src/latest.cpp": NODE % ("Latest", "Latest"), "src/test_bench_driver.cpp": NODE % ("Bench", "Bench"),
                  "src/imu_self_test.cpp": NODE % ("SelfTest", "SelfTest"), "test_bench/driver.py": PY_NODE % "Driver",
                  "test_bench/test_motor.py": PY_NODE % "Motor", "contest/a.py": PY_NODE % "Contest",
+                 "x/self_test.py": PY_NODE % "Check" + "def test_motor():\n    pass\ndef main():\n    test_motor()\n",
                  "src/friend.hpp": "#include <gtest/gtest_prod.h>\n" + NODE % ("Friend", "Friend"),
                  "src/bench.cpp": '#include "gtest/gtest.h"\nBENCHMARK(x);\n' + NODE % ("Speed", "Speed")}
         graph, _ = extract({"p/package.xml": manifest("demo_nodes_cpp"), **{f"p/{name}": text for name, text in files.items()}})
-        self.assertEqual(names(graph), sorted(["Latest", "Bench", "SelfTest", "Driver", "Motor", "Contest", "Friend", "Speed"]))
+        self.assertEqual(names(graph), sorted(["Latest", "Check", "Bench", "SelfTest", "Driver", "Motor", "Contest", "Friend", "Speed"]))
 
     def test_packages_made_for_tests(self):
         source = {"src/a.cpp": NODE % ("A", "A")}
@@ -75,6 +77,7 @@ class TestCodeTests(unittest.TestCase):
         for name, files, expected in (
                 ("robot_system_tests", source, []), ("test_robot", {**source, "CMakeLists.txt": tested}, []),
                 ("test_robot", {**source, "CMakeLists.txt": built}, ["A"]), ("robot", {**source, "CMakeLists.txt": tested}, ["A"]),
+                ("motor_test", {**source, "CMakeLists.txt": "project(x)\nadd_motor_node(a src/a.cpp)\n" + tested}, ["A"]),
                 ("self_test", {**source, "CMakeLists.txt": built}, ["A"]), ("test_bench_driver", source, ["A"]),
                 ("test_robot", {**source, "CMakeLists.txt": built.replace("BUILD_TESTING", "NOT BUILD_TESTING")}, ["A"]),
                 ("launch_testing_examples", python, []), ("test_bench", {**python, "x/a.py": PY_NODE % "A"}, ["A"])):
@@ -114,6 +117,8 @@ class Base : public rclcpp::Node { };"""
         self.assertEqual([s["bases"] for s in graph["symbols"] if s["name"] == "C"], [[{"name": "Base", "symbol": None}]])
         self.assertIn("a.cpp can use", errors)
         self.assertIn("names.hpp, which is test code", errors)
+        dotted = {**files, "p/src/a.cpp": used.replace("names.hpp", "./test/names.hpp"), "p/src/test/names.hpp": files["p/test/names.hpp"]}
+        self.assertEqual(extract(dotted)[0]["endpoints"][0]["name"], None)
         # An include that can also mean a file of the boundary.
         self.assertEqual(extract({**files, "p/src/tools/names.hpp": ""})[0]["endpoints"][0]["name"], None)
         # Through a header, and with the file in the boundary.

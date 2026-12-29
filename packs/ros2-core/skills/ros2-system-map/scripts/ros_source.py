@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 # Node method -> (kind, role)
 ROLES = {"create_publisher": ("topic", "publisher"), "create_subscription": ("topic", "subscriber"),
          "create_service": ("service", "server"), "create_client": ("service", "client")}
+ROS_CLASSES = {"Node", "LifecycleNode"}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
 
 
@@ -116,6 +117,9 @@ class ClassGraph:
             for base in sorted(self.bases.get(key, ())):
                 file, name = self.files[key[1]][key[0]], re.split(r"::|\.", base)[-1]
                 declared = {path: item for path, item in self.files.get(name, {}).items() if (path, name) != key}
+                if name in ROS_CLASSES:
+                    # Many projects have a class with this name, so a guess by name is often wrong.
+                    declared = {path: item for path, item in declared.items() if self.can_mean(key, base, path)}
                 found = [file] if file.path in declared else self.nearest(file, base, list(declared.values()))
                 self.known[key] += [(item.path, name) for item in found]
         return self.known[key]
@@ -129,14 +133,31 @@ class ClassGraph:
 
     def is_own_class(self, key: tuple, base: str) -> bool:
         """Tell whether a bare C++ base such as `Node` names a class of the source and not the ROS class."""
-        file = self.files[key[1]][key[0]]
-        for path, other in {} if re.search(r"\W", base) else self.files.get(base, {}).items():
-            if (path, base) == key or path != key[0] and not file.sees(other, base):
+        return "." not in base and any((path, base) != key and self.can_mean(key, base, path) for path in self.files.get(base, ()))
+
+    def can_mean(self, key: tuple, base: str, path: Path) -> bool:
+        """Tell whether a base of a class can name the class in the file `path`, by the rules of the language."""
+        file, name = self.files[key[1]][key[0]], re.split(r"::|\.", base)[-1]
+        other = self.files[name][path]
+        if "." in base:
+            # A package can export the class of one of its modules.
+            return file.sees(other, base) or base.split(".")[0] in path.with_suffix("").parts
+        if path.suffix == ".py":
+            return path == key[0]
+        if path != key[0] and not file.sees(other, base):
+            return False
+        qualifier = base.rpartition("::")[0]
+        for scope in self.scopes[path, name]:
+            if qualifier:
+                if f"::{scope}".endswith(f"::{qualifier}"):
+                    return True
                 continue
-            for scope in self.scopes[path, base]:
-                opened = scope and re.search(rf"\busing\s+(?:namespace\s+(?:\w+::)*{scope.split('::')[-1]}"
-                                             rf"|(?:\w+::)*{scope.split('::')[-1]}::{base})\s*;", file.code)
-                if opened or any(f"{inner}::".startswith(f"{scope}::" if scope else "") for inner in self.scopes[key]):
+            last = scope.split("::")[-1]
+            if scope and re.search(rf"\busing\s+(?:namespace\s+(?:\w+::)*{last}|(?:\w+::)*{last}::{name})\s*;", file.code):
+                return True
+            for inner in self.scopes[key]:
+                around = [item for item in file.ros_names(name) if f"{inner}::".startswith(f"{item}::" if item else "")]
+                if f"{inner}::".startswith(f"{scope}::" if scope else "") and not any(len(item) >= len(scope) for item in around):
                     return True
         return False
 

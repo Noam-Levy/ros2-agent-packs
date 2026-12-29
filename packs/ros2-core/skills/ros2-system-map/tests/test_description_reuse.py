@@ -100,6 +100,20 @@ class ReuseTests(unittest.TestCase):
             with self.subTest(new):
                 self.assertEqual(self.changed(python=PYTHON.replace(old, new, 1)), expected)
 
+    def test_code_that_brace_matching_ends_too_early(self):
+        for text, old, new in (
+                ("void f() try { a(); } catch (int) { b(); } catch (...) { stop(); }\n", "stop", "launch"),
+                ("struct S { S() : x_(1) try { a(); } catch (...) { stop(); } int x_; };\n", "stop", "launch"),
+                ("void f() { if (a) {\n#ifdef A\n  x(); }\n#else\n  y(); }\n#endif\n  go(); }\nvoid g() { }\n", "go()", "halt()")):
+            with self.subTest(text):
+                self.write(text, "")
+                self.build("--undescribed", self.todo)
+                ids = [item["id"] for item in json.loads(self.todo.read_text())]
+                self.batch.write_text(json.dumps({key: "Text." for key in ids}))
+                self.build("--descriptions", self.batch)
+                self.assertEqual(self.changed(text, ""), [])
+                self.assertIn(ids[0], self.changed(text.replace(old, new), ""))
+
     def test_overloads_keep_their_own_description(self):
         first, second = "int twice(int x)\n{\n  // Doubles it.\n  return x * 2;\n}\n", "int twice(float x) { return x * 2; }\n"
         self.write(CPP.replace(first + second, second + first), PYTHON)

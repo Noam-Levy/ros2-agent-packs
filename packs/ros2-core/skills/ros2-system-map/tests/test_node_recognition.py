@@ -29,6 +29,21 @@ class OwnNodeClassTests(unittest.TestCase):
                 self.assertEqual(self.nodes({"p/a.cpp": f"namespace x {{ class {name} : public rclcpp::Node {{}};"
                                                         f" class Talker : public {name} {{}}; }}"}), [f"p/{name}", "p/Talker"])
 
+    def test_the_nearest_declaration_in_cpp_wins(self):
+        self.assertEqual(self.nodes({"p/a.hpp": "namespace robot { class Node {}; }", "p/b.cpp": '#include "a.hpp"\nnamespace robot {'
+                                     " namespace drivers { using rclcpp::Node; class Talker : public Node {}; } }"}), ["p/Talker"])
+        own = {"p/a.hpp": "namespace planner { class Node {}; }", "p/b.hpp": "namespace robot { class Node : public rclcpp::Node {}; }"}
+        self.assertEqual(self.nodes({**own, "p/c.cpp": '#include "a.hpp"\n#include "b.hpp"\n'
+                                     "namespace planner { class Search : public Node {}; } namespace robot { class Arm : public Node {}; }\n"
+                                     "class Far : public ext::Node {}; class Near : public robot::Node {};"}),
+                         ["p/Arm", "p/Near", "p/Node"])
+
+    def test_an_external_python_class_is_not_a_project_class(self):
+        own = {"p/p/tree.py": "from rclpy.node import Node\nclass Node(Node):\n    pass\n", "p/p/__init__.py": "from .tree import Node\n"}
+        use = "from %s import Node\nclass A(Node):\n    pass\n"
+        self.assertEqual(self.nodes({**own, "p/p/a.py": use % "ext.tree"}), ["p/Node"])
+        self.assertEqual(self.nodes({**own, "p/p/a.py": use % "p"}), ["p/A", "p/Node"])
+
     def test_python_class_with_the_name_of_a_ros_base(self):
         use = "class Search(Node):\n    pass\n"
         for text in ("class Node:\n    pass\n", "from rclpy.node import *\nclass Node:\n    pass\n",
@@ -57,6 +72,46 @@ class A:
 """})
         self.assertEqual(topics(graph), {"p/w1": {"one"}, "p/w2": set(), "p/w3": {"three"}, "p/w4": set(), "p/w5": set()})
         self.assertEqual([e["name"] for e in graph["unattributed"]], ["unknown"])
+
+    def test_a_python_variable_with_two_meanings_proves_nothing(self):
+        graph = extract({"p/a.py": """import rclpy
+def two():
+    with rclpy.create_node('a') as n:
+        n.create_publisher(S, 'x', 1)
+    with rclpy.create_node('b') as n:
+        n.create_subscription(S, 'x', cb, 1)
+def again():
+    node = rclpy.create_node('c')
+    node = other()
+    node.create_publisher(S, 'lost', 1)
+class Holder:
+    def __init__(self):
+        self.node = None
+    def start(self):
+        self.node = rclpy.create_node('d')
+    def go(self):
+        self.node.create_publisher(S, 'held', 1)
+"""})
+        self.assertEqual(topics(graph), {"p/a": {"x"}, "p/b": {"x"}, "p/c": set(), "p/d": {"held"}})
+        self.assertEqual([e["name"] for e in graph["unattributed"]], ["lost"])
+        self.assertEqual([c["source"][:3] + c["target"][:3] for c in graph["connections"]], ["p/ap/b"])
+
+    def test_a_cpp_variable_that_changes_proves_nothing(self):
+        graph = extract({"p/a.cpp": """void f() { rclcpp::Node::SharedPtr n = nullptr; n = std::make_shared<rclcpp::Node>("a");
+  n = other(); n->create_publisher<A>("lost", 1); }
+void g() { auto n = std::make_shared<rclcpp::Node>("b"); n->create_publisher<A>("kept", 1); n = nullptr; }"""})
+        self.assertEqual(topics(graph), {"p/a": set(), "p/b": {"kept"}})
+
+    def test_other_ways_to_write_a_cpp_node(self):
+        graph = extract({"p/h.hpp": "class H { H(); rclcpp::Node node_; Name name_; };",
+                         "p/h.cpp": '#include "h.hpp"\nH::H() : name_("no_node"), node_("held") { node_.create_publisher<A>("one", 1); }',
+                         "p/a.cpp": """using rclcpp::Node;
+auto a() { return std::make_shared<Node>("a"); }
+auto b() { return rclcpp::Node("b"); }
+void c() { run(1, rclcpp::Node("c")); make_shared<rclcpp::Node>("d"); std::make_shared<::rclcpp::Node>("e"); }
+class Base : public Other, public rclcpp::Node { Base() : Other(1), rclcpp::Node("not_a_second_node") { } };""",
+                         "p/b.cpp": 'auto x() { return std::make_shared<Node>("no_node"); } auto y = std::make_shared<robot::Node>("no_node");'})
+        self.assertEqual(topics(graph), {"p/held": {"one"}, "p/Base": set(), **{f"p/{name}": set() for name in "abcde"}})
 
     def test_cpp_nodes_that_are_not_assigned(self):
         graph = extract({"p/a.cpp": """int main() {

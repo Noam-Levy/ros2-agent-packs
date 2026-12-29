@@ -20,9 +20,9 @@ The source root can be a ROS workspace or a package source tree. The script uses
 Test code is not included, and the page does not mention it. This is test code:
 
 - Everything in a directory named `test` or `tests` below the source root.
-- A C++ file that includes GoogleTest, GoogleMock, Catch2, or doctest, when it contains a `TEST` macro or the first or last word of its name is `test` or `tests`.
-- A Python file whose first or last word is `test` or `tests`, when it imports `pytest`, `unittest`, or a launch test package, or defines a `test_` function. Also `conftest.py`, and a file that defines `generate_test_description`.
-- A package whose name ends in `_tests`. Also a package with the word `test`, `tests`, or `testing` in its name, when it builds everything inside `if(BUILD_TESTING)`, or is a Python package in which each module is a test.
+- A C++ file with two of these three: the first or last word of its name is `test` or `tests`; it includes GoogleTest, GoogleMock, Catch2, or doctest; it contains a `TEST` or `MOCK_METHOD` macro.
+- A Python file whose first or last word is `test` or `tests`, when it imports `pytest`, `unittest`, or a launch test package, or when it defines a `test_` function and is not a program with a `main`. Also `conftest.py`, and a file that defines `generate_test_description`.
+- A package whose name ends in `_tests`, whatever it builds. Also a package with the word `test`, `tests`, or `testing` in its name, when it builds everything inside `if(BUILD_TESTING)`, or is a Python package in which each module is a test.
 
 A name alone is not enough for a file: `test_bench_driver.cpp` without a test framework is included. If the selected source root is itself test code (a directory named `test` or `tests`, or a place inside a test directory or a test package), everything in it is read. The command warns when code in the map can use a file of test code. What such a file defines stays unresolved or external; report these warnings.
 
@@ -71,7 +71,7 @@ The script does not call a model. You, the agent that runs this skill, write one
 
 The page labels each description as model inferred, and marks each symbol that has none. A description never changes layout or style. Ids hold the file path and the qualified name, not the content: when the source of a symbol changes, write its description again, and do not pass its old batch. The command warns about descriptions of symbols that no longer exist.
 
-With `--earlier`, a symbol is unchanged when its file path, qualified name, and code are the same. Comments, line breaks, spacing, and moved lines do not count as a change. Python docstrings, decorators, and a change anywhere inside a class or an outer function do count. A description in `--descriptions` replaces a reused one. A page from a version that did not record the code of symbols is refused.
+With `--earlier`, a symbol is unchanged when its file path, qualified name, and code are the same. Comments, line breaks, spacing, and moved lines do not count as a change. Python docstrings, decorators, and a change anywhere inside a class or an outer function do count. In a C++ file where an `#if` branch opens or closes a brace that the branch does not match, any change in the file counts. A description in `--descriptions` replaces a reused one. A page from a version that did not record the code of symbols is refused.
 
 ## Launch configuration
 

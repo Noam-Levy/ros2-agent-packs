@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpp_source import CPP_COMMENT_OR_LITERAL, CppFile, blank, cpp_bases, find_line
+from cpp_source import CPP_COMMENT_OR_LITERAL, CppFile, blank, closing, cpp_bases, find_line
 from python_source import PyFile, dotted
 from ros_source import evidence
 
@@ -21,6 +21,8 @@ CPP_CALL = re.compile(r"(?:(\w+(?:::\w+)*)\s*(\.|->|::)\s*)?(?<![\w~])(\w+)\s*(?
 CPP_CREATED = re.compile(r"\bmake_(?:shared|unique)\s*<\s*([\w:]+)|\bnew\s+([\w:]+)")
 CPP_LITERAL_OR_SPACE = re.compile(CPP_COMMENT_OR_LITERAL.pattern + r"|(?P<directive>#(?:[^\n]*\\\n)*[^\n]*)"
                                   r"|(?P<nothing>(?<=[;,(){}\[\]=])\s+|\s+(?=[;,(){}\[\]=]))|(?P<space>\s+)", re.DOTALL)
+CPP_CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b([^\n]*)", re.MULTILINE)
+CPP_CATCH = re.compile(r"\s*catch\s*\([^)]*\)\s*\{")
 CPP_BEFORE_CALL = {"return", "co_return", "co_await", "co_yield", "throw", "else", "do", "case", "new", "and", "or", "not"}
 
 
@@ -47,7 +49,7 @@ class Symbol:
             except RecursionError:
                 return None
         else:
-            start, end = self.span
+            start, end = (0, len(self.file.code)) if uneven_braces(self.file) else self.span
             start += len(self.file.code[start:end]) - len(self.file.code[start:end].lstrip())
             # Spaces can have a meaning in a literal and in a preprocessor directive; elsewhere they only separate words.
             kept = {"nothing": lambda text: "", "space": lambda text: " ", "directive": lambda text: f"\n{text.rstrip()}\n"}
@@ -60,6 +62,31 @@ class Symbol:
         while item and item.kind != "class":
             item = item.parent
         return item
+
+
+def uneven_braces(file: CppFile) -> bool:
+    """Tell whether an `#if` branch opens or closes more braces than it should, so that the end of a symbol is not certain."""
+    nets: list[int] = []
+    ignored: list[bool] = []
+    position = 0
+    for match in CPP_CONDITIONAL.finditer(file.source):
+        word, condition = match.groups()
+        if nets:
+            text = file.code[position:match.start()]
+            nets[-1] += text.count("{") - text.count("}")
+        position = match.end()
+        if word.startswith("if"):
+            nets.append(0)
+            # Only the usual `extern "C" {` depends on this macro.
+            ignored.append("__cplusplus" in condition)
+        elif nets:
+            if nets[-1] and not ignored[-1]:
+                return True
+            nets[-1] = 0
+            if word == "endif":
+                nets.pop()
+                ignored.pop()
+    return False
 
 
 def python_code(item: object) -> object:
@@ -130,6 +157,9 @@ def cpp_symbols(file: CppFile) -> list[Symbol]:
             pattern = CPP_OPERATOR.pattern if CPP_OPERATOR.search(header) else \
                 rf"(?:~\s*)?\b{function.name}(?=\s*\()" if function else None
             named = re.search(rf"{CPP_SCOPE}({pattern})", header) if pattern else None
+            while re.search(r"\btry\b", header) and (handler := CPP_CATCH.match(code, end)) \
+                    and (last := closing(code, handler.end() - 1)) > 0:
+                end = last + 1
             if named:
                 name = re.sub(r"\s+", " ", named.group(2)).replace("~ ", "~")
                 if name.isupper():

@@ -91,7 +91,7 @@ class PyCall:
     call: ast.Call
     cls: str | None
     function: ast.FunctionDef | ast.AsyncFunctionDef | None
-    variables: dict[str, str]
+    variables: dict[str, str | None]
 
 
 def own_statements(item: ast.AST):
@@ -115,20 +115,24 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
     declared: list[tuple[str, int]] = []
     calls: list[PyCall] = []
 
-    def created(items) -> dict[str, str]:
-        variables = {}
+    def created(items) -> dict[str, str | None]:
+        """Return the node that each variable holds, or None when it can also hold something else."""
+        nodes: dict[str, set[str]] = {}
+        known, stored = Counter(), Counter()
         for item in items:
-            if isinstance(item, ast.withitem):
-                value, targets = item.context_expr, [item.optional_vars] if item.optional_vars else []
+            if isinstance(item, (ast.Name, ast.Attribute)) and not isinstance(item.ctx, ast.Load):
+                stored[ast.unparse(item)] += 1
             elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                value, targets = item.value, item.targets if isinstance(item, ast.Assign) else [item.target]
-            else:
-                continue
-            if isinstance(value, ast.Call) and (name := created_node(file, value)):
-                variables.update({ast.unparse(target): name for target in targets})
-        return variables
+                node = created_node(file, item.value) if isinstance(item.value, ast.Call) else None
+                empty = item.value is None or isinstance(item.value, ast.Constant) and item.value.value is None
+                for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                    known[ast.unparse(target)] += bool(node or empty)
+                    if node:
+                        nodes.setdefault(ast.unparse(target), set()).add(node)
+        return {name: min(nodes[name]) if len(nodes.get(name, ())) == 1 and known[name] == count else None
+                for name, count in stored.items() if name in nodes or known[name] != count}
 
-    def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str]) -> None:
+    def visit(item: ast.AST, cls: str | None, function, variables: dict[str, str | None]) -> None:
         if isinstance(item, ast.ClassDef):
             cls, function = item.name, None
             if cls in class_names:
@@ -142,6 +146,9 @@ def python_scan(file: PyFile, class_names: set[str]) -> tuple[list[tuple[str, in
                 function = item
         if isinstance(item, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
             variables = {**variables, **created(own_statements(item))}
+        if isinstance(item, (ast.With, ast.AsyncWith)):
+            variables = {**variables, **{ast.unparse(each.optional_vars): created_node(file, each.context_expr) for each in item.items
+                                         if each.optional_vars and isinstance(each.context_expr, ast.Call)}}
         if isinstance(item, ast.Call):
             calls.append(PyCall(file, item, cls, function, variables))
             if name := created_node(file, item):

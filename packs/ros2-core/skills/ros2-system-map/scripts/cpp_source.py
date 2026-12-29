@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,14 +27,15 @@ CPP_COMMENT_OR_LITERAL = re.compile(
     r"//[^\n]*|/\*.*?\*/|R\"([^\s()\\]{0,16})\(.*?\)\1\"|\"(?:\\.|[^\"\\\n])*\"|(?<![0-9a-fA-F])'(?:\\.|[^'\\\n])*'",
     re.DOTALL,
 )
-CPP_NODE_TYPE = r"(?:rclcpp::Node|rclcpp_lifecycle::LifecycleNode)"
+# A type without its namespace needs a `using` for it.
+CPP_NODE_TYPE = r"(?<![\w:])(?:::)?(?:(?:rclcpp::)?Node|(?:rclcpp_lifecycle::)?LifecycleNode)"
 CPP_NODE_CREATED = re.compile(
-    rf"(?:{CPP_NODE_TYPE}::make_shared|\bstd::make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|\bnew\s+{CPP_NODE_TYPE}"
-    rf"|(?<==)\s*{CPP_NODE_TYPE}|\b{CPP_NODE_TYPE}\s+(\w+))\s*[({{]\s*\"([^\"]+)\"\s*[,)}}]")
+    rf"(?:{CPP_NODE_TYPE}::make_shared|(?<![\w:])(?:std::)?make_(?:shared|unique)\s*<\s*{CPP_NODE_TYPE}\s*>|\bnew\s+{CPP_NODE_TYPE}"
+    rf"|(?:(?<=[=(,])|(?<=\breturn))\s*{CPP_NODE_TYPE}|{CPP_NODE_TYPE}\s+(\w+))\s*[({{]\s*\"([^\"]+)\"\s*[,)}}]")
 # What can stand before the creation of a node when a variable takes it: an assignment, or a declared pointer.
 CPP_ASSIGNED = re.compile(r"([\w>&*]\s+)?\b(\w+)\s*=\s*$")
-CPP_POINTER = re.compile(rf"\b{CPP_NODE_TYPE}(?:::(?:SharedPtr|UniquePtr)|\s*>)\s+(\w+)\s*[({{]\s*$")
-CPP_POINTER_TYPE = re.compile(rf"(?:::)?(?:{CPP_NODE_TYPE}::(?:SharedPtr|UniquePtr)|std::(?:shared|unique)_ptr<{CPP_NODE_TYPE}>)")
+CPP_POINTER = re.compile(rf"{CPP_NODE_TYPE}(?:::(?:SharedPtr|UniquePtr)|\s*>)\s+(\w+)\s*[({{]\s*$")
+CPP_POINTER_TYPE = re.compile(rf"(?:{CPP_NODE_TYPE}::(?:SharedPtr|UniquePtr)|std::(?:shared|unique)_ptr<{CPP_NODE_TYPE}>)")
 CPP_INITIALIZER = re.compile(r"\)[^;]*(?<!:):(?!:)[^;]*[\s,:](\w+)\s*[({]\s*$", re.DOTALL)
 CPP_DECLARED = r"(?:\s*>|\s*::\w+|[\s*&])*((?:\w+\s*,\s*)*\w+)\s*(?=[;({=,)])"
 CPP_NOT_FUNCTIONS = {"if", "for", "while", "switch", "catch", "constexpr", "return", "operator"}
@@ -218,7 +220,8 @@ class CppFile:
                     self.code[start + len(header):end])}
                 self.functions.append((size, start, end, function))
         for match in CPP_NODE_CREATED.finditer(self.source):
-            self.add_created_node(match.group(2), match.start(), match.group(1))
+            if ("rclcpp" in match.group() or self.uses_ros_names()) and not self.is_base_initializer(match):
+                self.add_created_node(match.group(2), match.start(), match.group(1))
 
     def add_created_node(self, name: str, position: int, variable: str | None) -> None:
         """Record a node with a literal name, and the variable that holds it when source shows one."""
@@ -243,19 +246,60 @@ class CppFile:
 
     def initialized_member(self, position: int) -> str | None:
         """Return the member that a constructor initializes with the value at `position`."""
-        header = next((self.code[start:position] for text, start, end, _ in self.blocks
-                       if start <= position < start + len(text) and self.function(start, start + len(text))), "")
+        header = self.header_before(position)
         match = CPP_INITIALIZER.search(header)
         # The bracket after the member must be the only open one.
-        if not match or sum(map(header.count, "([{")) - sum(map(header.count, ")]}")) != 1:
-            return None
-        return match.group(1)
+        return match.group(1) if match and open_brackets(header) == 1 else None
+
+    def header_before(self, position: int) -> str:
+        """Return the part of a function header, with constructor initializers, before `position`."""
+        return next((self.code[start:position] for text, start, end, _ in self.blocks
+                     if start <= position < start + len(text) and self.function(start, start + len(text))), "")
+
+    def is_base_initializer(self, match: re.Match) -> bool:
+        """Tell whether a constructor passes the name to its own base class `Node`."""
+        plain = re.fullmatch(rf"\s*{CPP_NODE_TYPE}\s*[({{].*", match.group(), re.DOTALL)
+        header = self.header_before(match.start()) if plain else ""
+        return bool(header) and open_brackets(header) == 0
+
+    def uses_ros_names(self) -> bool:
+        return bool(re.search(r"\busing\s+(?:namespace\s+rclcpp(?:_lifecycle)?|rclcpp(?:_lifecycle)?::\w+)\s*;", self.code))
+
+    def ros_names(self, name: str) -> list[str]:
+        """Return the scopes in which a `using` gives `name` the meaning of the ROS class."""
+        return [self.scope_names(match.start()) for match in re.finditer(
+            rf"\busing\s+(?:{name}\s*=\s*)?(?:::)?rclcpp(?:_lifecycle)?::{name}\s*;", self.code)]
+
+    def member_types(self, name: str) -> set[str]:
+        """Return the types that declarations here and in the included files give a member."""
+        return {item for file in [self, *self.included.values()]
+                for item in re.findall(rf"([\w:<>]*[\w>])[\s&*]+{name}\s*[;={{]", file.code)} - {"return"}
 
     def is_node_pointer(self, name: str) -> bool:
-        """Tell whether each declaration of a member, here or in an included file, gives it a node pointer type."""
-        types = {item for file in [self, *self.included.values()]
-                 for item in re.findall(rf"([\w:<>]*[\w>])[\s&*]+{name}\s*[;={{]", file.code)} - {"return"}
+        types = self.member_types(name)
         return bool(types) and all(CPP_POINTER_TYPE.fullmatch(item) for item in types)
+
+    def add_member_nodes(self) -> None:
+        """Record the members of type `rclcpp::Node` that a constructor initializes with a literal name."""
+        for match in re.finditer(r"[:,]\s*(\w+)\s*[({]\s*\"([^\"]+)\"\s*[,)}]", self.source):
+            header = self.header_before(match.start(1))
+            if not header or open_brackets(header):
+                continue
+            types = self.member_types(match.group(1))
+            if types and all(re.fullmatch(CPP_NODE_TYPE, item) for item in types):
+                self.created.append((match.group(2), match.start(1)))
+                self.variables.append(NodeVariable(match.group(1), match.group(2), 0, len(self.code),
+                                                   self.at(self.classes, match.start(1)), False))
+
+    def is_changed(self, variable: NodeVariable) -> bool:
+        """Tell whether the variable also gets a value that is not a node with a literal name."""
+        for match in re.finditer(rf"(?:(?<![\w.>])|(?<=this->)){variable.name}\s*=(?!=)", self.code[variable.start:variable.end]):
+            position = variable.start + match.end()
+            value = re.compile(r"\s*").match(self.code, position).end()
+            if self.at(self.classes, position) == variable.cls and not re.compile(r"nullptr\b|NULL\b").match(self.code, value) \
+                    and not CPP_NODE_CREATED.match(self.source, position) and not CPP_NODE_CREATED.match(self.source, value):
+                return True
+        return False
 
     def scope_names(self, start: int) -> str:
         """Return the namespaces and classes around the block that starts at `start`, such as `robot::Arm`."""
@@ -324,7 +368,8 @@ class CppFile:
                  and (cls is None or item.cls in {None, cls}) and (not item.is_member or self.is_node_pointer(name))]
         nearest = min((item.end - item.start for item in found), default=0)
         smallest = {item.node for item in found if item.end - item.start == nearest}
-        return smallest.pop() if len(smallest) == 1 else None
+        changed = any(self.is_changed(item) for item in found if item.end - item.start == nearest)
+        return smallest.pop() if len(smallest) == 1 and not changed else None
 
     def calls(self, names: str):
         """Yield (name, qualifier, template arguments, arguments, position) for calls to `names`."""
@@ -348,6 +393,10 @@ class CppFile:
             yield match.group(1), "?" if rest.endswith((".", "->")) else text, template, parsed[0], match.start()
 
 
+def open_brackets(text: str) -> int:
+    return sum(map(text.count, "([{")) - sum(map(text.count, ")]}"))
+
+
 def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
     """Set the files that each file includes, directly or through other files. `tests` gives the package of each test file."""
     paths = {os.path.normpath(file.path): file for file in files}
@@ -357,7 +406,7 @@ def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
     direct: dict[Path, list[CppFile]] = {}
     for file in files:
         direct[file.path] = []
-        for name in CPP_INCLUDE.findall(file.source):
+        for name in map(posixpath.normpath, CPP_INCLUDE.findall(file.source)):
             beside = paths.get(os.path.normpath(file.path.parent / name))
             found = [beside] if beside else [item for item in named.get(name.split("/")[-1], ())
                                              if item.path.as_posix().endswith("/" + name)]
@@ -375,6 +424,7 @@ def link_includes(files: list[CppFile], tests: dict[Path, str]) -> None:
                 file.included[item.path] = item
                 file.unread |= own[item.path]
                 pending.extend(direct[item.path])
+        file.add_member_nodes()
 
 
 def cpp_reference(text: str) -> str:

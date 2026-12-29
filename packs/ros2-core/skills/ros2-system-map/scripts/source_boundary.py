@@ -16,13 +16,15 @@ from ros_source import read_source
 TEST_FOLDERS = {"test", "tests"}
 CPP_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".h"}
 CPP_FRAMEWORK = re.compile(r'^[ \t]*#[ \t]*include\s*["<](?:gtest/gtest\.h|gmock/gmock\.h|catch2/|catch\.hpp|doctest)', re.MULTILINE)
-CPP_TEST = re.compile(r"^[ \t]*(?:TYPED_)?TEST(?:_[A-Z]+)?\s*\(", re.MULTILINE)
-PY_FRAMEWORK = re.compile(r"^[ \t]*(?:import|from)[ \t]+(?:pytest|unittest|launch_testing\w*|launch_pytest)\b"
-                          r"|^(?:async[ \t]+)?def[ \t]+test_", re.MULTILINE)
+CPP_TEST = re.compile(r"^[ \t]*(?:(?:TYPED_)?TEST(?:_[A-Z]+)?|MOCK_(?:CONST_)?METHOD\w*)\s*\(", re.MULTILINE)
+PY_FRAMEWORK = re.compile(r"^[ \t]*(?:import|from)[ \t]+(?:[\w., \t]*,[ \t]*)?(?:pytest|unittest|launch_testing\w*|launch_pytest)\b",
+                          re.MULTILINE)
+PY_TEST = re.compile(r"^(?:async[ \t]+)?def[ \t]+test_", re.MULTILINE)
+PY_PROGRAM = re.compile(r"^(?:def[ \t]+main\b|if[ \t]+__name__\b)", re.MULTILINE)
 PY_LAUNCH_TEST = re.compile(r"^def[ \t]+generate_test_description\b", re.MULTILINE)
-# These commands add something to the installed package.
-CMAKE_BUILD = re.compile(r"(?:ament_auto_)?add_(?:executable|library|subdirectory)|install|rosidl_generate_interfaces"
-                         r"|ament_python_install_\w+|rclcpp_components_register_nodes?")
+# These commands build nothing. Every other command can, also a macro of the project.
+CMAKE_NEUTRAL = re.compile(r"cmake_\w+|project|find_package|set|list|option|include|message|string|file|endif|add_compile_options"
+                           r"|add_definitions|include_directories|ament_(?:auto_find_build_dependencies|export_\w+|package)")
 
 
 @lru_cache(maxsize=None)
@@ -58,8 +60,10 @@ def is_test_file(path: Path) -> bool:
     named = bool({words[0], words[-1]} & TEST_FOLDERS)
     text = read_source(path) or ""
     if path.suffix == ".py":
-        return path.name == "conftest.py" or bool(PY_LAUNCH_TEST.search(text) or named and PY_FRAMEWORK.search(text))
-    return bool(CPP_FRAMEWORK.search(text)) and (named or bool(CPP_TEST.search(text)))
+        return path.name == "conftest.py" or bool(PY_LAUNCH_TEST.search(text) or named and (
+            PY_FRAMEWORK.search(text) or PY_TEST.search(text) and not PY_PROGRAM.search(text)))
+    # Two of three: a test name, a test framework, and a test or a mock.
+    return named + bool(CPP_FRAMEWORK.search(text)) + bool(CPP_TEST.search(text)) >= 2
 
 
 def builds_only_tests(cmake: Path) -> bool:
@@ -73,7 +77,7 @@ def builds_only_tests(cmake: Path) -> bool:
             branches[-1] = False
         elif name == "endif" and branches:
             branches.pop()
-        elif CMAKE_BUILD.fullmatch(name):
+        elif not CMAKE_NEUTRAL.fullmatch(name):
             if not any(branches):
                 return False
             found = True
