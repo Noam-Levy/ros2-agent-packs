@@ -59,6 +59,26 @@ def blank(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
+def disabled_code(code: str) -> list[tuple[int, int]]:
+    """Return the ranges that a constant `#if` turns off, such as `#if 0`."""
+    # Each open conditional holds [where disabled code starts or None, whether a constant decides its `#else`].
+    found, stack = [], []
+    for match in re.finditer(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b[ \t]*([^\n]*)", code, re.MULTILINE):
+        word, condition = match.group(1), match.group(2).strip()
+        if word.startswith("if"):
+            constant = condition if word == "if" and condition in {"0", "1", "false", "true"} else None
+            stack.append([match.end() if constant in {"0", "false"} else None, constant])
+        elif stack:
+            start, constant = stack[-1]
+            if start is not None:
+                found.append((start, match.start()))
+            if word == "endif":
+                stack.pop()
+            else:
+                stack[-1][0] = match.end() if constant in {"1", "true"} else None
+    return found
+
+
 def cpp_blocks(code: str) -> list[tuple[str, int, int, bool]]:
     """Return (header, start, end, at namespace scope) for each brace block except namespaces."""
     blocks = []

@@ -74,6 +74,18 @@ class ExplorationTests(unittest.TestCase):
         self.assertIn("12 without a description", result["code"])
         self.assertIn("Launch files 3", result["launch"])
 
+    def test_search_for_an_instance_highlights_its_implementation(self):
+        self.assertEqual(self.drive("type('late_camera'); return on();", described()), ["camera/Camera"])
+
+    def test_small_landscape_screen_keeps_room_for_canvas_and_details(self):
+        sizes = self.drive("""return ['#stage', '#details'].map(selector => {
+            const box = one(selector).getBoundingClientRect(); return [box.width, box.height]; })
+            .concat([[innerHeight, one("main").getBoundingClientRect().bottom]]);""", described(), size="568,460")
+        (_, stage), (_, details), (window, page) = sizes
+        self.assertLess(window, 400)
+        self.assertGreater(min(stage, details), 150)
+        self.assertLessEqual(page, window)
+
     def test_every_view_of_the_fixture_opens(self):
         result = self.drive("""const seen = {}; let opened = 0;
             for (const [kind, keys] of [['instance', graph.instances.map(i => i.id)], ['launch-file', graph.launch_files.map(f => f.id)],

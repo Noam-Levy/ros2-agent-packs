@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +18,14 @@ if TYPE_CHECKING:
 ROLES = {"create_publisher": ("topic", "publisher"), "create_subscription": ("topic", "subscriber"),
          "create_service": ("service", "server"), "create_client": ("service", "client")}
 SELF = {"", "this", "self", "super()", "shared_from_this()"}
+
+
+def read_source(path: Path) -> str | None:
+    try:
+        return path.read_text(errors="replace").lstrip("\ufeff")
+    except OSError as error:
+        print(f"warning: skipped {path}: {error}", file=sys.stderr)
+        return None
 
 
 def evidence(path: Path, root: Path, line: int) -> dict[str, object]:

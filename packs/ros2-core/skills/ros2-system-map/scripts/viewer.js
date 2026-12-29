@@ -529,7 +529,8 @@ function runSearch() {
     ['name', 'package', 'executable', 'plugin'].some(key => instance[key] && has(String(instance[key].value ?? instance[key].expression))));
   const foundSymbols = [...symbols.values()].filter(symbol => has(symbol.name) || has(symbol.description?.text ?? ''));
   matches = {
-    node: new Set([...foundInstances.flatMap(instance => instance.implementations), ...foundNodes, ...graph.nodes.filter(node => foundPackages.includes(node.package))].map(node => node.id)),
+    node: new Set([...foundInstances.flatMap(instance => instance.implementations),
+      ...[...foundNodes, ...graph.nodes.filter(node => foundPackages.includes(node.package))].map(node => node.id)]),
     channel: new Set(foundChannels.map(([key]) => key)),
     package: new Set(foundPackages),
     connections: new Set(foundChannels.flatMap(([, channel]) => channel.links.map(link => link.index))),

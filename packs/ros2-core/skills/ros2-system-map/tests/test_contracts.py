@@ -637,6 +637,19 @@ class A(Node):
         self.assertEqual(interface_types(graph), {"x": "std_msgs/msg/String"})
 
 
+class ReviewedQosTests(unittest.TestCase):
+    def test_cpp_assignment_after_a_case_label_is_a_change(self):
+        for label in ("case 1:", "case Mode::RELIABLE:", "default:"):
+            settings = cpp_qos("q", "rclcpp::QoS q(10); switch (mode_) { " + label + " q = rclcpp::SensorDataQoS(); break; }")
+            self.assertEqual(settings["reliability"], (None, "unknown"), label)
+
+    def test_python_change_through_another_name_of_a_chained_assignment(self):
+        settings = python_qos("a", "a = b = QoSProfile(depth=10); b.reliability = QoSReliabilityPolicy.BEST_EFFORT")
+        self.assertEqual(settings["reliability"], (None, "unknown"))
+        settings = python_qos("a", "a = b = QoSProfile(depth=10)")
+        self.assertEqual(settings["reliability"][0], "reliable")
+
+
 class PageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

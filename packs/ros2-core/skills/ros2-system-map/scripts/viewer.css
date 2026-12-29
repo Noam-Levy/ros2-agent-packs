@@ -150,7 +150,7 @@ pre { margin: 6px 0; padding: 8px; overflow: auto; font: 12px/1.5 var(--mono); b
   #legend { order: 1; flex-basis: 100%; font-size: 12px; }
   #help { margin-left: auto; }
 }
-@media (max-width: 850px) and (orientation: portrait), (max-width: 600px) {
+@media (max-width: 850px) and (orientation: portrait), (max-width: 480px) {
   header { gap: 12px; padding: 8px; }
   .search { flex: 1; position: static; }
   #results { left: 8px; right: 8px; }
@@ -158,4 +158,9 @@ pre { margin: 6px 0; padding: 8px; overflow: auto; font: 12px/1.5 var(--mono); b
   aside { border-left: 0; border-top: 1px solid var(--border); }
   nav { padding: 8px 12px; }
   .counts { gap: 20px; }
+}
+@media (max-height: 420px) {
+  #legend { display: none; }
+  nav { flex-wrap: nowrap; overflow-x: auto; }
+  nav button { flex: none; }
 }

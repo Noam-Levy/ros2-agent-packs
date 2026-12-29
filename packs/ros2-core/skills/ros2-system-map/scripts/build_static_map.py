@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from cpp_qos import CppQos
-from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, find_line, link_includes
+from cpp_source import CPP_CLASS, CPP_COMMENT_OR_LITERAL, CPP_DIRECTIVE, CPP_NODE_BASES, CPP_NODE_VARIABLE, CppFile, blank, cpp_bases, cpp_endpoints, disabled_code, find_line, link_includes
 from executables import Implementations
 from launch_markup import parse_xml, parse_yaml, read_markup
 from launch_python import PythonLaunch, is_launch_file
@@ -26,7 +26,7 @@ from python_qos import python_qos
 from python_source import PY_NODE_BASES, PyCall, PyFile, python_endpoints, python_scan
 from qos import SETTINGS, compare, unknown
 from renderer import RENDERER_VERSION, render
-from ros_source import ClassGraph, evidence
+from ros_source import ClassGraph, evidence, read_source
 from symbol_index import SymbolIndex, describe, undescribed
 
 
@@ -38,7 +38,9 @@ DIRECTIONS = {"topic": ("publisher", "subscriber"), "service": ("client", "serve
 @lru_cache(maxsize=None)
 def package_name(manifest: Path) -> str | None:
     try:
-        return (ElementTree.parse(manifest).getroot().findtext("name") or "").strip() or None
+        # The parser cannot decode every encoding that a manifest can declare; it ignores the declaration of a string.
+        text = read_source(manifest)
+        return None if text is None else (ElementTree.fromstring(text).findtext("name") or "").strip() or None
     except ElementTree.ParseError as error:
         print(f"warning: cannot read {manifest}: {error}", file=sys.stderr)
         return None
@@ -121,7 +123,8 @@ def read_launch_files(root: Path, python: list[PyFile], packages: dict[str, list
         if is_launch_file(source):
             read_python(source)
     for path in markup:
-        text = path.read_text(errors="replace").lstrip("\ufeff")
+        if (text := read_source(path)) is None:
+            continue
         try:
             if path.suffix == ".launch" and not text.lstrip().startswith("<"):
                 read_python(PyFile(path, package_for(path, root), ast.parse(text)))
@@ -155,7 +158,8 @@ def extract(root: Path) -> dict[str, object]:
     unreadable: list[tuple[Path, Exception]] = []
     interfaces: dict[str, list[dict[str, object]]] = {}
     for path in source_files(root):
-        source = path.read_text(errors="replace").lstrip("\ufeff")
+        if (source := read_source(path)) is None:
+            continue
         package = package_for(path, root)
         packages.add(package)
         if path.suffix in INTERFACE_SUFFIXES:
@@ -174,6 +178,9 @@ def extract(root: Path) -> dict[str, object]:
             uncommented = CPP_COMMENT_OR_LITERAL.sub(
                 lambda m: blank(m.group()) if m.group().startswith("/") else m.group(), source)
             code = CPP_COMMENT_OR_LITERAL.sub(lambda m: blank(m.group()), source)
+            for start, end in disabled_code(code):
+                uncommented = uncommented[:start] + blank(uncommented[start:end]) + uncommented[end:]
+                code = code[:start] + blank(code[start:end]) + code[end:]
             cpp.append(CppFile(path, package, uncommented, CPP_DIRECTIVE.sub(lambda m: blank(m.group()), code)))
 
     link_includes(cpp)
@@ -320,9 +327,12 @@ def main() -> None:
         print(f"warning: a description names no symbol in this source: {symbol_id}", file=sys.stderr)
     missing = undescribed(symbols)
     if args.undescribed:
-        args.undescribed.write_text(json.dumps(missing, indent=1, ensure_ascii=False), encoding="utf-8")
+        args.undescribed.write_text(json.dumps(missing, indent=1, ensure_ascii=False), encoding="utf-8",
+                                    errors="backslashreplace")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8")
+    # File names and Python strings can hold a lone surrogate; as `\\udce9` it is valid in the embedded JSON.
+    args.output.write_text(render(relative_to_page(graph, root, args.output.parent.resolve())), encoding="utf-8",
+                           errors="backslashreplace")
     print(f"Wrote {args.output} ({len(graph['nodes'])} nodes, {len(graph['connections'])} connections)")
     print(f"{sum(not item['implementations'] for item in instances)} of {len(instances)} node instances from launch files "
           "have no known implementation")
