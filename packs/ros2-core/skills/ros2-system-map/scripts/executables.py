@@ -11,7 +11,7 @@ from pathlib import Path
 from cpp_source import CPP_NODE_VARIABLE, CppFile, find_line
 from python_source import PyFile
 from python_values import PyValues
-from ros_source import evidence
+from ros_source import evidence, read_source
 from symbol_index import Symbol, SymbolIndex
 
 
@@ -71,11 +71,11 @@ class CMakePackage:
         """Run the file of a folder; `parent` holds the variables that PARENT_SCOPE changes."""
         folder = Path(os.path.normpath(folder))
         file = folder / "CMakeLists.txt"
-        if file.is_file() and folder not in self.reading:
+        if file.is_file() and folder not in self.reading and (source := read_source(file)) is not None:
             self.reading.add(folder)
             for name in ("CMAKE_CURRENT_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR"):
                 variables[name] = str(folder)
-            self.run(cmake_commands(file.read_text(errors="replace")), variables, file, 0, parent)
+            self.run(cmake_commands(source), variables, file, 0, parent)
             self.reading.discard(folder)
 
     def expand(self, arguments: list[str], variables: dict[str, str | None]) -> list[str]:

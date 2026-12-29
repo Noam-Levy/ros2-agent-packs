@@ -198,7 +198,7 @@ class CppQos:
     def declaration(self, file: CppFile, start: int, end: int) -> tuple[str, bool] | None:
         """Return (initial value, is const) when the name at code[start:end] is declared there."""
         prefix = re.split(r"[;{}]", file.code[max(0, start - 300):start])[-1]
-        match = re.search(r"((?:::)?[\w:]+)\s*(?:const\s*)?&?\s*$", prefix)
+        match = re.search(r"((?:::)?\w+(?:::\w+)*)\s*(?:const\s*)?&?\s*$", prefix)
         after = re.compile(r"\s*(=(?!=)|[({;])").match(file.code, end)
         if not match or not after or match.group(1) in NOT_TYPES or match.group(1).isdigit():
             return None

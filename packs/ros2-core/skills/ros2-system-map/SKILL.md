@@ -80,7 +80,7 @@ The page labels each description as model inferred, and marks each symbol that h
 - The Launch files and Code buttons above the details panel list all launch files and all functions and classes.
 - Search finds nodes, packages, topics, services, actions, launch files, node instances, functions and classes by name, also those without a connection. The Help button lists the mouse and keyboard controls.
 - Treat source locations and literal names as extracted facts. A missing edge means the static extractor did not establish a matching pair; it does not prove that no runtime communication exists.
-- Connections compare topic names in the root namespace, so `chat` matches `/chat`. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
+- Connections compare topic names in the root namespace, so `chat` matches `/chat`. Two endpoints of the same node are listed on the node but not connected. Launch namespaces and remappings can change this at runtime. Private `~/` topics are listed on their node but never connected.
 - Each connection has `findings`. An `error` means that the endpoints cannot communicate: incompatible QoS by the DDS request/offered rules, or different interface types with the same name. A `warning` means compatible QoS with unequal settings, which includes a different history depth. An `incomplete` finding names the facts that are missing; do not report it as an error or as compatible.
 - QoS override parameters can change settings at runtime. The map shows the values in the source.
 - The script prints a warning for each Python file it cannot parse. Report those files as not analyzed.

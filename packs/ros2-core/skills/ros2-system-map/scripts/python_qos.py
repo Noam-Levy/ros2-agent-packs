@@ -45,6 +45,9 @@ def can_change(scope: ast.AST, name: str, tree: ast.Module) -> bool:
         if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value and same(item.value) \
                 and any(writes(tree, ast.unparse(target)) for target in assigned(item)):
             return True
+        if isinstance(item, ast.Assign) and any(map(same, item.targets)) \
+                and any(writes(tree, ast.unparse(target)) for target in item.targets if not same(target)):
+            return True
         if isinstance(item, ast.NamedExpr) and same(item.value) or isinstance(item, (ast.List, ast.Tuple, ast.Set)) \
                 and any(map(same, item.elts)) or isinstance(item, ast.Dict) and any(map(same, item.values)):
             return True
@@ -219,6 +222,8 @@ def follow(body: list[ast.stmt], stop: ast.AST | None, state: State | None, expr
         for target in assigned(statement):
             if isinstance(target, ast.Name) and target.id == name:
                 state = read(statement.value, kind)
+                if len(assigned(statement)) > 1 and can_change(statement, name, expression.file.tree):
+                    state = nothing
                 break
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == name \
                     and kind == "qos":
