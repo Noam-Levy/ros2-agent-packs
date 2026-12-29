@@ -64,6 +64,8 @@ class BrowserTests(unittest.TestCase):
             done = subprocess.run(
                 [BROWSER, "--headless=new", f"--user-data-dir={directory}/profile", "--no-first-run", "--disable-gpu",
                  # Animation frames do not run with a virtual time budget.
+                 # On macOS, Chrome runs from a temporary clone of itself, which can fail when several start together.
+                 "--disable-features=MacAppCodeSignClone",
                  "--disable-background-networking", "--force-prefers-reduced-motion", f"--window-size={size}", "--virtual-time-budget=8000", *flags,
                  "--dump-dom", file.as_uri()], capture_output=True, text=True, timeout=60)
         found = re.search(r'<pre id="result">(.*?)</pre>', done.stdout, re.S)
@@ -260,8 +262,8 @@ class BrowserTests(unittest.TestCase):
             // A line needs a ratio of 3, text needs 4.5.
             for (const e of document.querySelectorAll('#canvas .edge')) found['line ' + e.parentNode.getAttribute('class')] = 1.5 * ratio(style(e, 'stroke'), style(document.body, 'backgroundColor'));
             return {found, dark: matchMedia('(prefers-color-scheme: dark)').matches};"""
-        for flags, dark in (((), False), (("--blink-settings=preferredColorScheme=0",), True)):
-            result = self.drive(script, flags=flags)
+        for scheme, dark in ((1, False), (0, True)):
+            result = self.drive(script, flags=[f"--blink-settings=preferredColorScheme={scheme}"])
             self.assertEqual(result["dark"], dark)
             self.assertGreater(len(result["found"]), 12)
             self.assertEqual({name: value for name, value in result["found"].items() if value < 4.5}, {})
